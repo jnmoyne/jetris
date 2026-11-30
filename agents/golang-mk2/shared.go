@@ -581,7 +581,7 @@ func (g *Game) publishLineClear(ctx context.Context, c clearInfo, pts int, rows 
 		"kind": "line_clear", "player_id": g.a.name, "player_idx": g.idx,
 		"lines_cleared": c.lines, "cleared_rows": rows, "score": pts,
 		"team": g.team, "total_score": g.score, "total_lines": g.lines,
-		"piece_count": g.pieceIdx, // our pieces so far, the locking one included — every seat's count is read off its last event
+		"piece_count": g.pieceIdx + 1, // our pieces so far, the locking one included (the index advances after the lock) — every seat's count is read off its last event
 	}
 	if c.spin != spinNone {
 		ev["t_spin"] = int(c.spin)
@@ -689,9 +689,13 @@ func (g *Game) othersDead() bool {
 	return true
 }
 
-// winningTeam is the game's verdict: the one team still standing, or -1 while
-// more than one is (and on a draw, every team out together). Caller holds mu.
+// winningTeam is the game's verdict: the team whose board reached the line
+// goal, else the one team still standing, or -1 while more than one is (and
+// on a draw, every team out together). Caller holds mu.
 func (g *Game) winningTeam() int {
+	if g.goalDecided {
+		return g.goalTeam // the team whose board reached the line goal, others still standing
+	}
 	alive := -1
 	for t := 0; t < g.teams(); t++ {
 		if g.teamDead(t) {
@@ -955,6 +959,7 @@ func (g *Game) checkLineGoal(ev event) {
 		return
 	}
 	g.goalDecided = true
+	g.goalBy, g.goalTeam = ev.PlayerID, ev.Team
 	switch g.mode {
 	case modeCooperative:
 		g.goalWon = !g.individual || g.individualWinnerLocked()

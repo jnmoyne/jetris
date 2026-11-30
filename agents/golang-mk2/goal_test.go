@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // TestPlayfieldLines mirrors the GUI's goal rule: the crew's board counts
 // every seat's lines (ours included), a team's board its members', a
@@ -47,5 +50,23 @@ func TestPlayfieldLines(t *testing.T) {
 	}
 	if !comp.winCheck() {
 		t.Fatal("winCheck ignores the goal's verdict")
+	}
+
+	// The record: only the board that reached the goal wins, though the
+	// rival is still standing; in teams, the team that reached it, though
+	// both are still standing.
+	comp.results, comp.senderStats, comp.senderPieces = map[string]event{}, map[string]*playerStats{}, map[string]int{}
+	comp.outAt, comp.eliminated = map[string]time.Time{}, map[string]bool{}
+	comp.roster = []playerSummary{{PlayerID: "me"}, {PlayerID: "rival"}}
+	for _, r := range comp.playerResults(time.Time{}, time.Time{}) {
+		if won := r["winner"] == true; won != (r["player_id"] == "me") {
+			t.Errorf("%v: winner %v, want only the goal's reacher", r["player_id"], won)
+		}
+	}
+	team.mu.Lock()
+	got := team.winningTeam()
+	team.mu.Unlock()
+	if got != 1 {
+		t.Errorf("winningTeam = %d, want team B, which reached the goal", got)
 	}
 }

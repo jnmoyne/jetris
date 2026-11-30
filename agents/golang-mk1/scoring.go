@@ -42,13 +42,15 @@ func (c clearInfo) difficult() bool {
 func (c clearInfo) n() int { return min(max(c.lines, 0), 4) }
 
 // spinKind is the T-spin the tables know: a three-line T-spin is always a
-// full T-spin triple, and a T cannot clear four lines.
+// full T-spin triple, and a T cannot clear four lines (checked first, so a
+// peer's malformed Mini quad scores as a plain quad instead of indexing past
+// the T-spin table and panicking).
 func (c clearInfo) spinKind() tspin {
-	if c.spin == spinMini && c.lines >= 3 {
-		return spinFull
-	}
 	if c.spin != spinNone && c.lines >= 4 {
 		return spinNone
+	}
+	if c.spin == spinMini && c.lines >= 3 {
+		return spinFull
 	}
 	return c.spin
 }

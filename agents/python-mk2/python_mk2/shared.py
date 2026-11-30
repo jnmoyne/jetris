@@ -383,7 +383,7 @@ class SharedMixin:
             "team": self.team, "total_score": self.score, "total_lines": self.lines,
             # Our pieces so far, the locking one included: every seat's count
             # is read off its last event.
-            "piece_count": self.piece_idx,
+            "piece_count": self.piece_idx + 1,  # the index advances after the lock
         }
         if c.spin != SPIN_NONE:
             ev["t_spin"] = int(c.spin)
@@ -461,9 +461,11 @@ class SharedMixin:
         return all(t == self.team or self.team_dead(t) for t in range(self.teams()))
 
     def winning_team(self):
-        """The game's verdict: the one team still standing, or -1 while more
-        than one is (and on a draw, every team out together). Caller holds
-        mu."""
+        """The game's verdict: the team whose board reached the line goal,
+        else the one team still standing, or -1 while more than one is (and
+        on a draw, every team out together). Caller holds mu."""
+        if self.goal_decided:
+            return self.goal_team  # others still standing
         alive = -1
         for t in range(self.teams()):
             if self.team_dead(t):
@@ -641,6 +643,7 @@ class SharedMixin:
             if self.goal_decided or self.playfield_lines_locked(ev) < self.line_goal:
                 return
             self.goal_decided = True
+            self.goal_by, self.goal_team = ev["player_id"], ev["team"]
             if self.mode == MODE_COOPERATIVE:
                 self.goal_won = not self.individual or self.individual_winner_locked()
             elif self.mode == MODE_TEAMS:

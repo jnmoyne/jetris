@@ -30,6 +30,8 @@ func TestClearInfoPointsAndAttack(t *testing.T) {
 		{"b2b t-spin double", clearInfo{lines: 2, spin: spinFull, backToBack: true}, 1800, 6},
 		{"b2b t-spin triple", clearInfo{lines: 3, spin: spinFull, backToBack: true}, 2400, 9},
 		{"b2b mini t-spin double", clearInfo{lines: 2, spin: spinMini, backToBack: true}, 600, 2},
+		{"a Mini cannot clear four: a plain quad (no panic)", clearInfo{lines: 4, spin: spinMini}, 800, 4},
+		{"a T-spin cannot clear four: a plain quad", clearInfo{lines: 4, spin: spinFull}, 800, 4},
 	}
 	for _, tc := range cases {
 		if got := tc.c.points(1); got != tc.points {

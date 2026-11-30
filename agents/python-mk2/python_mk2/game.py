@@ -141,6 +141,8 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         self.survival = ""        # meta survival, cooperative only: the rising floor's tier
         self.goal_decided = False  # the goal was reached (the verdict is in goal_won)
         self.goal_won = False      # we are on the playfield that reached it (or the top scorer of a board scored per seat)
+        self.goal_by = None        # competitive: the player whose board reached the goal, the record's only winner
+        self.goal_team = -1        # teams: the team whose board reached the goal, the record's winning team
 
         self.eliminated = {}
         self.results = {}
@@ -2346,7 +2348,9 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
                     r["team"] = p["team"]
                     if p["team"] == winning_team:
                         r["winner"] = True
-                elif not self.eliminated.get(pid):
+                elif pid == self.goal_by if self.goal_decided else not self.eliminated.get(pid):
+                    # A goal-decided game: only the board that reached it
+                    # wins, the others still standing (guide §5).
                     r["winner"] = True
                 if p["agent"]:
                     r["agent"] = True

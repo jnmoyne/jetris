@@ -1,4 +1,4 @@
-from helpers import event, make_game
+from helpers import event, make_game, seat
 
 from python_mk2.consts import MODE_COMPETITIVE, MODE_COOPERATIVE, MODE_TEAMS
 
@@ -29,3 +29,11 @@ async def test_playfield_lines():
     await comp.check_line_goal(event(kind="line_clear", player_id="me", total_lines=2))
     assert comp.goal_decided and comp.goal_won
     assert await comp.win_check(), "win_check ignores the goal's verdict"
+
+    # The record: only the board that reached the goal wins, though the
+    # rival is still standing; in teams, the team that reached it, though
+    # both are still standing.
+    comp.roster = [seat("me"), seat("rival")]
+    rows = await comp.player_results(None, None)
+    assert {r["player_id"] for r in rows if r.get("winner")} == {"me"}
+    assert team.winning_team() == 1

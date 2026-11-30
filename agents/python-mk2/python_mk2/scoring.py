@@ -35,11 +35,13 @@ class ClearInfo:
 
     def spin_kind(self):
         """The T-spin the tables know: a three-line T-spin is always a full
-        T-spin triple, and a T cannot clear four lines."""
-        if self.spin == SPIN_MINI and self.lines >= 3:
-            return SPIN_FULL
+        T-spin triple, and a T cannot clear four lines (checked first, so a
+        peer's malformed Mini quad scores as a plain quad instead of indexing
+        past the T-spin table)."""
         if self.spin != SPIN_NONE and self.lines >= 4:
             return SPIN_NONE
+        if self.spin == SPIN_MINI and self.lines >= 3:
+            return SPIN_FULL
         return self.spin
 
     def points(self, level):

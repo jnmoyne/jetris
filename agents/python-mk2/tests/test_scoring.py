@@ -29,6 +29,8 @@ def test_clear_info_points_and_attack():
         ("b2b t-spin double", ClearInfo(lines=2, spin=SPIN_FULL, back_to_back=True), 1800, 6),
         ("b2b t-spin triple", ClearInfo(lines=3, spin=SPIN_FULL, back_to_back=True), 2400, 9),
         ("b2b mini t-spin double", ClearInfo(lines=2, spin=SPIN_MINI, back_to_back=True), 600, 2),
+        ("a Mini cannot clear four: a plain quad (no crash)", ClearInfo(lines=4, spin=SPIN_MINI), 800, 4),
+        ("a T-spin cannot clear four: a plain quad", ClearInfo(lines=4, spin=SPIN_FULL), 800, 4),
     ]
     for name, c, points, rows in cases:
         assert c.points(1) == points, name

@@ -74,6 +74,8 @@ type Game struct {
 	survival     string                  // meta survival, cooperative only: the rising floor's tier ("too_easy" / "super_easy" / "very_easy" / "easy" / "normal" / "hard"; "" = the floor stays put) — garbage rows rise on the crew's board on a clock that quickens with the level (survival.go)
 	goalDecided  bool                    // the goal was reached (the verdict is in goalWon)
 	goalWon      bool                    // we are on the playfield that reached it (or the top scorer of a board scored per seat)
+	goalBy       string                  // competitive: the player whose board reached the goal — the record's only winner
+	goalTeam     int                     // teams: the team whose board reached the goal — the record's winning team
 
 	eliminated map[string]bool
 	results    map[string]event
@@ -2420,7 +2422,9 @@ func (g *Game) playerResults(started, finished time.Time) []map[string]any {
 				r["winner"] = true
 			}
 		default:
-			if !g.eliminated[p.PlayerID] {
+			// A goal-decided game: only the board that reached it wins,
+			// the others still standing (guide §5).
+			if g.goalDecided && p.PlayerID == g.goalBy || !g.goalDecided && !g.eliminated[p.PlayerID] {
 				r["winner"] = true
 			}
 		}

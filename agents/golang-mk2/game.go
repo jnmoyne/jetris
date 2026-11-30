@@ -106,7 +106,7 @@ type Game struct {
 	// put the piece back up), owed again at once. Guarded by mu.
 	nextGravity time.Time
 	gravityDebt int
-	thinkLag    time.Duration // what a plan takes beyond its think pause, smoothed (noteThinkLag): gravity's rows meanwhile are where the walk starts
+	thinkLag    time.Duration                   // what a plan takes beyond its think pause, smoothed (noteThinkLag): gravity's rows meanwhile are where the walk starts
 	planCost    [maxNextCount + 1]time.Duration // what a search takes at each lookahead depth, as timed in this game (notePlanCost)
 
 	// The shared board's housekeeping (sweep.go): every foreign active cell's

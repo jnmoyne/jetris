@@ -162,6 +162,9 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         self.survival_kick = asyncio.Event()  # survival: a raise landed on the register: the clock re-arms from it
         self.txn_applied = 0
         self.txn_seq = 0
+        # The batch of a teammate's transform being folded into our view: its
+        # txn register in, its last message not yet (note_transform_batch).
+        self.transform_open, self.transform_open_at = "", 0.0
 
         # The gravity clock (execute): next_gravity is when the piece's next
         # row falls due, set by the spawn, then advanced a step per row owed,
@@ -346,7 +349,7 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         nc = self.a.nc
         if n == 1:
             u = cells[0]
-            h = {jsx.H_EXPECT_LAST: str(self.seqs.get(u.at, 0))} if cas else None
+            h = self.expect({}, u, cas) or None
             seq, conflict = await self.a.cas_request(self.cell_subject(u.at), payload_bytes(u.c), h)
             if conflict:
                 raise CASError()
@@ -358,9 +361,7 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         commit_seq = 0
         for i, u in enumerate(cells):
             subj = self.cell_subject(u.at)
-            h = {jsx.H_BATCH_ID: batch_id, jsx.H_BATCH_SEQ: str(i + 1)}
-            if cas:
-                h[jsx.H_EXPECT_LAST] = str(self.seqs.get(u.at, 0))
+            h = self.expect({jsx.H_BATCH_ID: batch_id, jsx.H_BATCH_SEQ: str(i + 1)}, u, cas)
             last = i == n - 1
             if last:
                 h[jsx.H_BATCH_COMMIT] = "1"
@@ -376,6 +377,18 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         for i, u in enumerate(cells):  # write-through
             self.seqs[u.at] = commit_seq - (n - 1 - i)
         self.note_own_writes(cells)
+
+    def expect(self, h, u, cas):
+        """Set what a batch's message asserts, and return h: the board's txn
+        register at the sequence we hold (for_txn, a gated lock's footing: no
+        transform committed since the landing was decided), or with cas the
+        cell's own sequence."""
+        if u.for_txn:
+            h[jsx.H_EXPECT_LAST] = str(self.txn_seq)
+            h[jsx.H_EXPECT_SUBJ] = self.txn_subject()
+        elif cas:
+            h[jsx.H_EXPECT_LAST] = str(self.seqs.get(u.at, 0))
+        return h
 
     def note_own_writes(self, cells):
         """Write a batch of ours through to own_act: the cells it made active
@@ -402,6 +415,11 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         batch is still writing are not strays: theirs is the batch's to
         settle. Ordered top to bottom, left to right."""
         own = set(self.piece.cells()) if self.piece is not None else ()
+        # Where our view holds the stack, or a crewmate's piece, there is no
+        # cell of ours to vacate, whatever own_act was left saying: a sweep
+        # never empties a settled cell, nor takes a cell of theirs.
+        for at in [at for at in self.own_act if at not in own and (at in self.locked or at in self.others_act)]:
+            del self.own_act[at]
         return sorted(at for at in self.own_act if at not in own and self.inflight_cells.get(at, 0) <= 0)
 
     def best_own_piece(self):
@@ -460,6 +478,13 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         self.txn_applied = txn["applied"]
         for i, u in enumerate(cells):
             self.seqs[u.at] = commit_seq - (n - 1 - (i + 1))
+        # Written through to our own cells too, as publish_batch does: a
+        # transform of ours that moves our own piece (a raise lifting it)
+        # leaves its old cells ours in own_act otherwise (nobody folds the
+        # echo of a batch we hold the sequences of) and the piece's next
+        # write swept them as strays, vacating whatever the transform had
+        # put there: the stack.
+        self.note_own_writes(cells)
 
     # ---- board writes ------------------------------------------------------
 
@@ -708,6 +733,15 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
                 return True
         return False
 
+    def landable(self, dest):
+        """Whether a piece can settle at dest on the board as our view holds
+        it: no cell of the landing taken by the stack or by another seat's
+        falling piece, and something under it to stand on (rests). Caller
+        holds mu."""
+        if any(c in self.locked or c in self.others_act for c in dest):
+            return False
+        return self.rests(dest)
+
     async def lock_piece(self, dest):
         """Settle the piece at dest and run the lock's consequences: the
         clears, the score, the announcement, the piece index. On a
@@ -725,12 +759,31 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         # The hard drop's fall, two points a cell (score_lock): from where
         # the piece stood to where it settles, less the rows the path
         # soft-dropped on the way; nothing when gravity landed it there.
+        gated = self.gated()
+        if gated and self.transform_in_part():
+            # A teammate's transform our view holds in part: not a board to
+            # settle a piece on, and its txn register, which the lock would
+            # assert, is in already. Nothing is written; the caller plans
+            # again, on the board the transform leaves.
+            return False
         fell = 0
         before = self.piece
         if before is not None:
             fell = max(dest.row - before.row - self.soft_dropped, 0)
+        txn = self.txn_seq  # the transforms the landing was decided after
         dest_cells = dest.cells()
         dest_set = set(dest_cells)
+        if not self.landable(dest_cells):
+            # The landing was worked out a moment ago, and the turn let go
+            # of the board since (the pipeline settling ahead of the lock):
+            # a transform of our own committed meanwhile (a raise we
+            # applied) or a teammate's write was folded, and the board our
+            # view holds is not the one the landing stood on. Every sequence
+            # the lock would assert is the new board's own, so nothing on
+            # the wire would turn it away. Nothing is written; the caller
+            # plans again.
+            self.st.locks_dropped += 1
+            return False
         lp = self.locked_payload(dest.pt)
         shared = self.shared()
         attempt = 0
@@ -740,7 +793,15 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
             cells += [CellUpd(c) for c in old if c not in dest_set]
             foot = self.footing(dest_cells)
             if foot is not None:
-                cells.append(CellUpd(foot, self.locked[foot]))
+                # Behind the gate the footing's message asserts the txn
+                # register instead of its own sequence: that NO transform
+                # committed since the landing was decided. Every transform
+                # moves the register, and not every one moves a cell the
+                # lock names: a raise that brings holes up into the landing
+                # and the footing's image into its place changes none of
+                # them, and the lock committed past what had risen into the
+                # piece's way down.
+                cells.append(CellUpd(foot, self.locked[foot], for_txn=gated))
             try:
                 await self.publish_batch(cells, shared)
                 break
@@ -752,7 +813,14 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
                 return False
             await self.flash(dest_cells)
             self.st.lock_retries += 1
+            if gated:
+                # Before the board: a transform between the two leaves the
+                # register behind, never ahead.
+                await self.refresh_registers()
             await self.resync()
+            if gated and self.txn_seq != txn:
+                self.st.locks_dropped += 1
+                return False  # a transform committed since the landing was decided: it is decided again
             if self.piece is None or self.piece != before:
                 self.st.locks_dropped += 1
                 return False  # gone, or moved by a transform: re-plan from where it is
@@ -1861,6 +1929,17 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
                         # the piece is on the board one round trip less.
                         if await self.settle_for_lock(p):
                             return _DONE
+                        # The settle lets go of the board while the acks
+                        # drain: the walk and the landing are worked out
+                        # again on the board it comes back to, and a turn
+                        # that finds them changed does nothing; the next
+                        # one takes the board as it is.
+                        again = self.find_path(p, plan, self.teammate_boxes(), self.keep_out())
+                        if not again.reached or again.end != res.end:
+                            return _CONTINUE
+                        dr2, clear2 = self.drop_clear_at(again.end)
+                        if not clear2 or dr2 != dr or self.deps_pending():
+                            return _CONTINUE
                         if self.spoils(Active(p.pt, plan.orient, dr, plan.col)):
                             self.request_replan(REPLAN_HOLES)
                             return _DONE

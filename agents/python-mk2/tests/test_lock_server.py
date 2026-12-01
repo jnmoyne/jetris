@@ -3,6 +3,7 @@
 from conftest import needs_server
 from server_helpers import ServerEnv, assert_converged, publish_cell, stream_cells
 
+from python_mk2 import jsx
 from python_mk2.consts import MODE_COOPERATIVE, MODE_TEAMS
 from python_mk2.path import Active
 from python_mk2.wire import WireCell
@@ -223,3 +224,97 @@ async def test_lock_dropped_when_a_transform_moved_the_piece():
             assert g.st.locks_dropped == 1
             for at, (_, wc) in (await stream_cells(g)).items():
                 assert not wc.o, f"a settled cell at {at}: {wc}"
+
+
+async def gated_lock_landing(g):
+    """Spawn our piece on a team's board over one row of settled cells (a
+    landing with a footing, behind the gate); returns the piece and its
+    landing."""
+    _, placed, topped = await g.spawn()
+    assert placed and not topped
+    p = g.piece
+    h = g.height()
+    settled = WireCell(o=True, t=3, pi=1)
+    for c in sorted({c for _, c in p.cells()}):
+        g.seqs[(h - 1, c)] = await publish_cell(g, (h - 1, c), settled)
+        g.locked[(h - 1, c)] = settled
+    dest = Active(p.pt, p.orient, g.drop_row_shared(p), p.col)
+    assert g.footing(dest.cells()) is not None, "the landing has no footing"
+    return p, dest
+
+
+async def test_lock_asserts_no_transform_since_its_landing():
+    """A lock behind the gate asserts that no transform committed since its
+    landing was decided: the txn register, at the sequence we hold. Not every
+    transform moves a cell the lock names (a raise that brings holes up into
+    the landing, and into the footing's place a cell that is its image,
+    changes none of them), and the lock committed where it was decided, past
+    what had risen into the piece's way down. Here a transform commits behind
+    our back and touches no cell at all: the register alone turns the lock
+    away, and with nothing in the way the same lock lands."""
+    async with ServerEnv() as env:
+        g = await env.shared_test_game(MODE_TEAMS, 0, 2)
+        async with g.mu:
+            p, dest = await gated_lock_landing(g)
+            await jsx.js_publish(g.a.nc, g.txn_subject(), b'{"applied":0,"op":"shrink","by":1}')
+            assert not await g.lock_piece(dest), "locked behind a transform the landing was not decided on"
+            assert g.piece == p, "our piece should stand where it was"
+            assert g.st.locks_dropped == 1
+            for at, (_, wc) in (await stream_cells(g)).items():
+                assert not (wc.o and wc.pi == 0), f"a settled cell of ours at {at}: {wc}"
+            # The register is ours again: the lock, decided now, lands.
+            assert await g.lock_piece(Active(p.pt, p.orient, g.drop_row_shared(p), p.col)), "the lock, decided again, was dropped"
+            await assert_converged(g)
+
+
+async def test_lock_waits_for_a_transform_to_arrive_whole():
+    """No lock is decided on a view that holds a teammate's transform in
+    part: its txn register folded, its last message not yet."""
+    async with ServerEnv() as env:
+        g = await env.shared_test_game(MODE_TEAMS, 0, 2)
+        async with g.mu:
+            p, dest = await gated_lock_landing(g)
+            g.note_transform_batch(True, "a-batch", False)  # the register: the batch is open
+            assert g.transform_in_part()
+            assert not await g.lock_piece(dest), "locked on a view that held a transform in part"
+            assert g.piece == p, "our piece should stand where it was"
+            g.note_transform_batch(False, "another", True)  # another batch's end closes nothing
+            g.note_transform_batch(False, "a-batch", False)
+            assert g.transform_in_part(), "the transform closed before its last message"
+            g.note_transform_batch(False, "a-batch", True)  # its last message: whole
+            assert not g.transform_in_part(), "the transform is still open after its last message"
+            g.note_transform_batch(True, "alone", True)  # a register alone in its batch opens nothing
+            assert not g.transform_in_part()
+            assert await g.lock_piece(dest), "the lock was dropped on a whole view"
+            await assert_converged(g)
+
+
+async def test_lock_not_made_into_the_stack_our_own_raise_brought_up():
+    """A landing is locked on the board our view holds when the lock is made,
+    not the one it was worked out on. Between the two the turn can let go of
+    the board (the pipeline settling ahead of the lock) and a transform of
+    OUR OWN commits meanwhile: a raise we applied ourselves. Nothing on the
+    wire turns the lock away then (every sequence it asserts is one the raise
+    itself gave us, the txn register's too) and it settled the piece inside
+    the rows that had just come up."""
+    async with ServerEnv() as env:
+        g = await env.shared_test_game(MODE_TEAMS, 0, 2)
+        g.holes = 1
+        async with g.mu:
+            _, placed, topped = await g.spawn()
+            assert placed and not topped
+            p = g.piece
+            dest = Active(p.pt, p.orient, g.drop_row_shared(p), p.col)  # on the floor, as the board stands
+            g.garbage_owed = 2
+        await g.apply_owed_garbage()  # two rows come up, into the landing
+        async with g.mu:
+            assert g.txn_applied == 2, "the raise did not commit"
+            assert not await g.lock_piece(dest), "locked into the rows our own raise brought up"
+            assert g.piece == p, f"our piece: {g.piece}, want it standing at {p}"
+            snap = await stream_cells(g)
+            for c in dest.cells():
+                wc = snap[c][1] if c in snap else None
+                assert wc is None or not wc.o or wc.g, f"the landing's cell {c} on the stream: {wc}"
+            for c in p.cells():
+                wc = snap[c][1] if c in snap else None
+                assert wc is not None and wc.a and wc.pi == 0, f"our cell {c} on the stream: {wc}"

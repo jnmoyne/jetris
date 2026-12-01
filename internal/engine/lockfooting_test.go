@@ -348,3 +348,130 @@ func TestLockNotMadeBesideAPieceAClearMoved(t *testing.T) {
 		t.Errorf("seat 0 has active cells of %d pieces on the stream: %v", len(strays), strays)
 	}
 }
+
+// TestHardDropNotMadePastARisenStack: a raise that changes none of the cells
+// a lock names. Under the landing the stack is a cell, a hole, a cell — the
+// two cells alike — and a teammate raises it two rows in the drop's round
+// trip: what comes up into the landing's rows is the hole, and what comes
+// into the footing's place is the footing's image, so every cell the lock
+// writes or rewrites reads, and is sequenced, exactly as it was decided.
+// The lock committed where it was decided: standing on the stack, clear of
+// it, and under the cell that had risen into the piece's way down. On a
+// board behind the gate the lock asserts the txn register too — that no
+// transform committed since its landing was decided — and the drop is made
+// again on the board the raise left: the piece lands on what rose.
+func TestHardDropNotMadePastARisenStack(t *testing.T) {
+	js, gameID, engines := setupTeamsGame(t)
+	p0, p1 := engines[0], engines[1]
+	pf := p0.Playfield()
+	bottom := pf.Height - 1
+	piece := *pf.ActivePieceForPlayer(0)
+	// The column under the piece's leftmost cell: a cell on the floor, a
+	// hole, a cell like the first.
+	col := pf.Width
+	for _, c := range piece.Cells() {
+		col = min(col, c[1])
+	}
+	like := game.Cell{Occupied: true, PieceType: game.PieceL, PlayerIdx: 0}
+	row := make([]game.Cell, pf.Width)
+	row[col] = like
+	publishTeamRowCells(t, js, gameID, 0, bottom, row)
+	publishTeamRowCells(t, js, gameID, 0, bottom-2, row)
+	waitUntil(t, 3*time.Second, func() bool {
+		cur := p0.Playfield()
+		return cur.Rows[bottom].Cells[col].Occupied && cur.Rows[bottom-2].Cells[col].Occupied
+	}, "the stack to apply")
+	decided := game.HardDropDestinationCoop(piece, p0.Playfield(), 0)
+	idx0 := p0.PieceIdx()
+
+	var once sync.Once
+	p0.testHookBeforeLockPublish = func() {
+		once.Do(func() {
+			payload, _ := json.Marshal(GarbageRegister{Total: 2, By: 2})
+			if _, err := js.Publish(context.Background(), config.TeamGarbageSubject(gameID, 0), payload); err != nil {
+				t.Error(err)
+			}
+			waitUntil(t, 5*time.Second, func() bool { return p1.Playfield().AdversarialRowCount() == 2 }, "the teammate's raise")
+		})
+	}
+	p0.HardDrop()
+	waitUntil(t, 5*time.Second, func() bool { return p0.PieceIdx() > idx0 }, "p0's piece to lock")
+	time.Sleep(300 * time.Millisecond)
+
+	snap, _, _, _, err := p0.fetchBoardSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := snap.AdversarialRowCount(); n != 2 {
+		t.Fatalf("%d garbage rows on the board, want 2", n)
+	}
+	// The stack, two rows up: the overhang is now right over the landing
+	// that was decided, and the piece belongs on top of it.
+	risen := bottom - 4
+	if got := snap.Rows[risen].Cells[col]; got != like {
+		t.Fatalf("the risen cell (%d,%d) on the stream: %+v", risen, col, got)
+	}
+	lowest, cells := -1, 0
+	for r, rw := range snap.Rows {
+		for _, c := range rw.Cells {
+			if c.Occupied && !c.Active && !c.Adversarial && c.PieceType == piece.Type {
+				cells++
+				lowest = max(lowest, r)
+			}
+		}
+	}
+	if cells != 4 {
+		t.Fatalf("%d settled cells of the piece on the stream, want 4", cells)
+	}
+	if lowest >= risen {
+		t.Errorf("the piece settled down to row %d — where it was decided (row %d), past the cell that rose to row %d", lowest, lowestRow(decided), risen)
+	}
+}
+
+// TestLockWaitsForATransformToArriveWhole: a crewmate's transform reaches
+// the replica a message at a time, its txn register first. Between that and
+// the batch's last message the board is neither the one before the
+// transform nor the one after, while the register the lock would assert is
+// already the transform's own: no lock is made on it.
+func TestLockWaitsForATransformToArriveWhole(t *testing.T) {
+	const gameID = "team-transform-in-part"
+	js, a := startOneTeamEngine(t, gameID)
+	ctx := context.Background()
+	idx0 := a.PieceIdx()
+	waitUntil(t, 10*time.Second, func() bool {
+		cur := a.Playfield()
+		p := cur.ActivePieceForPlayer(0)
+		if p == nil {
+			return false
+		}
+		if *p == game.HardDropDestinationCoop(*p, cur, 0) {
+			return true
+		}
+		a.MoveDown()
+		return false
+	}, "the piece to rest on the floor")
+	a.mu.Lock()
+	a.transformOpen, a.transformOpenAt = "a-batch-in-part", time.Now()
+	a.mu.Unlock()
+	a.lockPieceIfGrounded(ctx)
+	if a.PieceIdx() != idx0 || a.Playfield().ActivePieceForPlayer(0) == nil {
+		t.Fatal("the piece locked on a board that held a transform in part")
+	}
+
+	// The transform, whole: a teammate's batch of the register and a cell.
+	// Its last message closes it on the replica, and the lock is made.
+	cell, _ := game.Cell{Occupied: true, PieceType: game.PieceL, PlayerIdx: 1}.Marshal()
+	reg, _ := json.Marshal(TxnRegister{Applied: 0, Op: txnOpVacate, By: 1})
+	if _, err := natspkg.PublishMoveAtomically(ctx, js, []natspkg.CellUpdate{
+		{Subject: config.TeamTxnSubject(gameID, 0), Payload: reg, ExpectLastSeq: 0},
+		{Subject: config.TeamCellSubject(gameID, 0, a.Playfield().Height-1, a.Playfield().Width-1), Payload: cell, Expect: natspkg.ExpectNone},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 3*time.Second, func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.txnSeq != 0 && !a.transformOpenLocked()
+	}, "the transform to arrive whole")
+	waitUntil(t, 5*time.Second, func() bool { return a.PieceIdx() > idx0 }, "the piece to lock")
+}

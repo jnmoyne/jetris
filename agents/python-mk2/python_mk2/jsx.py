@@ -15,6 +15,8 @@ H_BATCH_ID = "Nats-Batch-Id"
 H_BATCH_SEQ = "Nats-Batch-Sequence"
 H_BATCH_COMMIT = "Nats-Batch-Commit"
 H_EXPECT_LAST = "Nats-Expected-Last-Subject-Sequence"
+# With H_EXPECT_LAST: the expectation is of THIS subject, not the message's own.
+H_EXPECT_SUBJ = "Nats-Expected-Last-Subject-Sequence-Subject"
 H_TTL = "Nats-TTL"
 
 # Wrong-expected-sequence rejections: the two err_codes the server uses for

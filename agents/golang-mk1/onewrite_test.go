@@ -210,3 +210,60 @@ func TestMergeCellsOneWriteACell(t *testing.T) {
 		}
 	}
 }
+
+// A raise of our own that lifts our own piece is written through to our view
+// of our cells, like any other write of ours: the echo of a batch we
+// published is folded by nobody (foldCell skips a sequence we already hold),
+// so the cells the piece left stayed ours in ownAct — strays, for the next
+// write of the piece to sweep. That write vacated them with the raise's own
+// sequences, and one of them was the stack by then: the row that had risen
+// into the piece's place lost the cells under it (a 2v2 at mixed round
+// trips, the team being buried: a hole punched in the stack on the write
+// after every such raise).
+func TestOwnRaiseThatLiftsOurPieceLeavesNoStray(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	g := pipelineTestGame(t, ctx, pubPessimistic)
+	g.mode, g.holes = modeTeams, 1
+	g.mu.Lock()
+	p := active{2 /*T*/, 0, g.height() - 8, 3}
+	g.piece = &p
+	low := 0
+	for _, c := range pieceCells(p.pt, p.orient, p.row, p.col) {
+		low = max(low, c.r)
+	}
+	// The stack, right under the piece.
+	settled := wireCell{O: true, T: 3, Pi: 1}
+	for c := 1; c < g.w; c++ {
+		g.locked[cell{low + 1, c}] = settled
+	}
+	seedBoard(t, ctx, g)
+	g.garbageOwed = 1
+	g.mu.Unlock()
+
+	g.applyOwedGarbage(ctx)
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	lifted := active{p.pt, p.orient, p.row - 1, p.col}
+	if g.piece == nil || *g.piece != lifted {
+		t.Fatalf("our piece: %+v, want it lifted to %+v", g.piece, lifted)
+	}
+	if s := g.strayOwnCells(); len(s) != 0 {
+		t.Errorf("stray cell(s) of ours after our own raise: %v", s)
+	}
+	// The next write of the piece — a step aside — sweeps what it takes for
+	// strays of ours; none of them may be the stack.
+	if !g.publishPieceMove(ctx, active{lifted.pt, lifted.orient, lifted.row, lifted.col + 1}) {
+		t.Fatal("the piece did not move")
+	}
+	snap, err := g.fetchBoard(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for c := 1; c < g.w; c++ {
+		if m := snap[cell{low, c}]; m.wc != settled {
+			t.Errorf("the risen stack at %v on the stream: %+v", cell{low, c}, m.wc)
+		}
+	}
+}

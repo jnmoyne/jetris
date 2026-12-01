@@ -598,6 +598,29 @@ must be "all settled AND some non-`g` cell", not "all settled AND no `g` cell".
     built. A clear of any row at or under that cell moves it (what comes down
     into it is your landing's own column, empty), so one cell sees every clear
     that matters.
+  - **On a board behind the gate (a team's; the crew's when its floor rises),
+    make that message assert the txn register instead**: the same rewrite of
+    the footing, with `Nats-Expected-Last-Subject-Sequence` at the sequence
+    you hold for the board's txn register and
+    `Nats-Expected-Last-Subject-Sequence-Subject` naming it (§4.4) — "no
+    transform has committed since I decided this landing". The cells a lock
+    names do not see every transform: a raise of two rows over a cell, a
+    hole and a like cell brings the hole up into your landing and the
+    footing's image into its place, changes nothing you wrote or expected,
+    and your lock commits past the cell that rose into your piece's way
+    down. Every transform moves the register; nothing but a transform
+    changes a settled cell, so the one assertion covers the footing's own.
+    On a rejection, refetch the register *before* the board (a transform
+    between the two then leaves the register behind, never ahead), and if it
+    moved, plan the piece again.
+  - **And do not decide a lock on a transform you hold in part.** A
+    transform reaches your consumer a message at a time, its txn register
+    first; until the batch's last message (it carries `Nats-Batch-Commit`,
+    and every message its `Nats-Batch-Id`) your board is neither the one
+    before nor the one after, while the register you would assert is already
+    the transform's. Track it — open on a newer register that is not alone
+    in its batch, closed on that batch's last message — and plan again
+    instead of locking while it is open.
   - **And every cell the lock writes carries its expectation too** — the
     landing's cells, the cells of your piece it vacates — at the sequences
     you held when you computed the landing. The footing is one witness, and
@@ -607,6 +630,18 @@ must be "all settled AND some non-`g` cell", not "all settled AND no `g` cell".
     footing reads as it did, was never written, and the stack has risen into
     your landing — a lock with no expectation on its own cells is written
     straight through it. On a shared board a lock is a CAS batch, whole.
+  - **And look at your own board once more as you build the lock.** The
+    expectations above turn away what you did *not* see. A transform of your
+    **own** — a raise you applied yourself, on another task, while the turn
+    that was about to lock waited for its pipeline to settle — hands you
+    every sequence the lock will assert, the txn register's too: a landing
+    worked out before it is written straight into the rows it brought up,
+    and nothing on the wire objects. So a lock is decided and built in one
+    look at the board, with nothing awaited in between; and whatever was
+    worked out before the turn let go of the board (the walk, the drop row)
+    is worked out again after. As the last line of defence, a lock whose
+    landing your own view holds taken — a settled cell, a teammate's piece —
+    or standing on nothing is not published: plan again.
   - **A rejection (a CAS conflict) means nothing was written**: your piece is
     still active where the stream has it. Refetch the board and plan the piece
     again from there. **Never re-publish the lock from what you had** — a
@@ -900,7 +935,14 @@ each lock of yours:
    let every move, lock and spawn of yours vacate any cell of yours that is
    no part of the piece you hold, in the same batch: a stray of your own is
    an obstacle nobody else may clear for 10 s, and it held a crewmate's spawn
-   box for the rest of a game once. Watch the listing while you play: the roster it
+   box for the rest of a game once. Write your own **transforms** through to
+   that record as you do your moves: the echo of a batch whose sequences you
+   already hold is one you skip, so a raise of yours that lifts your own
+   piece otherwise leaves the cells it left yours on your books — and the
+   piece's next write vacates them as strays, at sequences the raise itself
+   gave you, when one of them is the stack by then (a hole punched in the
+   risen rows, after every such raise, on the side being buried). And never
+   sweep, as a stray, a cell your board holds settled or a teammate's. Watch the listing while you play: the roster it
    holds is who is seated — a seat gone means that player's piece may go,
    the deal may change (`split_pieces`), and a playfield nobody holds a seat
    on any more is OUT of a multi-playfield game (the last one left wins; a
@@ -1016,6 +1058,7 @@ each lock of yours:
   `agents/golang-mk2/lock_server_test.go`,
   `agents/python-mk2/tests/test_lock_server.py`,
   `internal/engine/lockfooting_test.go`).
+- **The register, deterministically**: on a team board, with a landing that has a footing, publish a txn register message from another connection and touch no cell; the lock decided before must be rejected and nothing settled written, and decided again it must land (`TestLockAssertsNoTransformSinceItsLanding`, `TestLockWaitsForATransformToArriveWhole` in both Go agents and their python twins; `TestHardDropNotMadePastARisenStack` in the engine has a teammate's engine make the raise that no cell tells of).
 - **The retry, deterministically**: with two rows of like cells under your
   landing, write a settled cell into the landing from another connection (the
   stack a raise brought up; the footing untouched, as the raise leaves it)
@@ -1056,7 +1099,10 @@ each lock of yours:
 - [ ] CAS-failure flashes broadcast on `jetris.flash.<id>.<name>` (core NATS)
 - [ ] Gravity, lock-in, clears, garbage, spawn rules implemented
 - [ ] On a shared playfield, every cell message of a gated transform (collapse, raise, vacate) carries the sequence you hold for it — the gate does not see a teammate's lock — and a rejected transform is projected again off the refetched board (§4.4)
+- [ ] On a board behind the gate, the footing's message of a lock asserts the txn register (the for-subject expectation) at the sequence held when the landing was computed, and no lock is decided while a transform's batch is only partly folded (its register in, its `Nats-Batch-Commit` message not yet) (§4.3)
 - [ ] On a shared playfield, every lock is a CAS batch — each cell it writes at the sequence held when the landing was computed — and asserts its footing, a settled cell under the landing written again as it is; a rejected lock is planned again on the refetched board, or retried only once the piece is seen where it was, the landing free of settled cells and the footing unmoved by sequence — never re-published as it was (§4.3)
+- [ ] A lock is decided and built in one look at the board — nothing awaited between working out the landing and writing it, and a landing your own view holds taken or unsupported is never published: a transform of your own (a raise you applied meanwhile) gives you every sequence the lock asserts (§4.3)
+- [ ] Your own transforms are written through to your record of your own active cells, and a stray sweep never vacates a cell your board holds settled or a teammate's (§5)
 - [ ] On a shared playfield, your pieces spawned at your point among the seats PRESENT — one `extra_columns` step from your neighbours, the group centred on the board, alone in the middle of it — recomputed from the listing's roster at every spawn (§2/§3/§5 of the gameplays)
 - [ ] On a shared playfield with the meta's `split_pieces`, pieces drawn from YOUR seat's ration — the deal computed off `seed` and the seats of your playfield for your slot, and in an open game re-dealt among the seats PRESENT whenever the roster changes (§1.2)
 - [ ] Your `seat` taken as the lowest free one at the join, kept as your player index, never renumbered

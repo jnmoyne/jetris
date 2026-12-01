@@ -345,3 +345,152 @@ func TestLockDroppedWhenATransformMovedThePiece(t *testing.T) {
 		}
 	}
 }
+
+// gatedLockLanding spawns our piece on a team's board over one row of
+// settled cells — a landing with a footing, behind the gate — and returns
+// the piece and its landing.
+func gatedLockLanding(t *testing.T, ctx context.Context, g *Game) (active, active) {
+	t.Helper()
+	if _, placed, topped := g.spawn(ctx); !placed || topped {
+		t.Fatalf("spawn: placed %v topped %v", placed, topped)
+	}
+	p := *g.piece
+	h := g.height()
+	settled := wireCell{O: true, T: 3, Pi: 1}
+	for _, c := range pieceCells(p.pt, p.orient, p.row, p.col) {
+		at := cell{h - 1, c.c}
+		if _, ok := g.locked[at]; !ok {
+			g.seqs[at] = publishCell(t, ctx, g, at, &settled)
+			g.locked[at] = settled
+		}
+	}
+	dest := active{p.pt, p.orient, g.dropRowShared(p), p.col}
+	if _, _, ok := g.footing(pieceCells(dest.pt, dest.orient, dest.row, dest.col)); !ok {
+		t.Fatal("the landing has no footing")
+	}
+	return p, dest
+}
+
+// A lock behind the gate asserts that no transform committed since its
+// landing was decided: the txn register, at the sequence we hold. Not every
+// transform moves a cell the lock names — a raise that brings holes up into
+// the landing, and into the footing's place a cell that is its image,
+// changes none of them — and the lock committed where it was decided, past
+// what had risen into the piece's way down. Here a transform commits behind
+// our back and touches no cell at all: the register alone turns the lock
+// away, and with nothing in the way the same lock lands.
+func TestLockAssertsNoTransformSinceItsLanding(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	g := sharedTestGame(t, ctx, modeTeams, 0, 2)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	p, dest := gatedLockLanding(t, ctx, g)
+	if _, err := g.a.js.Publish(ctx, g.txnSubject(), []byte(`{"applied":0,"op":"shrink","by":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	if g.lockPiece(ctx, dest) {
+		t.Fatal("locked behind a transform the landing was not decided on")
+	}
+	if g.piece == nil || *g.piece != p {
+		t.Errorf("our piece: %+v, want it standing at %+v", g.piece, p)
+	}
+	snap, err := g.fetchBoard(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for at, m := range snap {
+		if m.wc.O && m.wc.Pi == 0 {
+			t.Errorf("a settled cell of ours at %v: %+v", at, m.wc)
+		}
+	}
+	// The register is ours again: the lock, decided now, lands.
+	if !g.lockPiece(ctx, active{p.pt, p.orient, g.dropRowShared(p), p.col}) {
+		t.Fatal("the lock, decided again, was dropped")
+	}
+	assertConverged(t, ctx, g)
+}
+
+// No lock is decided on a view that holds a teammate's transform in part:
+// its txn register folded, its last message not yet.
+func TestLockWaitsForATransformToArriveWhole(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	g := sharedTestGame(t, ctx, modeTeams, 0, 2)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	p, dest := gatedLockLanding(t, ctx, g)
+	g.noteTransformBatch(true, "a-batch", false) // the register: the batch is open
+	if !g.transformInPart() || g.lockPiece(ctx, dest) {
+		t.Fatal("locked on a view that held a transform in part")
+	}
+	if g.piece == nil || *g.piece != p {
+		t.Errorf("our piece: %+v, want it standing at %+v", g.piece, p)
+	}
+	g.noteTransformBatch(false, "another", true) // another batch's end closes nothing
+	g.noteTransformBatch(false, "a-batch", false)
+	if !g.transformInPart() {
+		t.Fatal("the transform closed before its last message")
+	}
+	g.noteTransformBatch(false, "a-batch", true) // its last message: whole
+	if g.transformInPart() {
+		t.Fatal("the transform is still open after its last message")
+	}
+	g.noteTransformBatch(true, "alone", true) // a register alone in its batch opens nothing
+	if g.transformInPart() {
+		t.Fatal("a register alone in its batch left a transform open")
+	}
+	if !g.lockPiece(ctx, dest) {
+		t.Fatal("the lock was dropped on a whole view")
+	}
+	assertConverged(t, ctx, g)
+}
+
+// A landing is locked on the board our view holds when the lock is made, not
+// the one it was worked out on. Between the two the turn can let go of the
+// board — the pipeline settling ahead of the lock — and a transform of OUR
+// OWN commits meanwhile: a raise we applied ourselves. Nothing on the wire
+// turns the lock away then — every sequence it asserts is one the raise
+// itself gave us, the txn register's too — and it settled the piece inside
+// the rows that had just come up (a 2v2 at mixed round trips: a Z written
+// over four cells of garbage two rows under the surface).
+func TestLockNotMadeIntoTheStackOurOwnRaiseBroughtUp(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	g := sharedTestGame(t, ctx, modeTeams, 0, 2)
+	g.holes = 1
+	g.mu.Lock()
+	if _, placed, topped := g.spawn(ctx); !placed || topped {
+		g.mu.Unlock()
+		t.Fatalf("spawn: placed %v topped %v", placed, topped)
+	}
+	p := *g.piece
+	dest := active{p.pt, p.orient, g.dropRowShared(p), p.col} // on the floor, as the board stands
+	g.garbageOwed = 2
+	g.mu.Unlock()
+
+	g.applyOwedGarbage(ctx) // two rows come up, into the landing
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.txnApplied != 2 {
+		t.Fatalf("rows applied: %d, want 2 (the raise did not commit)", g.txnApplied)
+	}
+	if g.lockPiece(ctx, dest) {
+		t.Fatal("locked into the rows our own raise brought up")
+	}
+	if g.piece == nil || *g.piece != p {
+		t.Errorf("our piece: %+v, want it standing at %+v", g.piece, p)
+	}
+	snap := streamCells(t, ctx, g)
+	for _, c := range pieceCells(dest.pt, dest.orient, dest.row, dest.col) {
+		if m := snap[c]; m.wc.O && !m.wc.G {
+			t.Errorf("the landing's cell %v on the stream: %+v, want the raise's row as it was", c, m.wc)
+		}
+	}
+	for _, c := range pieceCells(p.pt, p.orient, p.row, p.col) {
+		if m := snap[c]; !m.wc.A || m.wc.Pi != 0 {
+			t.Errorf("our cell %v on the stream: %+v", c, m.wc)
+		}
+	}
+}

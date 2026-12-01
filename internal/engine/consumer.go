@@ -42,6 +42,13 @@ func (e *Engine) runConsumer(ctx context.Context, pf *game.Playfield, filterSubj
 			if md != nil {
 				seq = md.Sequence.Stream
 			}
+			// The batch the message committed in, and whether it is that
+			// batch's last: how a transform is known to have arrived whole.
+			var batchID string
+			var batchEnd bool
+			if h := msg.Headers(); h != nil {
+				batchID, batchEnd = h.Get(batchIDHeader), h.Get(batchCommitHeader) != ""
+			}
 
 			// Complete a pending RTT measurement BEFORE the register/cell
 			// branch: a gated transform's batch puts the txn register first,
@@ -59,7 +66,11 @@ func (e *Engine) runConsumer(ctx context.Context, pf *game.Playfield, filterSubj
 				continue
 			}
 			if config.IsTxnSubject(subject) {
-				e.handleTxnRegisterEcho(ctx, isOpponent, msg.Data(), seq)
+				open := batchID
+				if batchEnd {
+					open = "" // a register alone in its batch: nothing follows it
+				}
+				e.handleTxnRegisterEcho(ctx, isOpponent, msg.Data(), seq, open)
 				continue
 			}
 
@@ -76,6 +87,9 @@ func (e *Engine) runConsumer(ctx context.Context, pf *game.Playfield, filterSubj
 			e.mu.Lock()
 			pf.Apply(rowIdx, colIdx, cell, seq)
 			if !isOpponent {
+				if batchEnd && batchID == e.transformOpen {
+					e.transformOpen = "" // the transform is on the replica whole
+				}
 				if e.echoField != nil {
 					// The echo-only replica (EchoSnapshot): what the stream
 					// has delivered, and nothing the engine wrote through

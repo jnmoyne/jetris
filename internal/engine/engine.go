@@ -35,6 +35,11 @@ const (
 // cells as one transaction.
 const batchIDHeader = "Nats-Batch-Id"
 
+// batchCommitHeader is the header the server stores on the LAST message of
+// an atomic batch: the consumer's mark that a batch has been delivered whole
+// (transformOpen).
+const batchCommitHeader = "Nats-Batch-Commit"
+
 // Engine manages a single game session.
 type Engine struct {
 	gameID      string
@@ -282,11 +287,17 @@ type Engine struct {
 	// instead of handleLockIn. opponentGarbage caches each opponent/opposing-
 	// team board's garbage register (keyed like opponentPlayfields) so the
 	// attacker-side CAS-add bump starts from the replica.
-	garbageOwed     int
-	garbageOwedSeq  uint64
-	garbageOwedBy   int
-	txnApplied      int
-	txnSeq          uint64
+	garbageOwed    int
+	garbageOwedSeq uint64
+	garbageOwedBy  int
+	txnApplied     int
+	txnSeq         uint64
+	// transformOpen is the batch of a crewmate's transform the consumer is
+	// in the middle of delivering — its txn register applied, its last
+	// message not yet (transformOpenLocked) — and transformOpenAt when it
+	// opened. Guarded by e.mu.
+	transformOpen   string
+	transformOpenAt time.Time
 	toppedByShrink  bool
 	opponentGarbage map[string]opponentLedger
 
@@ -1488,6 +1499,7 @@ func (e *Engine) spawnPiece(ctx context.Context, locked bool) {
 	affected = e.sweepRowsLocked(e.playfield, affected) // a cell of ours left behind goes with the spawn, vacated
 	rows := e.playfield.ProjectMove(affected, &p, e.playerIdx)
 	cells := diffCells(e.playfield.Rows, rows)
+	seqs := e.decidedSeqsLocked(cells)
 	// Cells to flash if this spawn is ultimately dropped by CAS.
 	flashCells := p.Cells()
 	if !locked {
@@ -1501,7 +1513,7 @@ func (e *Engine) spawnPiece(ctx context.Context, locked bool) {
 		// merge-retry on CAS failure: refetch the latest cells from the
 		// stream, keep ours where allowed, retry. This is the only
 		// CAS path in the engine that retries; player moves never do.
-		if !e.publishProjectedCellsWithMergeRetry(ctx, cells, flashCells, locked) {
+		if !e.publishProjectedCellsWithMergeRetry(ctx, cells, seqs, flashCells, locked) {
 			// The spawn did not land: under another player's piece by the
 			// time it reached the stream, or lost to the wire. Deferred,
 			// like a spawn blocked on the replica — the consumer's next
@@ -1524,7 +1536,7 @@ func (e *Engine) spawnPiece(ctx context.Context, locked bool) {
 	} else {
 		// Competitive: each player writes their own subjects, so a race is
 		// extremely unlikely, but if CAS ever does reject the spawn we flash too.
-		e.publishProjectedCells(ctx, cells, flashCells, locked)
+		e.publishProjectedCells(ctx, cells, seqs, flashCells, locked)
 	}
 
 	// Mark the piece as seen for the consumer's lock-in edge detector, AFTER
@@ -1745,11 +1757,12 @@ func (e *Engine) attemptHold(ctx context.Context) error {
 	affected := e.sweepRowsLocked(e.playfield, affectedRowsUnion(p, &np))
 	rows := e.playfield.ProjectMove(affected, &np, e.playerIdx)
 	cells := diffCells(e.playfield.Rows, rows)
+	seqs := e.decidedSeqsLocked(cells)
 	flashCells := p.Cells()
 	outgoing := p.Type
 	e.mu.Unlock()
 
-	if !e.publishProjectedCells(ctx, cells, flashCells, false) {
+	if !e.publishProjectedCells(ctx, cells, seqs, flashCells, false) {
 		return nil // lost its CAS race: dropped and flashed, the slot untouched
 	}
 
@@ -2187,15 +2200,50 @@ func (e *Engine) transitionGameToFinished(ctx context.Context) {
 // CAS write — player moves, gravity ticks, and spawns alike. Pass nil flashCells
 // to suppress the flash. Reports whether the batch committed (an empty batch
 // trivially did).
-func (e *Engine) publishProjectedCells(ctx context.Context, cells map[game.CellPos]game.Cell, flashCells [][2]int, locked bool) bool {
-	return e.publishProjectedCellsFlash(ctx, cells, flashCells, nil, locked)
+//
+// seqs is the sequences the batch's cells had when it was computed
+// (decidedSeqsLocked; nil: the ones the replica holds when the batch is
+// built): what it expects.
+func (e *Engine) publishProjectedCells(ctx context.Context, cells map[game.CellPos]game.Cell, seqs map[game.CellPos]uint64, flashCells [][2]int, locked bool) bool {
+	return e.publishProjectedCellsFlash(ctx, cells, seqs, flashCells, nil, locked)
+}
+
+// decidedSeqsLocked is the sequence the acked replica holds for every cell
+// of a batch just computed off it — but the cells a step still in flight has
+// written, whose sequences only that step's ack will tell (buildStepUpdates
+// sees to those). Taken in the same hold of the replica as the projection,
+// it is what the batch must expect: the replica is let go between the
+// projection and the batch being built, and a crewmate's write the consumer
+// applies in that gap — a raise that brought the stack up into the cells a
+// step is going to — would hand the batch a fresh sequence for a cell it
+// was not computed on. Fresh, it matches, and the batch commits over what
+// is there. Call with e.mu held.
+func (e *Engine) decidedSeqsLocked(cells map[game.CellPos]game.Cell) map[game.CellPos]uint64 {
+	seqs := make(map[game.CellPos]uint64, len(cells))
+	for k := range cells {
+		if e.inflightCells[k] == 0 {
+			seqs[k] = e.playfield.CellLastSeq(k.Row, k.Col)
+		}
+	}
+	return seqs
+}
+
+// expectDecided gives a batch's own-subject expectations the sequences its
+// cells had when it was computed (seqs; a cell it does not hold keeps the
+// one the batch was built with). keys and updates run in step.
+func expectDecided(keys []game.CellPos, updates []natspkg.CellUpdate, seqs map[game.CellPos]uint64) {
+	for i, k := range keys {
+		if seq, ok := seqs[k]; ok && updates[i].Expect == natspkg.ExpectOwnSubject {
+			updates[i].ExpectLastSeq = seq
+		}
+	}
 }
 
 // publishProjectedCellsFlash is publishProjectedCells for a STEP of the
 // piece: targetCells is where the piece wanted to be, carried on the flash
 // (EngineUpdate.FlashTargetCells) so a UI that pre-rendered the move can
 // flash that outline rather than the piece where it stood.
-func (e *Engine) publishProjectedCellsFlash(ctx context.Context, cells map[game.CellPos]game.Cell, flashCells, targetCells [][2]int, locked bool) bool {
+func (e *Engine) publishProjectedCellsFlash(ctx context.Context, cells map[game.CellPos]game.Cell, seqs map[game.CellPos]uint64, flashCells, targetCells [][2]int, locked bool) bool {
 	if len(cells) == 0 {
 		return true
 	}
@@ -2210,6 +2258,7 @@ func (e *Engine) publishProjectedCellsFlash(ctx context.Context, cells map[game.
 		log.Printf("build batch: %v", err)
 		return false
 	}
+	expectDecided(keys, updates, seqs)
 
 	t0 := time.Now()
 	seq, err := natspkg.PublishMoveAtomically(ctx, e.js, updates)
@@ -2379,8 +2428,8 @@ func (e *Engine) buildBatchUpdatesFrom(pf *game.Playfield, keys []game.CellPos, 
 // that holds a settled cell by the time of the retry is never written
 // through and never vacated (refetchAndMerge). Reports whether the batch
 // committed.
-func (e *Engine) publishProjectedCellsWithMergeRetry(ctx context.Context, cells map[game.CellPos]game.Cell, flashCells [][2]int, locked bool) bool {
-	committed, _ := e.publishMergeRetry(ctx, cells, flashCells, locked, nil)
+func (e *Engine) publishProjectedCellsWithMergeRetry(ctx context.Context, cells map[game.CellPos]game.Cell, seqs map[game.CellPos]uint64, flashCells [][2]int, locked bool) bool {
+	committed, _ := e.publishMergeRetry(ctx, cells, seqs, flashCells, locked, nil)
 	return committed
 }
 
@@ -2409,19 +2458,33 @@ type lockFoot struct {
 // built, which the consumer may have moved on from: an expectation read
 // after a crewmate's transform was applied is fresh, matches, and guards
 // nothing.
+//
+// On a board behind the gate (a team's, a crew's whose floor rises) a lock
+// that stands on the stack asserts one thing more: that NO transform
+// committed since its landing was decided (gated, txnSeq — the txn
+// register's sequence of then, which every transform moves). The cells a
+// lock names do not see every transform: a raise changes none of them when
+// the cells it brings up into the landing's rows are holes and the cell it
+// brings into the footing's place is the footing's image — the lock then
+// committed where it was decided, standing on the stack and clear of it,
+// and past the cells that had risen into the piece's way down.
 type pieceIntent struct {
 	piece   game.Piece
 	landing game.Piece
 	foot    *lockFoot
 	seqs    map[game.CellPos]uint64
+	gated   bool
+	txnSeq  uint64
 }
 
 // movedCell is a cell the stream no longer holds as a lock was decided on
-// it, with the sequence the replica had for it then: what a hard drop waits
-// for the replica to move on from before it is made again (awaitMoved).
+// it, with the sequence the replica had for it then — or (txn) the board's
+// txn register, which a transform has moved on: what a hard drop waits for
+// the replica to move on from before it is made again (awaitMoved).
 type movedCell struct {
 	pos game.CellPos
 	seq uint64
+	txn bool
 }
 
 // intentLocked is the intent of the write that takes piece to landing by
@@ -2436,6 +2499,7 @@ func (e *Engine) intentLocked(piece, landing game.Piece, cells map[game.CellPos]
 	in := &pieceIntent{piece: piece, landing: landing, seqs: make(map[game.CellPos]uint64, len(cells)+4)}
 	if settles {
 		in.foot = e.lockFootingLocked(landing)
+		in.gated, in.txnSeq = in.foot != nil && e.gatedBoard(), e.txnSeq
 	}
 	for k := range cells {
 		in.seqs[k] = e.playfield.CellLastSeq(k.Row, k.Col)
@@ -2453,6 +2517,9 @@ func (e *Engine) intentLocked(piece, landing game.Piece, cells map[game.CellPos]
 // first cell that is no longer what the write was decided on — nil when it
 // still stands and may be made again:
 //
+//   - the board's txn register (a gated lock; txnSeq is the stream's): a
+//     transform committed since the landing was decided, and the landing is
+//     decided again on the board it left, whatever the lock's cells read;
 //   - the footing, by content AND by sequence. Content alone is no witness:
 //     a raise brings up, and a collapse brings down, a cell that can be the
 //     image of the one that was there (garbage on garbage, two cells of one
@@ -2469,7 +2536,10 @@ func (e *Engine) intentLocked(piece, landing game.Piece, cells map[game.CellPos]
 //
 // Another seat's active cell in the landing is not this function's: the
 // merge reports the step blocked (refetchAndMerge).
-func (in *pieceIntent) stale(latest map[game.CellPos]game.Cell, latestSeq map[game.CellPos]uint64, playerIdx int) *movedCell {
+func (in *pieceIntent) stale(latest map[game.CellPos]game.Cell, latestSeq map[game.CellPos]uint64, txnSeq uint64, playerIdx int) *movedCell {
+	if in.gated && txnSeq != in.txnSeq {
+		return &movedCell{seq: in.txnSeq, txn: true}
+	}
 	if f := in.foot; f != nil && (latest[f.pos] != f.cell || latestSeq[f.pos] != f.seq) {
 		return &movedCell{pos: f.pos, seq: f.seq}
 	}
@@ -2494,6 +2564,42 @@ func (in *pieceIntent) stale(latest map[game.CellPos]game.Cell, latestSeq map[ga
 		}
 	}
 	return nil
+}
+
+// expectFooting sets what the footing's message of a lock asserts: its own
+// sequence (seq), or — for a lock behind the gate — the board's txn register
+// at the sequence it had when the landing was decided. The message carries
+// one expectation, and a transform is the only thing that ever changes a
+// settled cell: asserting that none committed asserts the footing too.
+func (e *Engine) expectFooting(u *natspkg.CellUpdate, lock *pieceIntent, seq uint64) {
+	if lock != nil && lock.gated {
+		u.Expect, u.ExpectSubject, u.ExpectLastSeq = natspkg.ExpectForSubject, e.txnSubject(), lock.txnSeq
+		return
+	}
+	u.Expect, u.ExpectSubject, u.ExpectLastSeq = natspkg.ExpectOwnSubject, "", seq
+}
+
+// gatedBoard reports a shared board whose transforms go through the txn
+// gate: a team's, and a crew's whose floor rises. (A plain crew's board has
+// no raise, and its collapse moves every piece it matters to.)
+func (e *Engine) gatedBoard() bool {
+	return !e.solo() && (e.gameMode == config.ModeTeams || e.survivalRegisters())
+}
+
+// transformOpenFor bounds how long a transform's batch is taken to be still
+// arriving (transformOpen): its messages are consecutive on the stream, a
+// consumer delivery apart — past this the mark is a consumer that restarted
+// inside the batch, and is let go.
+const transformOpenFor = 2 * time.Second
+
+// transformOpenLocked reports a crewmate's transform the replica has taken
+// in only in part: its txn register has been delivered — the batch's first
+// message — and its last message has not. The board is neither the one
+// before the transform nor the one after it, and a landing decided on it
+// would be asserted against the transform's own register, already seen:
+// the lock waits for the batch's end. Call with e.mu held.
+func (e *Engine) transformOpenLocked() bool {
+	return e.transformOpen != "" && time.Since(e.transformOpenAt) < transformOpenFor
 }
 
 // lockFootingLocked picks the footing of a piece locking at landing: the
@@ -2549,16 +2655,23 @@ func (e *Engine) lockFootingLocked(landing game.Piece) *lockFoot {
 // it, a transform moved the piece — and that nothing was written: the piece
 // is still falling, on the board as it is now. It names the cell that told.
 func (e *Engine) publishLockCells(ctx context.Context, cells map[game.CellPos]game.Cell, flashCells [][2]int, lock *pieceIntent) (committed bool, moved *movedCell) {
-	return e.publishMergeRetry(ctx, cells, flashCells, false, lock)
+	return e.publishMergeRetry(ctx, cells, nil, flashCells, false, lock)
 }
 
 // publishMergeRetry is the merge-retry itself: publishProjectedCellsWithMergeRetry,
 // publishLockCells with a lock's intent, and a step of the piece with its
 // own (publishStep). in is nil for a write that is not the piece's — a
 // spawn, a repair, a vacate.
-func (e *Engine) publishMergeRetry(ctx context.Context, cells map[game.CellPos]game.Cell, flashCells [][2]int, locked bool, lock *pieceIntent) (committed bool, moved *movedCell) {
+//
+// seqs is the sequences the batch's cells had when it was computed (nil:
+// the intent's, or with neither the ones the replica holds when the batch
+// is built): what the first attempt expects.
+func (e *Engine) publishMergeRetry(ctx context.Context, cells map[game.CellPos]game.Cell, seqs map[game.CellPos]uint64, flashCells [][2]int, locked bool, lock *pieceIntent) (committed bool, moved *movedCell) {
 	if len(cells) == 0 {
 		return true, nil
+	}
+	if seqs == nil && lock != nil {
+		seqs = lock.seqs
 	}
 	if e.solo() {
 		// A crew of one shares its board with nobody: the journal (solo.go).
@@ -2577,23 +2690,24 @@ func (e *Engine) publishMergeRetry(ctx context.Context, cells map[game.CellPos]g
 		}
 	}
 
-	// First attempt uses in-memory LastSeq — but for a lock, which expects
-	// the sequences its cells and its footing had when the landing was
+	// First attempt expects the sequences the cells had when the batch was
+	// computed, and a lock's footing the one it had when the landing was
 	// decided: the replica may have taken a transform in since, and its
-	// sequences for the cells with it.
+	// sequences for the cells with it. Behind the gate the footing's message
+	// carries the lock's assertion of the txn register instead — every
+	// transform moves that, and so covers what the footing's own sequence
+	// did.
 	keys := orderedCellKeys(cells)
 	updates, err := e.buildBatchUpdates(keys, cells, locked)
 	if err != nil {
 		log.Printf("build batch: %v", err)
 		return false, nil
 	}
-	if lock != nil {
+	expectDecided(keys, updates, seqs)
+	if foot != nil {
 		for i, k := range keys {
-			if seq, ok := lock.seqs[k]; ok {
-				updates[i].ExpectLastSeq = seq
-			}
-			if foot != nil && k == foot.pos {
-				updates[i].ExpectLastSeq = foot.seq
+			if k == foot.pos {
+				e.expectFooting(&updates[i], lock, foot.seq)
 			}
 		}
 	}
@@ -2729,13 +2843,23 @@ func (e *Engine) refetchAndMerge(ctx context.Context, keys []game.CellPos, cells
 	for i, k := range fetch {
 		subjects[i] = e.cellSubject(k.Row, k.Col)
 	}
+	if lock != nil && lock.gated {
+		subjects = append(subjects, e.txnSubject()) // the transforms the lock asserts none of
+	}
 	msgs, err := natspkg.FetchPlayfieldState(ctx, e.js, e.gameID, subjects)
 	if err != nil {
 		return nil, nil, nil, false, nil, false
 	}
 	latest := make(map[game.CellPos]game.Cell, len(msgs))
 	latestSeq := make(map[game.CellPos]uint64, len(msgs))
+	var txnSeq uint64
 	for _, m := range msgs {
+		if m.Row < 0 {
+			if config.IsTxnSubject(m.Subject) {
+				txnSeq = m.Seq
+			}
+			continue
+		}
 		c, uErr := game.UnmarshalCell(m.Payload)
 		if uErr != nil {
 			return nil, nil, nil, false, nil, false
@@ -2745,7 +2869,7 @@ func (e *Engine) refetchAndMerge(ctx context.Context, keys []game.CellPos, cells
 		latestSeq[pos] = m.Seq
 	}
 	if lock != nil {
-		if moved = lock.stale(latest, latestSeq, e.playerIdx); moved != nil {
+		if moved = lock.stale(latest, latestSeq, txnSeq, e.playerIdx); moved != nil {
 			return nil, nil, nil, false, moved, true
 		}
 	}
@@ -2760,11 +2884,9 @@ func (e *Engine) refetchAndMerge(ctx context.Context, keys []game.CellPos, cells
 			if mErr != nil {
 				return nil, nil, nil, false, nil, false
 			}
-			merged = append(merged, natspkg.CellUpdate{
-				Subject:       e.cellSubject(k.Row, k.Col),
-				Payload:       data,
-				ExpectLastSeq: latestSeq[k],
-			})
+			u := natspkg.CellUpdate{Subject: e.cellSubject(k.Row, k.Col), Payload: data}
+			e.expectFooting(&u, lock, latestSeq[k])
+			merged = append(merged, u)
 			mergedCells[k] = want
 			mergedKeys = append(mergedKeys, k)
 			continue

@@ -96,6 +96,11 @@ type Game struct {
 	survivalKick   chan struct{} // survival: a raise landed on the register (or the game started) — the clock re-arms from it
 	txnApplied     int
 	txnSeq         uint64
+	// transformOpen is the batch of a teammate's transform being folded into
+	// our view — its txn register in, its last message not yet
+	// (noteTransformBatch) — and transformOpenAt when it opened.
+	transformOpen   string
+	transformOpenAt time.Time
 
 	// The gravity clock (execute): nextGravity is when the piece's next row
 	// falls due — set by the spawn, then advanced a step per row owed, so a
@@ -323,6 +328,58 @@ type cellUpd struct {
 	at    cell
 	c     *wireCell // nil vacates
 	guard bool      // carry this cell's CAS expectation whatever the batch (a lock's footing; a teammate's piece in a gated batch, where a shared board's cells all carry theirs anyway — publishGatedBatch)
+	// forTxn makes the message assert the board's txn register, at the
+	// sequence we hold for it, instead of its own subject: a gated lock's
+	// footing (lockPiece).
+	forTxn bool
+}
+
+// gated reports a shared board whose transforms go through the txn gate: a
+// team's, and the crew's while its floor rises.
+func (g *Game) gated() bool {
+	return g.shared() && !(g.mode == modeCooperative && g.survival == "")
+}
+
+// transformOpenFor bounds how long a transform's batch is taken to be still
+// arriving: its messages are consecutive on the stream, a delivery apart.
+const transformOpenFor = 2 * time.Second
+
+// noteTransformBatch follows a teammate's transform onto our view of the
+// board, a message at a time. Its batch opens with the txn register (txn:
+// one newer than ours) and is whole when its last message has been folded
+// (last); between the two the view is neither the board before the
+// transform nor the one after it, while the register a lock asserts is
+// already the transform's own — so no lock is decided on it
+// (transformInPart). Caller holds mu.
+func (g *Game) noteTransformBatch(txn bool, batchID string, last bool) {
+	switch {
+	case txn && last:
+		g.transformOpen = "" // a register alone in its batch: nothing follows it
+	case txn:
+		g.transformOpen, g.transformOpenAt = batchID, time.Now()
+	case last && batchID == g.transformOpen:
+		g.transformOpen = ""
+	}
+}
+
+// transformInPart reports a teammate's transform our view holds in part.
+// Caller holds mu.
+func (g *Game) transformInPart() bool {
+	return g.transformOpen != "" && time.Since(g.transformOpenAt) < transformOpenFor
+}
+
+// expect sets what a batch's message asserts: the board's txn register at
+// the sequence we hold (forTxn — a gated lock's footing: no transform
+// committed since the landing was decided), or with cas the cell's own
+// sequence.
+func (g *Game) expect(h nats.Header, u cellUpd, cas bool) {
+	switch {
+	case u.forTxn:
+		h.Set(hExpectLast, fmt.Sprint(g.txnSeq))
+		h.Set(hExpectSubj, g.txnSubject())
+	case cas:
+		h.Set(hExpectLast, fmt.Sprint(g.seqs[u.at]))
+	}
 }
 
 func category(c *wireCell) int {
@@ -363,9 +420,10 @@ func (g *Game) publishBatch(ctx context.Context, cells []cellUpd, cas bool) erro
 	}
 	if n == 1 {
 		u := cells[0]
-		var h nats.Header
-		if cas || u.guard {
-			h = nats.Header{hExpectLast: []string{fmt.Sprint(g.seqs[u.at])}}
+		h := nats.Header{}
+		g.expect(h, u, cas || u.guard)
+		if len(h) == 0 {
+			h = nil
 		}
 		seq, conflict, err := g.a.casRequest(ctx, g.cellSubject(u.at), payloadBytes(u.c), h)
 		if err != nil {
@@ -384,9 +442,7 @@ func (g *Game) publishBatch(ctx context.Context, cells []cellUpd, cas bool) erro
 	for i, u := range cells {
 		subj := g.cellSubject(u.at)
 		h := nats.Header{hBatchID: []string{batchID}, hBatchSeq: []string{fmt.Sprint(i + 1)}}
-		if cas || u.guard {
-			h.Set(hExpectLast, fmt.Sprint(g.seqs[u.at]))
-		}
+		g.expect(h, u, cas || u.guard)
 		last := i == n-1
 		if last {
 			h.Set(hBatchCommit, "1")
@@ -449,6 +505,17 @@ func (g *Game) strayOwnCells() []cell {
 	var out []cell
 	for at := range g.ownAct {
 		if own[at] || g.inflightCells[at] > 0 {
+			continue
+		}
+		if _, settled := g.locked[at]; settled {
+			// Our view holds the stack there: no cell of ours to vacate,
+			// whatever ownAct was left saying. A sweep never empties a
+			// settled cell.
+			delete(g.ownAct, at)
+			continue
+		}
+		if _, theirs := g.othersAct[at]; theirs {
+			delete(g.ownAct, at) // a crewmate's piece: theirs to keep
 			continue
 		}
 		out = append(out, at)
@@ -546,6 +613,12 @@ func (g *Game) publishGatedBatch(ctx context.Context, txn txnReg, cells []cellUp
 	for i, u := range cells {
 		g.seqs[u.at] = commitSeq - uint64(n-1-(i+1))
 	}
+	// Written through to our own cells too, as publishBatch does: a
+	// transform of ours that moves our own piece (a raise lifting it) leaves
+	// its old cells ours in ownAct otherwise — nobody folds the echo of a
+	// batch we hold the sequences of — and the piece's next write swept them
+	// as strays, vacating whatever the transform had put there: the stack.
+	g.noteOwnWrites(cells)
 	return nil
 }
 
@@ -866,6 +939,30 @@ func (g *Game) footing(dest [4]cell) (cell, wireCell, bool) {
 	return best, g.locked[best], true
 }
 
+// landable reports whether a piece can settle at dest on the board as our
+// view holds it: no cell of the landing taken by the stack or by another
+// seat's falling piece, and something under it to stand on — the floor, or
+// a settled cell that is not its own. Caller holds mu.
+func (g *Game) landable(dest [4]cell) bool {
+	set := cellSet(dest)
+	rests := false
+	for _, c := range dest {
+		if _, settled := g.locked[c]; settled {
+			return false
+		}
+		if _, theirs := g.othersAct[c]; theirs {
+			return false
+		}
+		under := cell{c.r + 1, c.c}
+		if under.r >= g.height() {
+			rests = true
+		} else if _, ok := g.locked[under]; ok && !set[under] {
+			rests = true
+		}
+	}
+	return rests
+}
+
 // lockPiece settles the piece at dest, runs line clears, bumps the piece
 // index. On a board of our own the lock is authoritative — NoCAS: nobody
 // else writes there. On a shared board it is a CAS batch: every cell it
@@ -883,6 +980,13 @@ func (g *Game) footing(dest [4]cell) (cell, wireCell, bool) {
 // stream has it — is the caller's to plan again. It is never published
 // again as it was.
 func (g *Game) lockPiece(ctx context.Context, dest active) bool {
+	if g.gated() && g.transformInPart() {
+		// A teammate's transform our view holds in part: not a board to
+		// settle a piece on, and its txn register — which the lock would
+		// assert — is in already. Nothing is written; the caller plans
+		// again, on the board the transform leaves.
+		return false
+	}
 	old := g.ownActiveCells() // the piece's cells, and any stray of ours: swept with the lock
 	// The hard drop's fall, two points a cell (scoreLock): from where the
 	// piece stood to where it settles — nothing when gravity landed it there.
@@ -892,6 +996,16 @@ func (g *Game) lockPiece(ctx context.Context, dest active) bool {
 	}
 	destCells := pieceCells(dest.pt, dest.orient, dest.row, dest.col)
 	destSet := cellSet(destCells)
+	if !g.landable(destCells) {
+		// The landing was worked out a moment ago, and the turn let go of
+		// the board since (the pipeline settling ahead of the lock): a
+		// transform of our own committed meanwhile — a raise we applied —
+		// or a teammate's write was folded, and the board our view holds is
+		// not the one the landing stood on. Every sequence the lock would
+		// assert is the new board's own, so nothing on the wire would turn
+		// it away. Nothing is written; the caller plans again.
+		return false
+	}
 	lp := g.lockedPayload(dest.pt)
 	var cells []cellUpd
 	for _, c := range destCells {
@@ -904,11 +1018,21 @@ func (g *Game) lockPiece(ctx context.Context, dest active) bool {
 		}
 	}
 	if at, wc, ok := g.footing(destCells); ok {
-		cells = append(cells, cellUpd{at: at, c: &wc, guard: true})
+		// Behind the gate the footing's message asserts the txn register
+		// instead of its own sequence: that NO transform committed since
+		// the landing was decided. Every transform moves the register, and
+		// not every one moves a cell the lock names — a raise that brings
+		// holes up into the landing and the footing's image into its place
+		// changes none of them, and the lock committed past what had risen
+		// into the piece's way down.
+		cells = append(cells, cellUpd{at: at, c: &wc, guard: true, forTxn: g.gated()})
 	}
 	if err := g.publishBatch(ctx, cells, g.shared()); err != nil {
 		if errors.Is(err, errCAS) {
 			g.flash(destCells[:])
+			if g.gated() {
+				g.refreshRegisters(ctx) // the register the next lock asserts — before the board: a transform between the two leaves it behind, never ahead
+			}
 			g.resync(ctx)
 			return false
 		}

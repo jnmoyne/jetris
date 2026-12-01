@@ -30,7 +30,7 @@ The package mirrors golang-mk2's files one for one, so the two read side by side
 | `engine.py`, `planner.py` | `engine.go`, `planner.go` | the Dellacherie evaluator and the beam lookahead over the revealed preview |
 | `path.py` | `path.go` | the path search (a flood that names the seats in its way) and the waiting spot |
 | `agent.py`, `main.py`, `natsctx.py` | `agent.go`, `main.go` | the lobby: presence, invitations, joining, hosting, the countdown; NATS CLI contexts |
-| `game.py`, `shared.py`, `pipeline.py`, `survival.py` | same names | the engine for one game: spawn, moves, locks (a shared-board lock asserts its footing, guide §4.3), clears and garbage (on a shared board every cell of a gated transform carries its expectation, guide §4.4), outcomes, the archive |
+| `game.py`, `shared.py`, `pipeline.py`, `survival.py` | same names | the engine for one game: spawn, moves, locks (a shared-board lock asserts its footing — behind the gate, the txn register — and is not published into a landing the agent's own view holds taken or unsupported, guide §4.3), clears and garbage (on a shared board every cell of a gated transform carries its expectation, guide §4.4; and a gated batch is written through to the agent's record of its own cells, so a raise that lifts its own piece leaves no stray), outcomes, the archive |
 | `blackboard.py`, `coord.py`, `sweep.py`, `stats.py` | same names | claims and their right of way, the projection and the conflict rules, the forecast and the route costs, the well, the idle sweeps, the `stats:` line |
 | `replay.py`, `serverlog.py` | same names | the replay copy and its retention, the server log |
 | `workers.py` | | the lookahead's worker processes |

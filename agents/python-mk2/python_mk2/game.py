@@ -657,6 +657,48 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         self.deps, self.dep_since, self.ignored_claims = [], None, {}
         return spawn_t, True, False
 
+    def footing(self, dest):
+        """The cell a shared-board lock asserts beside the ones it writes: a
+        settled cell right under the landing, written again as it is, with
+        its expectation (the agent's carrier: a rewrite with the same
+        content, as its transforms guard a crewmate's piece). A landing is
+        where it is because of what is under it, and the cells a lock writes
+        say nothing of that: a crewmate's clear takes the rows the piece was
+        to stand on, leaves the landing's own cells as empty as they were,
+        and the lock commits behind it, the piece settled in the air over the
+        rows that came down. A clear of any row at or under the footing moves
+        the footing's cell (what comes down into it is the landing's own
+        column, empty), so one footing cell sees every clear that matters;
+        and the other way about, a clear made on a snapshot older than this
+        lock meets the footing's new sequence and is made again, with the
+        piece in it. None on a board of our own, and none for a landing on
+        the floor: nothing clears under that. Caller holds mu."""
+        if not self.shared():
+            return None
+        own = set(dest)
+        best = None
+        for r, c in dest:
+            under = (r + 1, c)
+            if under[0] >= self.height():
+                return None
+            if under in own:
+                continue
+            if under in self.locked and (best is None or under[0] > best[0]):
+                best = under
+        return best
+
+    def rests(self, dest):
+        """Whether the landing still stands on something: the floor, or a
+        settled cell that is not its own. Caller holds mu."""
+        own = set(dest)
+        for r, c in dest:
+            under = (r + 1, c)
+            if under[0] >= self.height():
+                return True
+            if under in self.locked and under not in own:
+                return True
+        return False
+
     async def lock_piece(self, dest):
         """Settle the piece at dest and run the lock's consequences: the
         clears, the score, the announcement, the piece index. On a
@@ -687,6 +729,9 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
             old = self.own_active_cells()  # the piece's cells, and any stray of ours: swept with the lock
             cells = [CellUpd(c, lp) for c in dest_cells]
             cells += [CellUpd(c) for c in old if c not in dest_set]
+            foot = self.footing(dest_cells)
+            if foot is not None:
+                cells.append(CellUpd(foot, self.locked[foot]))
             try:
                 await self.publish_batch(cells, shared)
                 break
@@ -702,6 +747,9 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
             if self.piece is None or self.piece != before:
                 self.st.locks_dropped += 1
                 return False  # gone, or moved by a transform: re-plan from where it is
+            if not self.rests(dest_cells):
+                self.st.locks_dropped += 1
+                return False  # the stack went from under the landing (a clear): it is further down now
             for c in dest_cells:
                 if c in self.others_act or c in self.locked:
                     # A crewmate's piece is where we meant to land, or the

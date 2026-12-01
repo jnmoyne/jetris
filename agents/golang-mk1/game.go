@@ -352,7 +352,8 @@ func orderCells(cells []cellUpd) {
 // publishBatch publishes cell updates as ONE atomic batch, active→locked→empty
 // ordered so a relocating piece never transiently vanishes on ordered
 // consumers. With cas, each message carries its per-subject expected-last
-// sequence; a mismatch drops the whole batch (errCAS). On success per-cell
+// sequence — and without it, a guarded cell still does (a lock's footing) —
+// a mismatch drops the whole batch (errCAS). On success per-cell
 // sequences advance by write-through.
 func (g *Game) publishBatch(ctx context.Context, cells []cellUpd, cas bool) error {
 	orderCells(cells)
@@ -363,7 +364,7 @@ func (g *Game) publishBatch(ctx context.Context, cells []cellUpd, cas bool) erro
 	if n == 1 {
 		u := cells[0]
 		var h nats.Header
-		if cas {
+		if cas || u.guard {
 			h = nats.Header{hExpectLast: []string{fmt.Sprint(g.seqs[u.at])}}
 		}
 		seq, conflict, err := g.a.casRequest(ctx, g.cellSubject(u.at), payloadBytes(u.c), h)
@@ -383,7 +384,7 @@ func (g *Game) publishBatch(ctx context.Context, cells []cellUpd, cas bool) erro
 	for i, u := range cells {
 		subj := g.cellSubject(u.at)
 		h := nats.Header{hBatchID: []string{batchID}, hBatchSeq: []string{fmt.Sprint(i + 1)}}
-		if cas {
+		if cas || u.guard {
 			h.Set(hExpectLast, fmt.Sprint(g.seqs[u.at]))
 		}
 		last := i == n-1
@@ -817,9 +818,51 @@ func (g *Game) spawn(ctx context.Context) (spawnT time.Time, placed, topped bool
 	return spawnT, true, false
 }
 
-// lockPiece settles the piece at dest (authoritative NoCAS), runs line clears,
-// bumps the piece index.
-func (g *Game) lockPiece(ctx context.Context, dest active) {
+// footing is the cell a shared-board lock asserts beside the ones it
+// writes: a settled cell right under the landing, written again as it is,
+// with its expectation. A landing is where it is because of what is under
+// it, and the cells a lock writes say nothing of that: a crewmate's clear
+// takes the rows the piece was to stand on, leaves the landing's own cells
+// as empty as they were, and the lock commits behind it — the piece settled
+// in the air, over the rows that came down (gameplays §3: a piece still
+// falling when a line under it clears goes on down to the new landing). A
+// clear of any row at or under the footing moves the footing's cell — what
+// comes down into it is the landing's own column, empty — so one footing
+// cell sees every clear that matters; and the other way about, a clear made
+// on a snapshot older than this lock meets the footing's new sequence and
+// is made again, with the piece in it. None on a board of our own, and none
+// for a landing on the floor: nothing clears under that. Caller holds mu.
+func (g *Game) footing(dest [4]cell) (cell, wireCell, bool) {
+	if !g.shared() {
+		return cell{}, wireCell{}, false
+	}
+	set := cellSet(dest)
+	best, found := cell{}, false
+	for _, c := range dest {
+		under := cell{c.r + 1, c.c}
+		if under.r >= g.height() {
+			return cell{}, wireCell{}, false
+		}
+		if set[under] {
+			continue
+		}
+		if _, ok := g.locked[under]; ok && (!found || under.r > best.r) {
+			best, found = under, true
+		}
+	}
+	if !found {
+		return cell{}, wireCell{}, false
+	}
+	return best, g.locked[best], true
+}
+
+// lockPiece settles the piece at dest (authoritative NoCAS — but for the
+// landing's footing on a shared board, which carries its expectation), runs
+// line clears, bumps the piece index. False when the footing went from under
+// the landing meanwhile (a crewmate's clear): nothing was written, the board
+// is taken again from the stream, and the piece — still active, where the
+// stream has it — is the caller's to plan again.
+func (g *Game) lockPiece(ctx context.Context, dest active) bool {
 	old := g.ownActiveCells() // the piece's cells, and any stray of ours: swept with the lock
 	// The hard drop's fall, two points a cell (scoreLock): from where the
 	// piece stood to where it settles — nothing when gravity landed it there.
@@ -840,7 +883,15 @@ func (g *Game) lockPiece(ctx context.Context, dest active) {
 			cells = append(cells, cellUpd{at: c})
 		}
 	}
+	if at, wc, ok := g.footing(destCells); ok {
+		cells = append(cells, cellUpd{at: at, c: &wc, guard: true})
+	}
 	if err := g.publishBatch(ctx, cells, false); err != nil {
+		if errors.Is(err, errCAS) {
+			g.flash(destCells[:])
+			g.resync(ctx)
+			return false
+		}
 		log.Printf("lock: %v", err)
 	}
 	for _, c := range destCells {
@@ -860,6 +911,7 @@ func (g *Game) lockPiece(ctx context.Context, dest active) {
 	if g.mode == modeCompetitive {
 		g.bumpMetaPieceIdx(ctx) // shared modes: every seat has its own index; the meta field stays the creator's
 	}
+	return true
 }
 
 // completedRows: every cell settled and at least one of them ours/the stack's
@@ -1844,7 +1896,10 @@ func (g *Game) execute(ctx context.Context, plan placement, spawnT time.Time) {
 					g.mu.Unlock()
 					return
 				}
-				g.lockPiece(ctx, p)
+				if !g.lockPiece(ctx, p) {
+					g.mu.Unlock()
+					return // the footing went: re-plan from where the piece is
+				}
 				locked = true
 			}
 		}
@@ -1874,7 +1929,10 @@ func (g *Game) execute(ctx context.Context, plan placement, spawnT time.Time) {
 					g.mu.Unlock()
 					return
 				}
-				g.lockPiece(ctx, active{p.pt, p.orient, g.dropRowShared(p), p.col})
+				if !g.lockPiece(ctx, active{p.pt, p.orient, g.dropRowShared(p), p.col}) {
+					g.mu.Unlock()
+					return
+				}
 				locked = true
 			}
 		} else {
@@ -1900,7 +1958,10 @@ func (g *Game) execute(ctx context.Context, plan placement, spawnT time.Time) {
 					g.publishPieceMove(ctx, active{p.pt, p.orient, dr, p.col})
 				}
 			} else {
-				g.lockPiece(ctx, active{p.pt, p.orient, dr, p.col})
+				if !g.lockPiece(ctx, active{p.pt, p.orient, dr, p.col}) {
+					g.mu.Unlock()
+					return
+				}
 				locked = true
 			}
 		}

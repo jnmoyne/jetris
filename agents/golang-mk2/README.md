@@ -86,6 +86,15 @@ shared board, `golang-mk2` agents on one team **coordinate through a blackboard*
   box where it cannot. Only the diff goes on the wire (a batch may carry a whole
   validated path, guide §4.3), and when the way is clear the walk, the hard drop and
   the **lock ride one batch**: a piece is on the board one round trip less.
+- **A lock stands on something** (`game.go` `footing`, `lockPiece`). On a shared
+  board the lock's batch also carries the settled cell right under the landing,
+  written again as it is, with its expectation. A crewmate's clear that takes the
+  rows the piece was to stand on leaves the landing's own cells as empty as they
+  were, so without the footing the lock commits behind the clear and the piece
+  settles in the air over the rows that came down (the window is about a round
+  trip wide). With it the lock is turned away, the piece stays active
+  and lands on the board as it is; and a clear made on a snapshot older than the
+  lock is made again, with the piece in it.
 - **The shared-board rules golang-mk1 left out** (`sweep.go`, `game.go`): a crewmate's
   piece nobody has moved for 10 s, or whose seat has left, is **vacated** (a CAS batch
   on the crew's board, the txn-gated `vacate` on a team's or a survival board); a piece

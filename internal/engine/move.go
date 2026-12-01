@@ -680,37 +680,96 @@ func (e *Engine) publishHardDropCoop(ctx context.Context) error {
 	if e.settleBarrier(ctx, MoveHardDrop) { // a barrier, see publishHardDrop
 		return nil
 	}
-	e.mu.Lock()
-	p := e.playfield.ActivePieceForPlayer(e.playerIdx)
-	if p == nil {
+	// The drop is made again, from where the piece stands on the board as
+	// it is then, when the landing's footing went meanwhile (a crewmate's
+	// clear took the rows under it — publishLockCells): the piece was still
+	// falling, and it goes on down to the new landing. A few times at most;
+	// past that the drop is lost like any other step, flashed, and the
+	// player's to make again.
+	for attempt := 0; ; attempt++ {
+		e.mu.Lock()
+		p := e.playfield.ActivePieceForPlayer(e.playerIdx)
+		if p == nil {
+			e.mu.Unlock()
+			return nil
+		}
+
+		dest := game.HardDropDestinationCoop(*p, e.playfield, e.playerIdx)
+
+		// If the cell below the destination is valid ignoring active cells
+		// (CanPlace), then dest is touching the OTHER player's active piece, not
+		// locked cells/bounds — don't lock, gravity will retry.
+		below := dest
+		below.Row++
+		landedOnActivePiece := game.CanPlace(below, e.playfield)
+		e.noteHardDrop(*p, dest, !landedOnActivePiece) // the lock's worth: its T-spin and drop points (award.go)
+
+		affected := e.sweepRowsLocked(e.playfield, affectedRowsUnion(p, &dest))
+
+		rows := e.playfield.ProjectHardDrop(affected, dest, e.playerIdx, !landedOnActivePiece)
+		cells := diffCells(e.playfield.Rows, rows)
+		flashCells := p.Cells()
+		var foot *lockFoot
+		if !landedOnActivePiece {
+			foot = e.lockFootingLocked(dest)
+		}
 		e.mu.Unlock()
-		return nil
+
+		// Coop shares cell subjects: CAS+merge-retry so this drop can't clobber the
+		// other player's mid-flight piece with our stale view. orderedCellKeys
+		// applies the landing cells before the vacated ones so a line completed by
+		// the drop is detected at this lock, not one piece later.
+		if e.testHookBeforeLockPublish != nil {
+			e.testHookBeforeLockPublish()
+		}
+		_, footMoved := e.publishLockCells(ctx, cells, flashCells, foot)
+		if !footMoved {
+			break
+		}
+		if attempt+1 >= hardDropFootingRetries || !e.awaitFootingMoved(ctx, foot) {
+			e.emitCASFlash(flashCells, nil)
+			break
+		}
 	}
-
-	dest := game.HardDropDestinationCoop(*p, e.playfield, e.playerIdx)
-
-	// If the cell below the destination is valid ignoring active cells
-	// (CanPlace), then dest is touching the OTHER player's active piece, not
-	// locked cells/bounds — don't lock, gravity will retry.
-	below := dest
-	below.Row++
-	landedOnActivePiece := game.CanPlace(below, e.playfield)
-	e.noteHardDrop(*p, dest, !landedOnActivePiece) // the lock's worth: its T-spin and drop points (award.go)
-
-	affected := e.sweepRowsLocked(e.playfield, affectedRowsUnion(p, &dest))
-
-	rows := e.playfield.ProjectHardDrop(affected, dest, e.playerIdx, !landedOnActivePiece)
-	cells := diffCells(e.playfield.Rows, rows)
-	flashCells := p.Cells()
-	e.mu.Unlock()
-
-	// Coop shares cell subjects: CAS+merge-retry so this drop can't clobber the
-	// other player's mid-flight piece with our stale view. orderedCellKeys
-	// applies the landing cells before the vacated ones so a line completed by
-	// the drop is detected at this lock, not one piece later.
-	e.publishProjectedCellsWithMergeRetry(ctx, cells, flashCells, false)
 	e.noteLockSent(true)
 	return nil
+}
+
+// hardDropFootingRetries bounds how many times a hard drop is made again
+// because its landing's footing went (publishHardDropCoop).
+const hardDropFootingRetries = 4
+
+// footingCatchUp is how long a hard drop waits for the replica to take in
+// the clear that took its footing, before it is made again: the clear is
+// on the stream already (the merge-retry read it there), a consumer
+// delivery away.
+const footingCatchUp = 250 * time.Millisecond
+
+// awaitFootingMoved waits for the replica to hold something else than the
+// footing the landing was decided on — the clear that took it has reached
+// the board the next drop is computed from. False when it has not within
+// footingCatchUp, or the engine is stopping.
+func (e *Engine) awaitFootingMoved(ctx context.Context, foot *lockFoot) bool {
+	if foot == nil {
+		return false
+	}
+	deadline := time.Now().Add(footingCatchUp)
+	for {
+		e.mu.Lock()
+		moved := e.playfield.CellLastSeq(foot.pos.Row, foot.pos.Col) != foot.seq
+		e.mu.Unlock()
+		if moved {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
 }
 
 // stepMoves is the move list a single-move step carries for the replay —

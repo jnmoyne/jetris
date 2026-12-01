@@ -790,6 +790,9 @@ type App struct {
 	archiveRosterList widget.List
 	replayRosterList  widget.List
 	replayColList     widget.List
+	// specEndList scrolls a spectator's ending column — the result box with
+	// every player's stats under it (spectatorEnding).
+	specEndList widget.List
 }
 
 // New builds the App. The window is created later, in Run, on the UI goroutine.
@@ -902,6 +905,7 @@ func New(js jetstream.JetStream, kv jetstream.KeyValue) *App {
 	a.archiveRosterList.Axis = layout.Vertical
 	a.replayRosterList.Axis = layout.Vertical
 	a.replayColList.Axis = layout.Vertical
+	a.specEndList.Axis = layout.Vertical
 	return a
 }
 

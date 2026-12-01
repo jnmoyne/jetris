@@ -1258,23 +1258,14 @@ func (a *App) gameBoardArea(gtx C, eng *engine.Engine, view gameView, mode engin
 		if view.outcome.decided {
 			// Announce the verdict to the spectator in a result box next to
 			// the boards (never over them — the final playfields stay
-			// fully visible): beside them, or under them on the compact
+			// fully visible), every player's stats under it
+			// (spectatorEnding): beside them, or under them on the compact
 			// screen, where the width is the boards' own.
-			box := func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
+			return a.spectatorEndingBeside(gtx, content, func(gtx C) D {
+				return a.spectatorEnding(gtx, eng, view, gmode, func(gtx C) D {
 					return a.spectatorResultBox(gtx, view, view.outcome, gmode)
 				})
-			}
-			if a.form.compact {
-				return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
-					layout.Flexed(1, content),
-					layout.Rigid(box),
-				)
-			}
-			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-				layout.Flexed(1, content),
-				layout.Rigid(box),
-			)
+			})
 		}
 		if countdownVisible(view, mode) {
 			return layout.Stack{Alignment: layout.Center}.Layout(gtx,
@@ -1573,7 +1564,16 @@ func (a *App) gameBoardArea(gtx C, eng *engine.Engine, view gameView, mode engin
 		// The game-over box goes NEXT to the board, never over it: the final
 		// playfield must stay fully visible. Beside it where there is width
 		// to spare; under it on the compact screen, whose width there is
-		// none of and whose pad has just gone away, leaving the room.
+		// none of and whose pad has just gone away, leaving the room. A
+		// spectator's (the crew's board watched to its end) lists every
+		// player's stats under it, as the competitive and teams endings do.
+		if mode == engine.ModeSpectator || eng.InitialMode() == engine.ModeSpectator {
+			return a.spectatorEndingBeside(gtx, board, func(gtx C) D {
+				return a.spectatorEnding(gtx, eng, view, gmode, func(gtx C) D {
+					return a.gameOverBox(gtx, eng, gmode, view)
+				})
+			})
+		}
 		box := func(gtx C) D {
 			return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
 				return a.gameOverBox(gtx, eng, gmode, view)

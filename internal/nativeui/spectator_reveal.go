@@ -312,6 +312,75 @@ func liveRecord(eng *engine.Engine, view gameView, oc liveOutcome, gmode config.
 	return rec
 }
 
+// spectatorResults is every player's result for a spectator's ending — the
+// stats the roster beside the result box lists (rosterPanel), as the
+// replay's ending and the history's View board list them: the archive
+// record's once the lobby has it (the archiver's account, the time each
+// seat played included), until then a provisional one off the spectator's
+// own engine (liveRecord), with each seat's lines, level, piece count and
+// tally as it folded them from the seats' events — no time played yet,
+// which only the record knows.
+func (a *App) spectatorResults(eng *engine.Engine, view gameView, oc liveOutcome, gmode config.GameMode, now time.Time) (config.ArchiveRecord, []config.PlayerResult) {
+	if lb := a.getLobby(); lb != nil {
+		if rec, ok := lb.ArchiveFor(eng.GameID()); ok {
+			return rec, rec.Players
+		}
+	}
+	if oc.scores == nil {
+		oc.scores = eng.PlayerScores()
+	}
+	rec := liveRecord(eng, view, oc, gmode, now)
+	lines, tallies := eng.PlayerLines(), eng.PlayerStats()
+	for i := range rec.Players {
+		p := &rec.Players[i]
+		st := tallies[p.PlayerID]
+		st.PlayedMs = 0
+		p.Lines = lines[p.PlayerID]
+		p.Level = engine.PlayerLevel(p.Lines)
+		p.PieceCount = uint64(st.Pieces)
+		p.Stats = &st
+	}
+	return rec, rec.Players
+}
+
+// spectatorEnding is a spectator's column beside (or under) the boards once
+// the game is decided: the result box on top — the verdict and the buttons —
+// and every player's stats under it (spectatorResults, in the replay
+// ending's roster), the column scrolling as one where it runs taller than
+// the room it has.
+func (a *App) spectatorEnding(gtx C, eng *engine.Engine, view gameView, gmode config.GameMode, box layout.Widget) D {
+	rec, players := a.spectatorResults(eng, view, view.outcome, gmode, gtx.Now)
+	return material.List(a.th, &a.specEndList).Layout(gtx, 1, func(gtx C, _ int) D {
+		return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
+			return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(box),
+				layout.Rigid(spacer(14)),
+				layout.Rigid(func(gtx C) D { return a.rosterPanel(gtx, rec, players, nil) }),
+			)
+		})
+	})
+}
+
+// spectatorEndingBeside lays the spectator's ending column (spectatorEnding)
+// beside the boards, or under them on the compact screen — where it takes
+// at most half the height, the boards keeping the rest and the column
+// scrolling.
+func (a *App) spectatorEndingBeside(gtx C, boards, ending layout.Widget) D {
+	if a.form.compact {
+		return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
+			layout.Flexed(1, boards),
+			layout.Rigid(func(gtx C) D {
+				gtx.Constraints.Max.Y /= 2
+				return ending(gtx)
+			}),
+		)
+	}
+	return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+		layout.Flexed(1, boards),
+		layout.Rigid(ending),
+	)
+}
+
 // spectatorResultBox announces a decided competitive or teams game to a
 // spectator beside the boards (never over them — the final playfields stay
 // fully visible): GAME OVER, the verdict in bold italic gold (a draw plainly),

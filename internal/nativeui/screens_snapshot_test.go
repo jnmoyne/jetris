@@ -776,7 +776,11 @@ func snapshotSpectateDone(t *testing.T, w *headless.Window, dir string) {
 							return layout.Flex{}.Layout(gtx, items...)
 						})
 					}),
-					layout.Rigid(func(gtx C) D { return a.spectatorResultBox(gtx, view, tc.oc, tc.gmode) }),
+					layout.Rigid(func(gtx C) D {
+						return a.spectatorEnding(gtx, eng, view, tc.gmode, func(gtx C) D {
+							return a.spectatorResultBox(gtx, view, tc.oc, tc.gmode)
+						})
+					}),
 				)
 			})
 			scanlines(gtx)

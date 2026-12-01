@@ -177,3 +177,69 @@ func TestTeamClearMeetsALockItDidNotSee(t *testing.T) {
 	}
 	assertConverged(t, ctx, g)
 }
+
+// A lock whose landing the stack rose into is dropped: a teammate's raise
+// brought it up between the decision and the publish. The cells under the
+// landing are alike, so the footing reads exactly as it did — the cell that
+// rose into its place is its image, and a raise writes only what changes —
+// and it is the landing's own cells that turn the lock away: they carry the
+// sequences we hold. A lock with no expectation on them was written through
+// the risen stack.
+func TestLockDroppedWhenTheStackRoseIntoItsLanding(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	g := sharedLockTestGame(t, ctx)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, placed, topped := g.spawn(ctx); !placed || topped {
+		t.Fatalf("spawn: placed %v topped %v", placed, topped)
+	}
+	p := *g.piece
+	h := g.height()
+	// Two rows of like cells under the piece's columns, as we saw them.
+	settled := wireCell{O: true, T: 3, Pi: 1}
+	for r := h - 2; r < h; r++ {
+		for _, c := range pieceCells(p.pt, p.orient, p.row, p.col) {
+			at := cell{r, c.c}
+			if _, ok := g.locked[at]; !ok {
+				g.seqs[at] = peerWrite(t, ctx, g, at, &settled)
+				g.locked[at] = settled
+			}
+		}
+	}
+	dest := active{p.pt, p.orient, g.dropRowShared(p), p.col}
+	destCells := pieceCells(dest.pt, dest.orient, dest.row, dest.col)
+	foot, _, ok := g.footing(destCells)
+	if !ok {
+		t.Fatal("the landing has no footing")
+	}
+	// The raise, behind our back: the stack comes up a row into the landing.
+	// The footing's cell and the ones under it are alike and are not written.
+	var risen []cell
+	for _, c := range destCells {
+		if c.r == foot.r-1 {
+			risen = append(risen, c)
+			peerWrite(t, ctx, g, c, &settled)
+		}
+	}
+	if g.lockPiece(ctx, dest) {
+		t.Fatal("locked through the stack that rose into the landing")
+	}
+	if g.piece == nil || *g.piece != p {
+		t.Errorf("our piece: %+v, want it standing at %+v", g.piece, p)
+	}
+	snap, err := g.fetchBoard(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range risen {
+		if m := snap[c]; m.wc != settled {
+			t.Errorf("the risen cell %v on the stream: %+v", c, m.wc)
+		}
+	}
+	for _, c := range pieceCells(p.pt, p.orient, p.row, p.col) {
+		if m := snap[c]; !m.wc.A || m.wc.Pi != 0 {
+			t.Errorf("our cell %v on the stream: %+v", c, m.wc)
+		}
+	}
+}

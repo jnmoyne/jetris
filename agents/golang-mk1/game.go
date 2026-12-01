@@ -866,12 +866,22 @@ func (g *Game) footing(dest [4]cell) (cell, wireCell, bool) {
 	return best, g.locked[best], true
 }
 
-// lockPiece settles the piece at dest (authoritative NoCAS — but for the
-// landing's footing on a shared board, which carries its expectation), runs
-// line clears, bumps the piece index. False when the footing went from under
-// the landing meanwhile (a crewmate's clear): nothing was written, the board
+// lockPiece settles the piece at dest, runs line clears, bumps the piece
+// index. On a board of our own the lock is authoritative — NoCAS: nobody
+// else writes there. On a shared board it is a CAS batch: every cell it
+// writes carries the sequence we hold for it — the landing's cells, the
+// piece's cells it vacates — beside the landing's footing, written again as
+// it is. The footing alone is not enough: a transform writes only the cells
+// it changes, and the cell that comes into the footing's place can be its
+// image (garbage on garbage under a raise, two cells of one piece), so the
+// footing reads as it did while the stack has risen into the landing — and a
+// lock with no expectation on its own cells was written through it. False
+// when any of it moved meanwhile (a crewmate's clear took the rows under the
+// landing, a raise brought the stack up into it, a transform moved the
+// piece, a crewmate's piece is in the way): nothing was written, the board
 // is taken again from the stream, and the piece — still active, where the
-// stream has it — is the caller's to plan again.
+// stream has it — is the caller's to plan again. It is never published
+// again as it was.
 func (g *Game) lockPiece(ctx context.Context, dest active) bool {
 	old := g.ownActiveCells() // the piece's cells, and any stray of ours: swept with the lock
 	// The hard drop's fall, two points a cell (scoreLock): from where the
@@ -896,7 +906,7 @@ func (g *Game) lockPiece(ctx context.Context, dest active) bool {
 	if at, wc, ok := g.footing(destCells); ok {
 		cells = append(cells, cellUpd{at: at, c: &wc, guard: true})
 	}
-	if err := g.publishBatch(ctx, cells, false); err != nil {
+	if err := g.publishBatch(ctx, cells, g.shared()); err != nil {
 		if errors.Is(err, errCAS) {
 			g.flash(destCells[:])
 			g.resync(ctx)
@@ -1908,7 +1918,7 @@ func (g *Game) execute(ctx context.Context, plan placement, spawnT time.Time) {
 				}
 				if !g.lockPiece(ctx, p) {
 					g.mu.Unlock()
-					return // the footing went: re-plan from where the piece is
+					return // the board moved under the lock: re-plan from where the piece is
 				}
 				locked = true
 			}

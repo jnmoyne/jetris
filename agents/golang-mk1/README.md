@@ -39,12 +39,14 @@ strong **Dellacherie** brain and its `easy`/`medium`/`hard` difficulties.
   (active → locked → empty ordering, per-subject expected-last-sequence, write-through), and
   every bulk transform (line-clear collapse, garbage cascade) as a **gated** batch behind
   its txn register — exactly as the guide specifies.
-- On a shared board its **lock asserts its footing** (`footing`, `lockPiece`): the lock
-  is published without expectations of its own, plus one settled cell right under the
-  landing, written again as it is with the sequence the agent holds for it. A crewmate's
-  clear that took the rows under the landing rejects the batch — the piece would have
-  settled in the air — and the piece, still active, is planned again on the refetched
-  board (guide §4.3).
+- On a shared board its **lock is a CAS batch that asserts its footing** (`footing`,
+  `lockPiece`): every cell it writes carries the sequence the agent holds for it, plus
+  one settled cell right under the landing, written again as it is. A crewmate's clear
+  that took the rows under the landing rejects the batch — the piece would have settled
+  in the air — and so does a raise that brought the stack up into the landing, where the
+  footing can read exactly as it did (garbage on garbage) and only the landing's own
+  cells tell. The piece, still active, is planned again on the refetched board; the lock
+  is never published again as it was (guide §4.3).
 - On a shared board **every cell of a gated transform carries its expectation**
   (`publishGatedBatch`): the gate orders transforms against each other, and a teammate's
   lock is no transform. A collapse or a raise projected off a view a teammate's piece was

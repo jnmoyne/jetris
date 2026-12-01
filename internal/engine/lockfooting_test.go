@@ -2,12 +2,14 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
 
 	"jetris/internal/config"
 	"jetris/internal/game"
+	natspkg "jetris/internal/nats"
 )
 
 // vacateCoopRows empties the given rows of the crew's board on the stream,
@@ -147,5 +149,202 @@ func TestLockDelayFollowsAClearUnderIt(t *testing.T) {
 		if r < bottom-1 {
 			t.Errorf("a settled cell in row %d: the piece locked in the air (the floor is row %d)", r, bottom)
 		}
+	}
+}
+
+// TestHardDropNotMergedIntoARisenStack: a teammate applies a garbage raise
+// between a hard drop's landing being decided and its lock being published.
+// The stack comes up into the landing, so the lock loses its CAS — and the
+// cells under the landing are alike (one piece's cells, garbage on garbage),
+// so the footing reads exactly as it did: the cell that rose into its place
+// is its image, and the raise, which writes only what changes, never wrote
+// it. A retry that judged the footing by its content merged the lock onto
+// the board that was there, through the stack that had risen. The retry
+// looks at the landing: a settled cell in it turns the lock away, and the
+// drop is made again on the risen board.
+func TestHardDropNotMergedIntoARisenStack(t *testing.T) {
+	js, gameID, engines := setupTeamsGame(t)
+	p0, p1 := engines[0], engines[1]
+	pf := p0.Playfield()
+	bottom := pf.Height - 1
+	// Two rows of like cells under p0's landing, clear of p1's columns.
+	dest := game.HardDropDestinationCoop(*pf.ActivePieceForPlayer(0), pf, 0)
+	cells := make([]game.Cell, pf.Width)
+	stack := 0
+	for _, c := range dest.Cells() {
+		if cells[c[1]] == (game.Cell{}) {
+			cells[c[1]] = game.Cell{Occupied: true, PieceType: game.PieceL, PlayerIdx: 0}
+			stack += 2
+		}
+	}
+	publishTeamRowCells(t, js, gameID, 0, bottom-1, cells)
+	publishTeamRowCells(t, js, gameID, 0, bottom, cells)
+	waitUntil(t, 3*time.Second, func() bool {
+		n := 0
+		for _, k := range settledRows(p0.Playfield()) {
+			n += k
+		}
+		return n == stack
+	}, "the stack to apply")
+	idx0 := p0.PieceIdx()
+
+	var once sync.Once
+	p0.testHookBeforeLockPublish = func() {
+		once.Do(func() {
+			// The raise is the teammate's to apply: p0's own writes wait here.
+			payload, _ := json.Marshal(GarbageRegister{Total: 1, By: 2})
+			if _, err := js.Publish(context.Background(), config.TeamGarbageSubject(gameID, 0), payload); err != nil {
+				t.Error(err)
+			}
+			waitUntil(t, 5*time.Second, func() bool { return p1.Playfield().AdversarialRowCount() == 1 }, "the teammate's raise")
+		})
+	}
+	p0.HardDrop()
+	waitUntil(t, 5*time.Second, func() bool { return p0.PieceIdx() > idx0 }, "p0's piece to lock")
+	time.Sleep(300 * time.Millisecond)
+
+	snap, _, _, _, err := p0.fetchBoardSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept, piece := 0, 0
+	for _, row := range snap.Rows {
+		for _, c := range row.Cells {
+			switch {
+			case !c.Occupied || c.Active || c.Adversarial:
+			case c.PieceType == game.PieceL:
+				kept++
+			default:
+				piece++
+			}
+		}
+	}
+	if kept != stack || piece != 4 {
+		t.Errorf("the stream holds %d of the stack's %d cells and %d of the piece's 4: the lock was written through the risen stack", kept, stack, piece)
+	}
+	if n := snap.AdversarialRowCount(); n != 1 {
+		t.Errorf("%d garbage rows on the board, want 1", n)
+	}
+}
+
+// TestLockNotMadeBesideAPieceAClearMoved: a piece tucked under an overhang
+// that is the image of its footing, and a crewmate's clear of two rows under
+// it. The collapse carries the piece down with the stack — and brings the
+// overhang down into the footing's cell, which therefore reads as it did
+// and was never written: the footing says nothing moved. A lock made again
+// on that word settled a copy of the piece where it had been decided, and
+// left the piece itself falling two rows down. The retry looks at the piece:
+// its cells are not where the lock was decided, and the lock is not made.
+func TestLockNotMadeBesideAPieceAClearMoved(t *testing.T) {
+	const gameID = "crew-lock-piece-moved"
+	js, es := startCrewGame(t, gameID, 2, 1, 4)
+	a := es[0]
+	pf := a.Playfield()
+	bottom := pf.Height - 1
+	ctx := context.Background()
+	// Two rows a cell short of full, under the piece.
+	settled := game.Cell{Occupied: true, PieceType: game.PieceL, PlayerIdx: 1}
+	row := make([]game.Cell, pf.Width)
+	for c := 0; c < pf.Width-1; c++ {
+		row[c] = settled
+	}
+	publishCoopRowCells(t, js, gameID, bottom-1, row)
+	publishCoopRowCells(t, js, gameID, bottom, row)
+	waitUntil(t, 3*time.Second, func() bool { return a.Playfield().Rows[bottom].Cells[0].Occupied }, "the stack to apply")
+	idx0 := a.PieceIdx()
+
+	var once sync.Once
+	a.testHookBeforeLockPublish = func() {
+		once.Do(func() {
+			// The crewmate completes both rows and collapses them: the
+			// collapse as any peer publishes it, the cells it changes.
+			last := make([]game.Cell, pf.Width)
+			last[pf.Width-1] = settled
+			publishCoopRowCells(t, js, gameID, bottom-1, last)
+			publishCoopRowCells(t, js, gameID, bottom, last)
+			snap, _, _, _, err := a.fetchBoardSnapshot(ctx)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			rows := game.CompletedRows(snap)
+			if len(rows) != 2 {
+				t.Errorf("completed rows %v, want two", rows)
+				return
+			}
+			diff := changedCells(snap.Rows, snap.ProjectClearRows(rows, true), 0, snap.Height)
+			var batch []natspkg.CellUpdate
+			for _, k := range orderedCellKeys(diff) {
+				data, _ := diff[k].Marshal()
+				batch = append(batch, natspkg.CellUpdate{Subject: config.CoopCellSubject(gameID, k.Row, k.Col), Payload: data})
+			}
+			if _, err := natspkg.PublishCellsAtomicallyNoCAS(ctx, js, batch); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+
+	// Down onto the stack, then the overhang over the footing's column —
+	// the footing's image, two rows above it, beside the piece.
+	var dest game.Piece
+	waitUntil(t, 10*time.Second, func() bool {
+		cur := a.Playfield()
+		p := cur.ActivePieceForPlayer(0)
+		if p == nil {
+			return false
+		}
+		dest = game.HardDropDestinationCoop(*p, cur, 0)
+		if *p == dest {
+			return true
+		}
+		a.MoveDown()
+		return false
+	}, "the piece to rest on the stack")
+	a.mu.Lock()
+	foot := a.lockFootingLocked(dest)
+	a.mu.Unlock()
+	if foot == nil {
+		t.Fatal("the landing has no footing")
+	}
+	over := game.CellPos{Row: foot.pos.Row - 2, Col: foot.pos.Col}
+	for _, c := range dest.Cells() {
+		if c[0] == over.Row && c[1] == over.Col {
+			t.Fatalf("the cell over the footing's column, %v, is the piece's own", over)
+		}
+	}
+	data, _ := foot.cell.Marshal()
+	if _, err := js.Publish(ctx, config.CoopCellSubject(gameID, over.Row, over.Col), data); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 2*time.Second, func() bool { return a.Playfield().Rows[over.Row].Cells[over.Col].Occupied }, "the overhang to apply")
+	a.HardDrop()
+
+	waitUntil(t, 20*time.Second, func() bool { return a.PieceIdx() > idx0 }, "a's piece to lock")
+	time.Sleep(300 * time.Millisecond)
+	snap, _, _, _, err := a.fetchBoardSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine, strays := 0, map[[2]int]int{}
+	for r, row := range snap.Rows {
+		for _, c := range row.Cells {
+			if c.PlayerIdx != 0 || (!c.Occupied && !c.Active) {
+				continue
+			}
+			if c.Active {
+				strays[[2]int{c.AnchorRow, c.AnchorCol}]++
+				continue
+			}
+			mine++
+			if r < bottom-1 {
+				t.Errorf("a settled cell of the piece in row %d: a copy of it locked where the lock was decided (the floor is row %d)", r, bottom)
+			}
+		}
+	}
+	if mine != 4 {
+		t.Errorf("%d settled cells of seat 0 on the stream, want the piece's 4", mine)
+	}
+	if len(strays) > 1 {
+		t.Errorf("seat 0 has active cells of %d pieces on the stream: %v", len(strays), strays)
 	}
 }

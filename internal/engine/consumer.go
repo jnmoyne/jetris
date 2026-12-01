@@ -132,8 +132,14 @@ func (e *Engine) runConsumer(ctx context.Context, pf *game.Playfield, filterSubj
 				// spectator, or a teams-mode player whose elimination vacated
 				// their cells) must never run lock-in side effects — publishing
 				// clears or spawning — off its own echoes.
+				// And on not being out: an eliminated player is still in
+				// ModePlayer while its vacate is made (handleTeamTopOut turns
+				// spectator after it), and hadActivePiece — cleared there — is
+				// set again below by every echo that finds the piece still on
+				// the board. One teammate's step inside the vacate's round
+				// trip, and the vacate's own echo read as a lock-in.
 				hasActive := pf.ActivePieceForPlayer(e.playerIdx) != nil
-				if e.hadActivePiece && !hasActive && e.getMode() == ModePlayer {
+				if e.hadActivePiece && !hasActive && e.getMode() == ModePlayer && !e.eliminatedPlayers[e.playerID] {
 					if e.toppedByShrink {
 						// The zero-active edge was caused by a remote gated
 						// shrink whose txn register (delivered before these

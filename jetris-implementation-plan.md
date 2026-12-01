@@ -3079,7 +3079,11 @@ one per team (`TeamCellSubject`) — so the snapshot is complete for every mode.
   board labelled "OPPOSING TEAM"; spectators get `spectatorTeamBoards` —
   both teams' boards side by side (centered in the board area, or
   horizontally scrollable via `scrollableBoards` when together wider than
-  the window), plus
+  the window), each under its team's name and score and the team's members
+  (`teamMembers`: name and own points in the member's piece colour, in
+  team-slot order, `(out)` and muted once topped out; `rosterLines` wraps
+  them to the board's width, and the cell is fitted again for the lines
+  they take), plus
   `spectatorTeamResultBox` beside the boards once the game is decided
   (winning team or draw via `teamsOutcome`, both teams' final scores, Back
   to Lobby). The `gameOverBox` shows an interim

@@ -1760,6 +1760,8 @@ func (a *App) scrollableBoards(gtx C, list *widget.List, items []layout.Widget) 
 // board and each remaining team via an opponent consumer (see Engine.Start).
 // Each board wears its team's color: the label, and a light tint on the empty
 // squares and grid lines (boardFX.tint), so the wells tell apart at a glance.
+// Under the label, the team's members (teamMembers, rosterLines): who is
+// playing that board.
 // One team left standing is the decision itself (view.outcome): its board
 // wears the winner show and every beaten one the OUT wash; all out at once is
 // a draw — all washed, nobody crowned.
@@ -1768,7 +1770,39 @@ func (a *App) spectatorTeamBoards(gtx C, eng *engine.Engine, view gameView) D {
 	dims := eng.Snapshot()
 	headroom := eng.ShowHeadroom()
 	teams := eng.TeamCount()
-	cell := fitCellPx(gtx, dims.Width, boardRows(dims, headroom), teams, teams*gtx.Dp(16), gtx.Dp(26), 10, boardCellMaxDp)
+	// Under each team's name, its members (teamMembers) — wrapped to the
+	// board's width, so the room they take depends on the cell, and the cell
+	// on the room they take: fitted for one line of them first, and again
+	// when a board that narrow needs more.
+	rosters := make([][]layout.Widget, teams)
+	gap := gtx.Dp(12)
+	for t := 0; t < teams; t++ {
+		for _, m := range teamMembers(view.players, view.playerScores, eng.IsEliminated, t) {
+			rosters[t] = append(rosters[t], a.body(m.text, m.col))
+		}
+	}
+	// rosterH is the tallest roster at a given cell: measured, and thrown away.
+	rosterH := func(cell int) int {
+		h := 0
+		for _, members := range rosters {
+			rec := op.Record(gtx.Ops)
+			h = max(h, rosterLines(gtx, members, cell*dims.Width, gap).Size.Y)
+			rec.Stop()
+		}
+		return h
+	}
+	fit := func(roster int) int {
+		return fitCellPx(gtx, dims.Width, boardRows(dims, headroom), teams, teams*gtx.Dp(16), gtx.Dp(26)+roster, 10, boardCellMaxDp)
+	}
+	cell := fit(0)
+	for pass, reserved := 0, 0; pass < 3; pass++ {
+		need := rosterH(cell)
+		if need <= reserved {
+			break
+		}
+		reserved = need
+		cell = fit(reserved)
+	}
 	a.specCell = cell
 	opps := eng.OpponentSnapshots()
 	oc := view.outcome
@@ -1804,6 +1838,11 @@ func (a *App) spectatorTeamBoards(gtx C, eng *engine.Engine, view gameView) D {
 							}),
 						)
 					}),
+					layout.Rigid(func(gtx C) D {
+						// Who is on it: every member in their piece colour,
+						// with their own points, left to right as they spawn.
+						return rosterLines(gtx, rosters[b.team], cell*dims.Width, gap)
+					}),
 					layout.Rigid(spacer(4)),
 					layout.Rigid(func(gtx C) D {
 						if !b.ok {
@@ -1824,6 +1863,56 @@ func (a *App) spectatorTeamBoards(gtx C, eng *engine.Engine, view gameView) D {
 		})
 	}
 	return a.scrollableBoards(gtx, &a.specTeamBoardsList, items)
+}
+
+// teamMember is one name of the roster line over a spectator's team board.
+type teamMember struct {
+	text string
+	col  colorN
+}
+
+// teamMembers lists team t's players for the line over its board on a
+// spectator's screen (spectatorTeamBoards): each with their own points, in
+// the colour their pieces wear on the board (the roster index, as the
+// legend's swatches), ordered by their slot on the team's board — left to
+// right, as they spawn — so a name is found over the pieces it plays. A
+// member who topped out is muted and marked out. A competitive spectator
+// reads a name over every board; a team's board carried its team's name
+// alone, and who was on it was only in the menu's legend.
+func teamMembers(players []lobby.PlayerSummary, scores map[string]int, eliminated func(string) bool, t int) []teamMember {
+	var rows []legendRow
+	for i, p := range players {
+		if p.Team == t {
+			rows = append(rows, legendRow{i, p})
+		}
+	}
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].p.TeamSlot < rows[j].p.TeamSlot })
+	out := make([]teamMember, 0, len(rows))
+	for _, r := range rows {
+		m := teamMember{fmt.Sprintf("%s %d", agentName(r.p.Name, r.p.Agent), scores[r.p.PlayerID]), render.PlayerColorRGBA(r.idx)}
+		if eliminated != nil && eliminated(r.p.PlayerID) {
+			m.text, m.col = m.text+" (out)", colMuted
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// rosterLines lays a team's members (teamMembers' widgets) out over its
+// board: along one line, wrapped onto more where the board is not wide
+// enough for them (flowRows), each line centred. Nothing for no members.
+func rosterLines(gtx C, members []layout.Widget, boardW, gap int) D {
+	if len(members) == 0 {
+		return D{}
+	}
+	gtx.Constraints.Min = image.Point{}
+	gtx.Constraints.Max.X = boardW
+	rows := flowRows(gtx, gap, members)
+	kids := make([]layout.FlexChild, len(rows))
+	for i, r := range rows {
+		kids[i] = layout.Rigid(r)
+	}
+	return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx, kids...)
 }
 
 // teamScoreLine writes every team's live score and level as one line — "TEAM

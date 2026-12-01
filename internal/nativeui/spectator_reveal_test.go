@@ -17,6 +17,7 @@ import (
 	"jetris/internal/engine"
 	"jetris/internal/game"
 	"jetris/internal/lobby"
+	"jetris/internal/render"
 )
 
 func outOf(ids ...string) func(string) bool {
@@ -425,5 +426,84 @@ func TestLegendOrderBySeatScore(t *testing.T) {
 		if got := perSeatScored(tc.gmode, tc.individual); got != tc.want {
 			t.Errorf("perSeatScored(%v, %v) = %v, want %v", tc.gmode, tc.individual, got, tc.want)
 		}
+	}
+}
+
+// A spectator's team board names who is on it: the team's members with their
+// own points, in their piece colours (the roster index), left to right as
+// they spawn (the team slot), a member who topped out muted and marked.
+func TestTeamMembers(t *testing.T) {
+	roster := []lobby.PlayerSummary{
+		{PlayerID: "a", Name: "alice", Team: 0, TeamSlot: 1},
+		{PlayerID: "b", Name: "bob", Team: 1, TeamSlot: 0, Agent: true},
+		{PlayerID: "c", Name: "carol", Team: 0, TeamSlot: 0},
+		{PlayerID: "d", Name: "dave", Team: 1, TeamSlot: 1},
+	}
+	scores := map[string]int{"a": 300, "b": 120, "c": 40}
+	out := func(id string) bool { return id == "d" }
+
+	got := teamMembers(roster, scores, out, 0)
+	if len(got) != 2 || got[0].text != "carol 40" || got[1].text != "alice 300" {
+		t.Fatalf("team A = %+v, want carol then alice, by slot", got)
+	}
+	if got[0].col != render.PlayerColorRGBA(2) || got[1].col != render.PlayerColorRGBA(0) {
+		t.Errorf("team A colours %v %v, want the roster indices' (2, 0)", got[0].col, got[1].col)
+	}
+	got = teamMembers(roster, scores, out, 1)
+	if len(got) != 2 || got[0].text != agentName("bob", true)+" 120" || got[1].text != "dave 0 (out)" {
+		t.Fatalf("team B = %+v", got)
+	}
+	if got[1].col != colMuted {
+		t.Errorf("a member who is out: colour %v, want muted", got[1].col)
+	}
+	if got := teamMembers(roster, scores, nil, 2); len(got) != 0 {
+		t.Errorf("a team nobody is on lists %+v", got)
+	}
+}
+
+// The members' line is laid out over the board, wraps where the board is too
+// narrow for it, and the boards give it the room: a spectator's team boards
+// with a roster stand a line lower than without one.
+func TestSpectatorTeamBoardsListTheMembers(t *testing.T) {
+	now := time.Now()
+	roster := []lobby.PlayerSummary{
+		{PlayerID: "a", Name: "golang-mk2-66b0-hard", Team: 0, TeamSlot: 0, Agent: true},
+		{PlayerID: "b", Name: "golang-mk2-8f1c-hard", Team: 0, TeamSlot: 1, Agent: true},
+		{PlayerID: "c", Name: "golang-mk1-9d5c-hard", Team: 1, TeamSlot: 0, Agent: true},
+		{PlayerID: "d", Name: "golang-mk1-0a2e-hard", Team: 1, TeamSlot: 1, Agent: true},
+	}
+	layoutH := func(players []lobby.PlayerSummary, size image.Point) int {
+		a := newTestApp()
+		eng := engine.New(nil, "g1", "spec", "", config.ModeTeams, engine.ModeSpectator, 0, 0, 0)
+		a.eng, a.gamePlayers, a.screen = eng, players, screenGame
+		view := a.snapshotGame(now)
+		var ops op.Ops
+		gtx := layout.Context{Ops: &ops, Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Constraints{Max: size}, Now: now}
+		return a.spectatorTeamBoards(gtx, eng, view).Size.Y
+	}
+	// A window the boards do not fill top to bottom: the roster adds its line.
+	wide := image.Pt(2400, 400)
+	bare, listed := layoutH(nil, wide), layoutH(roster, wide)
+	if listed <= bare {
+		t.Errorf("team boards with a roster are %d px tall, %d without: the members' line is not there", listed, bare)
+	}
+
+	a := newTestApp()
+	var ops op.Ops
+	gtx := layout.Context{Ops: &ops, Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Constraints{Max: image.Pt(2000, 800)}, Now: now}
+	var members []layout.Widget
+	for _, m := range teamMembers(roster, nil, nil, 0) {
+		members = append(members, a.body(m.text, m.col))
+	}
+	one := rosterLines(gtx, members, 2000, 12)
+	two := rosterLines(gtx, members, one.Size.X-1, 12)
+	if one.Size.Y == 0 || two.Size.Y <= one.Size.Y {
+		t.Errorf("the members' line: %d px tall on a wide board, %d on one too narrow for it — want it wrapped", one.Size.Y, two.Size.Y)
+	}
+	if two.Size.X > one.Size.X-1 {
+		t.Errorf("wrapped, the members take %d px across a board of %d", two.Size.X, one.Size.X-1)
+	}
+	if d := rosterLines(gtx, nil, 2000, 12); d.Size != (image.Point{}) {
+		t.Errorf("no members: laid out %v", d.Size)
 	}
 }

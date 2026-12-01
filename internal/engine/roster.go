@@ -198,7 +198,7 @@ func (e *Engine) vacateCells(ctx context.Context, cells map[game.CellPos]game.Ce
 			return clone.Rows, TxnRegister{Applied: txn.Applied}, true
 		})
 	}
-	return e.publishProjectedCells(ctx, cells, nil, locked)
+	return e.publishProjectedCells(ctx, cells, nil, nil, locked)
 }
 
 // VacateOwnPiece removes this player's falling piece from the shared board
@@ -234,7 +234,7 @@ func (e *Engine) VacateOwnPiece(ctx context.Context) {
 		}
 	}
 	e.mu.Unlock()
-	e.publishProjectedCellsWithMergeRetry(ctx, cells, nil, false)
+	e.publishProjectedCellsWithMergeRetry(ctx, cells, nil, nil, false)
 }
 
 // alivePlayfieldsLocked counts the playfields still in the game — with a

@@ -1278,14 +1278,14 @@ Mapping from engine action to publish path (every path takes a `diffCells`/
 
 | Action | Path | CAS? |
 | ----- | ---- | ---- |
-| Move left/right/rotate/down (player input, all modes) | `publishProjectedCells` → `PublishMoveAtomically` | yes, per-subject (drop on fail) |
+| Move left/right/rotate/down (player input, all modes) | `publishProjectedCells` → `PublishMoveAtomically` | yes, per-subject at the sequences of the projection (drop on fail) |
 | Gravity tick (competitive) | `publishProjectedCells` | yes, per-subject (drop on fail) |
 | Gravity tick (coop/teams) | `publishMergeRetry` with the step's intent (`publishStep`) | yes, per-subject; merge-retried only while the stream still holds the piece where the step was computed from and no settled cell where it goes (dropped otherwise — the next tick falls from where the transform left the piece) |
 | Spawn (competitive) | `publishProjectedCells` | yes, per-subject (drop on fail) |
 | Spawn (coop/teams) | `publishProjectedCellsWithMergeRetry` | yes, per-subject (merge-retry; never over a settled cell — the spawn is deferred and tried again) |
-| Lock-on-blocked-down (coop/teams) | `publishLockCells` | yes, per-subject at the sequences of the decision **+ the landing's footing**; merge-retried only while the stream still holds the footing, the piece and a free landing (dropped otherwise) |
+| Lock-on-blocked-down (coop/teams) | `publishLockCells` | yes, per-subject at the sequences of the decision **+ the landing's footing** (behind the gate: the txn register, asserted on the footing's message; not made while a transform is delivered in part); merge-retried only while the stream still holds the footing, the piece and a free landing (dropped otherwise) |
 | Lock-on-blocked-down (competitive) | `publishProjectedCellsNoCAS` | no |
-| Hard drop (coop/teams) | `publishLockCells` | yes, per-subject at the sequences of the decision **+ the landing's footing**; merge-retried only while the stream still holds the footing, the piece and a free landing (the drop made again on the board as it is otherwise) |
+| Hard drop (coop/teams) | `publishLockCells` | yes, per-subject at the sequences of the decision **+ the landing's footing** (behind the gate: the txn register, asserted on the footing's message; waits out a transform delivered in part); merge-retried only while the stream still holds the footing, the piece and a free landing (the drop made again on the board as it is otherwise) |
 | Hard drop (competitive) | `publishProjectedCellsNoCAS` | no |
 | Line clear (coop) | `publishProjectedCellsWithMergeRetry`, **changed cells only** | yes, per-subject (merge-retry — coop has no registers) |
 | Line clear (competitive/teams) | `publishGatedTransform` (op `clear`), **changed cells only, full 0..H−1 row range** | txn gate: register CAS; cells NoCAS on a competitive board, **every cell per-subject CAS at the snapshot sequence on a team board** (**recompute from a fresh server snapshot on any rejection**) |
@@ -1327,12 +1327,51 @@ risen stack (three of the stack's cells gone), and a tucked piece with a
 two-row clear under it was locked a second time where the lock had been
 decided, the piece itself falling on two rows down. The lock delay's lock
 simply is not made (gravity resumes, `updateLockDelay` re-times); a hard
-drop waits for the replica to move on from the cell that told (`awaitMoved`,
+drop waits for the replica to move on from what told (`awaitMoved`,
 at most `footingCatchUp`) and is made again from where the piece stands,
 `hardDropFootingRetries` times at most, then lost and flashed like any other
 step. Where the stream still holds all of it, the lock is merged like any
 step and the footing stays in the retried batch with its refreshed
-expectation, so the guard holds across retries. The footing also turns a
+expectation, so the guard holds across retries.
+
+**Behind the gate the lock asserts the txn register** (`gatedBoard`,
+`expectFooting`, `pieceIntent.gated`/`txnSeq`). The cells a lock names do
+not see every transform: a raise brings up into the landing what was under
+it and into the footing's place what was under that, and when those are
+holes and the footing's image (a cell, a hole, a like cell, raised two rows)
+every cell of the batch reads and is sequenced as it was decided — the lock
+committed where it was decided, past the cell that had risen into the
+piece's way down (`TestHardDropNotMadePastARisenStack`). On a team's board,
+and a crew's whose floor rises, the footing's message therefore carries
+`ExpectForSubject` on the board's txn register at the sequence the mirror
+held when the landing was decided, in place of the footing's own sequence
+(nothing but a transform changes a settled cell: the one covers the other).
+`refetchAndMerge` fetches the register with the lock's cells and
+`pieceIntent.stale` reports `moved` (`movedCell.txn`) when it has moved;
+`awaitMoved` then waits for the mirror to move on from it. The mirror is
+only half the story of a transform that is still arriving: the consumer
+applies a batch a message at a time, the register first, so the board
+consumer marks the batch open on a newer register that is not its batch's
+last message and closed on the message that carries `Nats-Batch-Commit`
+(`transformOpen`, `transformOpenLocked`, bounded by `transformOpenFor`).
+While it is open the lock delay's lock is not made (re-timed by `runInput`),
+a hard drop waits (`awaitTransformWhole`), and `awaitMoved` does not return.
+
+**A batch expects the board it was computed on** (`decidedSeqsLocked`,
+`expectDecided`). Every write is projected under `e.mu` and published with
+it released, and `buildBatchUpdates` used to read the expectations when the
+batch was built: the consumer could apply a crewmate's write in the gap and
+hand the batch a fresh sequence for a cell it was not computed on. The
+sequences are now taken with the projection, in the same hold — at the step
+sites of `move.go`, the spawn, the hold, the pipeline's repair — and
+threaded through `publishStep` to all three ways a step goes out:
+`publishProjectedCellsFlash` (a player's move), `publishMergeRetry` (a
+gravity step on a shared board, where they are also its intent's), and
+`buildStepUpdates` (a pipelined step: a cell that was in flight then has no
+sequence of then and keeps the pipeline's rule). Tests:
+`TestStepExpectsTheBoardItWasComputedOn`.
+
+The footing also turns a
 stale transform away — one projected off a snapshot the piece was not yet in
 writes the footing's cell at its old sequence and is projected again —
 **because every cell a shared board's transform writes carries its

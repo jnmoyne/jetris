@@ -38,6 +38,7 @@ const (
 	hBatchSeq    = "Nats-Batch-Sequence"
 	hBatchCommit = "Nats-Batch-Commit"
 	hExpectLast  = "Nats-Expected-Last-Subject-Sequence"
+	hExpectSubj  = "Nats-Expected-Last-Subject-Sequence-Subject" // with hExpectLast: the expectation is of THIS subject, not the message's own
 )
 
 // connChoice is how to reach the NATS server, with the same precedence as the

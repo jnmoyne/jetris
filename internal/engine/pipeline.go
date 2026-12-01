@@ -468,7 +468,10 @@ func (e *Engine) projectionBase() *game.Playfield {
 // flashes — wrapped in an in-flight entry for the round trip so the UI's
 // intent outline never snaps back mid-flight; async mode pipelines
 // (publishStepAsync). Runs on runInput.
-func (e *Engine) publishStep(ctx context.Context, cells map[game.CellPos]game.Cell, pre, target game.Piece, moves []MoveType) {
+//
+// seqs is the sequences the step's cells had when it was computed
+// (decidedSeqsLocked): what its batch expects, whichever way it goes out.
+func (e *Engine) publishStep(ctx context.Context, cells map[game.CellPos]game.Cell, seqs map[game.CellPos]uint64, pre, target game.Piece, moves []MoveType) {
 	if len(cells) == 0 {
 		return
 	}
@@ -489,7 +492,7 @@ func (e *Engine) publishStep(ctx context.Context, cells map[game.CellPos]game.Ce
 		// nothing, on a far server every time a drop is pressed behind a
 		// move (a beta player's clip: the piece drawn dropped, snapping back
 		// into the headroom, landing again two round trips later).
-		e.publishStepAsync(ctx, cells, pre, target, moves, m == PublishOptimistic && e.sharedBoard())
+		e.publishStepAsync(ctx, cells, seqs, pre, target, moves, m == PublishOptimistic && e.sharedBoard())
 		return
 	}
 	// A sync step behind pipelined ones (the mode was just switched): let
@@ -510,9 +513,9 @@ func (e *Engine) publishStep(ctx context.Context, cells map[game.CellPos]game.Ce
 		// brought the stack up under it — leaves the step with nothing to
 		// be merged onto: it is dropped, and the next tick falls from
 		// where the replica, caught up, has the piece.
-		e.publishMergeRetry(ctx, cells, pre.Cells(), false, &pieceIntent{piece: pre, landing: target})
+		e.publishMergeRetry(ctx, cells, seqs, pre.Cells(), false, &pieceIntent{piece: pre, landing: target, seqs: seqs})
 	} else {
-		e.publishProjectedCellsFlash(ctx, cells, pre.Cells(), target.Cells(), false)
+		e.publishProjectedCellsFlash(ctx, cells, seqs, pre.Cells(), target.Cells(), false)
 	}
 	e.mu.Lock()
 	e.removeInflight(step)
@@ -528,11 +531,11 @@ func (e *Engine) publishStep(ctx context.Context, cells map[game.CellPos]game.Ce
 // in-flight step wrote, or with predict the sequence that write is predicted
 // to get — its own sequences are predicted for the steps behind it, and
 // awaitStep picks up the outcome.
-func (e *Engine) publishStepAsync(ctx context.Context, cells map[game.CellPos]game.Cell, pre, target game.Piece, moves []MoveType, predict bool) {
+func (e *Engine) publishStepAsync(ctx context.Context, cells map[game.CellPos]game.Cell, seqs map[game.CellPos]uint64, pre, target game.Piece, moves []MoveType, predict bool) {
 	keys := orderedCellKeys(cells)
 	step := &inflightStep{keys: keys, cells: cells, pre: pre, piece: target, moves: moves, hook: e.testHookBeforeStepResolve}
 	e.mu.Lock()
-	updates, err := e.buildStepUpdates(keys, cells, predict)
+	updates, err := e.buildStepUpdates(keys, cells, seqs, predict)
 	if err != nil {
 		e.mu.Unlock()
 		log.Printf("build step batch: %v", err)
@@ -579,8 +582,13 @@ func (e *Engine) publishStepAsync(ctx context.Context, cells map[game.CellPos]ga
 // in-flight step already wrote gets NO expectation — its sequence is not
 // known until that step's ack — or, with predict (the optimistic mode), the
 // sequence that write is predicted to get (inflightSeq); every other cell
-// its per-subject CAS from the acked replica. Call with e.mu held.
-func (e *Engine) buildStepUpdates(keys []game.CellPos, cells map[game.CellPos]game.Cell, predict bool) ([]natspkg.CellUpdate, error) {
+// its per-subject CAS from the acked replica — at the sequence it had when
+// the step was computed (seqs, decidedSeqsLocked), not the one the replica
+// holds now: the consumer may have applied a crewmate's write in between. A
+// cell that was in flight then and is acked by now has no sequence of then,
+// and takes the replica's: the write it waited on is the step's own. Call
+// with e.mu held.
+func (e *Engine) buildStepUpdates(keys []game.CellPos, cells map[game.CellPos]game.Cell, seqs map[game.CellPos]uint64, predict bool) ([]natspkg.CellUpdate, error) {
 	updates := make([]natspkg.CellUpdate, 0, len(keys))
 	for _, k := range keys {
 		data, err := cells[k].Marshal()
@@ -591,6 +599,9 @@ func (e *Engine) buildStepUpdates(keys []game.CellPos, cells map[game.CellPos]ga
 		switch {
 		case e.inflightCells[k] == 0:
 			u.ExpectLastSeq = e.playfield.CellLastSeq(k.Row, k.Col)
+			if seq, ok := seqs[k]; ok {
+				u.ExpectLastSeq = seq
+			}
 		case predict:
 			u.ExpectLastSeq = e.inflightSeq[k]
 		default:
@@ -933,12 +944,13 @@ func (e *Engine) repairPipeline(ctx context.Context) {
 	}
 	projected := e.playfield.ProjectMove(affected, &p, e.playerIdx)
 	cells := diffCells(e.playfield.Rows, projected)
+	seqs := e.decidedSeqsLocked(cells)
 	shared := e.sharedBoard()
 	e.mu.Unlock()
 
 	if len(cells) > 0 {
 		if shared {
-			e.publishProjectedCellsWithMergeRetry(ctx, cells, nil, false)
+			e.publishProjectedCellsWithMergeRetry(ctx, cells, seqs, nil, false)
 		} else {
 			e.publishProjectedCellsNoCAS(ctx, cells, false)
 		}

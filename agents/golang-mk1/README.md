@@ -46,7 +46,11 @@ strong **Dellacherie** brain and its `easy`/`medium`/`hard` difficulties.
   in the air — and so does a raise that brought the stack up into the landing, where the
   footing can read exactly as it did (garbage on garbage) and only the landing's own
   cells tell. The piece, still active, is planned again on the refetched board; the lock
-  is never published again as it was (guide §4.3).
+  is never published again as it was (guide §4.3). Behind the gate (a team's board, the
+  crew's when its floor rises) the footing's message asserts the board's **txn register**
+  instead — no transform committed since the landing was decided, whatever the cells
+  read — and no lock is decided while a teammate's transform is folded only in part
+  (`noteTransformBatch`).
 - On a shared board **every cell of a gated transform carries its expectation**
   (`publishGatedBatch`): the gate orders transforms against each other, and a teammate's
   lock is no transform. A collapse or a raise projected off a view a teammate's piece was

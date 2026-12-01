@@ -27,6 +27,10 @@ from .wire import (CASError, CellUpd, WireCell, dumps, event_clear, log, merge_c
 # and the top-out rule are the same on every board.
 STANDARD_HEIGHT = HEADROOM + 20
 
+# How long a transform's batch is taken to be still arriving: its messages
+# are consecutive on the stream, a delivery apart.
+TRANSFORM_OPEN_FOR = 2.0
+
 # The level and the speed curve (gameplays §7,
 # https://harddrop.com/wiki/Tetris_Worlds), the same in every mode: the level
 # starts at 1 and rises every ten lines, 15 at most.
@@ -114,6 +118,30 @@ class SharedMixin:
         """Whether this game's board is shared with other pieces."""
         return self.mode != MODE_COMPETITIVE
 
+    def gated(self):
+        """A shared board whose transforms go through the txn gate: a team's,
+        and the crew's while its floor rises."""
+        return self.shared() and not (self.mode == MODE_COOPERATIVE and not self.survival)
+
+    def note_transform_batch(self, txn, batch_id, last):
+        """Follow a teammate's transform onto our view of the board, a
+        message at a time. Its batch opens with the txn register (txn: one
+        newer than ours) and is whole when its last message has been folded
+        (last); between the two the view is neither the board before the
+        transform nor the one after it, while the register a lock asserts is
+        already the transform's own, so no lock is decided on it
+        (transform_in_part). Caller holds mu."""
+        if txn and last:
+            self.transform_open = ""  # a register alone in its batch: nothing follows it
+        elif txn:
+            self.transform_open, self.transform_open_at = batch_id, time.monotonic()
+        elif last and batch_id == self.transform_open:
+            self.transform_open = ""
+
+    def transform_in_part(self):
+        """A teammate's transform our view holds in part. Caller holds mu."""
+        return bool(self.transform_open) and time.monotonic() - self.transform_open_at < TRANSFORM_OPEN_FOR
+
     def shared_blocked(self, cells):
         """Whether any of the cells is held by ANOTHER player's falling
         piece: the transient obstacle class that never locks or tops out."""
@@ -161,6 +189,10 @@ class SharedMixin:
         except Exception:
             seq = 0
         self.note_stream_seq(seq)
+        # The batch the message committed in, and whether it is that batch's
+        # last: how a transform is known to have arrived whole.
+        hdrs = getattr(m, "headers", None) or {}
+        batch_id, batch_end = hdrs.get(jsx.H_BATCH_ID, ""), bool(hdrs.get(jsx.H_BATCH_COMMIT))
         if subject.endswith(".playfield.garbage"):
             reg = to_obj(m.data)
             async with self.mu:
@@ -182,6 +214,7 @@ class SharedMixin:
             async with self.mu:
                 if seq > self.txn_seq:
                     self.txn_seq = seq
+                    self.note_transform_batch(True, batch_id, batch_end)
                     if o_int(t, "applied") > self.txn_applied:
                         self.txn_applied = o_int(t, "applied")
                     topped = t.get("topped")
@@ -200,6 +233,7 @@ class SharedMixin:
         if wc is None:
             wc = WireCell()
         async with self.mu:
+            self.note_transform_batch(False, batch_id, batch_end)
             self.fold_cell(at, wc, seq)
 
     def fold_cell(self, at, wc, seq):

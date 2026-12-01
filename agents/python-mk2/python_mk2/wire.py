@@ -204,11 +204,15 @@ class CASError(Exception):
 
 class CellUpd(NamedTuple):
     """One cell write of a batch: c None vacates; guard makes a gated batch
-    carry this cell's CAS expectation anyway (the teammate-piece guard)."""
+    carry this cell's CAS expectation anyway (the teammate-piece guard);
+    for_txn makes the message assert the board's txn register, at the
+    sequence we hold for it, instead of its own subject (a gated lock's
+    footing, lock_piece)."""
 
     at: tuple
     c: object = None
     guard: bool = False
+    for_txn: bool = False
 
 
 def category(c):

@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"jetris/internal/config"
 )
@@ -108,7 +109,11 @@ func (e *Engine) handleGarbageRegisterEcho(boardKey string, isOpponent bool, pay
 // The APPLIER never takes these paths off its own echo: its write-through
 // already advanced txnSeq to the commit sequence, so the echo fails the
 // strictly-higher guard — it handles its own elimination inline.
-func (e *Engine) handleTxnRegisterEcho(ctx context.Context, isOpponent bool, payload []byte, seq uint64) {
+//
+// open is the batch the register opened, when cells follow it (empty: none
+// do): until its last message is applied the replica holds the transform in
+// part (transformOpenLocked).
+func (e *Engine) handleTxnRegisterEcho(ctx context.Context, isOpponent bool, payload []byte, seq uint64, open string) {
 	if isOpponent {
 		return
 	}
@@ -121,6 +126,7 @@ func (e *Engine) handleTxnRegisterEcho(ctx context.Context, isOpponent bool, pay
 	if seq > e.txnSeq {
 		e.txnApplied = txn.Applied
 		e.txnSeq = seq
+		e.transformOpen, e.transformOpenAt = open, time.Now()
 		if e.getMode() == ModePlayer {
 			if txn.Full {
 				boardLost = true
@@ -162,6 +168,6 @@ func (e *Engine) captureRegisterSnapshot(ctx context.Context, boardKey string, i
 	case config.IsGarbageSubject(subject):
 		e.handleGarbageRegisterEcho(boardKey, isOpponent, payload, seq)
 	case config.IsTxnSubject(subject):
-		e.handleTxnRegisterEcho(ctx, isOpponent, payload, seq)
+		e.handleTxnRegisterEcho(ctx, isOpponent, payload, seq, "") // a snapshot holds its transforms whole
 	}
 }

@@ -458,9 +458,10 @@ func (e *Engine) attemptMoves(ctx context.Context, moves []MoveType) {
 	affected := e.sweepRowsLocked(base, affectedRowsUnion(p, &cur))
 	rows := base.ProjectMove(affected, &cur, e.playerIdx)
 	cells := diffCells(base.Rows, rows)
+	seqs := e.decidedSeqsLocked(cells) // what the batch expects: the board the steps were played on
 	pre := *p
 	e.mu.Unlock()
-	e.publishStep(ctx, cells, pre, cur, moves)
+	e.publishStep(ctx, cells, seqs, pre, cur, moves)
 }
 
 // strayRowsLocked returns the rows of a shared board holding an active cell
@@ -563,7 +564,8 @@ func (e *Engine) attemptMoveStandard(ctx context.Context, move MoveType, interna
 
 	rows := base.ProjectMove(affected, &newPiece, e.playerIdx)
 	cells := diffCells(base.Rows, rows)
-	pre := *p // the piece where it stands: what flashes if the step is dropped by CAS, what a lost pipeline rolls back to
+	seqs := e.decidedSeqsLocked(cells) // what the batch expects: the board the step was computed on
+	pre := *p                          // the piece where it stands: what flashes if the step is dropped by CAS, what a lost pipeline rolls back to
 	e.mu.Unlock()
 	// In competitive mode each player owns their cell subjects, so this CAS
 	// publish cannot race with another player in practice; if it ever does,
@@ -572,7 +574,7 @@ func (e *Engine) attemptMoveStandard(ctx context.Context, move MoveType, interna
 	// before the vacated ones, so the piece never transiently vanishes
 	// mid-relocate (single-row horizontal I included). publishStep commits it
 	// the way the player's PublishMode says (pipeline.go).
-	e.publishStep(ctx, cells, pre, newPiece, stepMoves(move))
+	e.publishStep(ctx, cells, seqs, pre, newPiece, stepMoves(move))
 	return nil
 }
 
@@ -627,7 +629,8 @@ func (e *Engine) attemptMoveCoop(ctx context.Context, move MoveType, internal bo
 
 	rows := base.ProjectMove(affected, &newPiece, e.playerIdx)
 	cells := diffCells(base.Rows, rows)
-	pre := *p // what flashes if the step is dropped by CAS, what a lost pipeline rolls back to
+	seqs := e.decidedSeqsLocked(cells) // what the batch expects: the board the step was computed on
+	pre := *p                          // what flashes if the step is dropped by CAS, what a lost pipeline rolls back to
 	e.mu.Unlock()
 
 	// A gravity tick (engine-driven) must keep falling even when the other
@@ -641,7 +644,7 @@ func (e *Engine) attemptMoveCoop(ctx context.Context, move MoveType, internal bo
 	// either way (pipeline.go). orderedCellKeys writes the new active cells
 	// before the vacated ones, so a single-row (horizontal I) piece never
 	// transiently vanishes mid-move and triggers a spurious lock-in.
-	e.publishStep(ctx, cells, pre, newPiece, stepMoves(move))
+	e.publishStep(ctx, cells, seqs, pre, newPiece, stepMoves(move))
 	return nil
 }
 
@@ -688,6 +691,9 @@ func (e *Engine) publishHardDropCoop(ctx context.Context) error {
 	// that is there now. A few times at most; past that the drop is lost
 	// like any other step, flashed, and the player's to make again.
 	for attempt := 0; ; attempt++ {
+		// A crewmate's transform the replica holds in part is not a board
+		// to decide a landing on: the drop waits for the batch's end.
+		e.awaitTransformWhole(ctx)
 		e.mu.Lock()
 		p := e.playfield.ActivePieceForPlayer(e.playerIdx)
 		if p == nil {
@@ -746,20 +752,43 @@ const hardDropFootingRetries = 4
 // there), a consumer delivery away.
 const footingCatchUp = 250 * time.Millisecond
 
-// awaitMoved waits for the replica to hold another sequence than the one a
-// lock was decided on for the cell that turned it away — the transform that
-// moved it has reached the board the next drop is computed from. False when
-// it has not within footingCatchUp, or the engine is stopping.
+// awaitMoved waits for the replica to have moved on from what turned a lock
+// away — another sequence than the one the lock was decided on for the cell
+// that told, or for the board's txn register — and to hold the transform
+// that did it whole (transformOpenLocked): the board the next drop is
+// computed from. False when it has not within footingCatchUp, or the engine
+// is stopping.
 func (e *Engine) awaitMoved(ctx context.Context, cell *movedCell) bool {
 	if cell == nil {
 		return false
 	}
+	return e.awaitReplica(ctx, func() bool {
+		if e.transformOpenLocked() {
+			return false
+		}
+		if cell.txn {
+			return e.txnSeq != cell.seq
+		}
+		return e.playfield.CellLastSeq(cell.pos.Row, cell.pos.Col) != cell.seq
+	})
+}
+
+// awaitTransformWhole waits for the replica to hold no transform in part
+// (transformOpenLocked), footingCatchUp at most: a batch's messages are a
+// consumer delivery apart.
+func (e *Engine) awaitTransformWhole(ctx context.Context) bool {
+	return e.awaitReplica(ctx, func() bool { return !e.transformOpenLocked() })
+}
+
+// awaitReplica polls the replica, under e.mu, until ok holds: false when it
+// does not within footingCatchUp, or the engine is stopping.
+func (e *Engine) awaitReplica(ctx context.Context, ok func() bool) bool {
 	deadline := time.Now().Add(footingCatchUp)
 	for {
 		e.mu.Lock()
-		moved := e.playfield.CellLastSeq(cell.pos.Row, cell.pos.Col) != cell.seq
+		done := ok()
 		e.mu.Unlock()
-		if moved {
+		if done {
 			return true
 		}
 		if time.Now().After(deadline) {
@@ -768,7 +797,7 @@ func (e *Engine) awaitMoved(ctx context.Context, cell *movedCell) bool {
 		select {
 		case <-ctx.Done():
 			return false
-		case <-time.After(2 * time.Millisecond):
+		case <-time.After(time.Millisecond):
 		}
 	}
 }

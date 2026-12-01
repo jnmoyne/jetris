@@ -1802,8 +1802,18 @@ func orderedCellKeys(m map[game.CellPos]game.Cell) []game.CellPos
 // (applyPublishedCells). On CAS failure the step is DROPPED (no retry, no
 // further publish) and the local player is signalled with a rainbow flash on
 // flashCells (pass nil to suppress). Used for player moves, rotations, and
-// competitive spawns/gravity ticks.
-func (e *Engine) publishProjectedCells(ctx context.Context, cells map[game.CellPos]game.Cell, flashCells [][2]int, locked bool)
+// competitive spawns/gravity ticks. seqs is what the batch expects: the
+// sequences its cells had when it was computed (nil: the replica's when the
+// batch is built).
+func (e *Engine) publishProjectedCells(ctx context.Context, cells map[game.CellPos]game.Cell, seqs map[game.CellPos]uint64, flashCells [][2]int, locked bool)
+
+// decidedSeqsLocked is the sequence the acked replica holds for every cell
+// of a batch just computed off it (but the cells a step in flight has
+// written), taken in the same hold as the projection: the replica is let go
+// before the batch is built, and a crewmate's write the consumer applies in
+// that gap would hand the batch a fresh sequence for a cell it was not
+// computed on. Call with e.mu held.
+func (e *Engine) decidedSeqsLocked(cells map[game.CellPos]game.Cell) map[game.CellPos]uint64
 
 // publishProjectedCellsNoCAS publishes a cell diff as an atomic batch with NO
 // CAS expectations — used for authoritative state on the competitive board
@@ -1831,7 +1841,7 @@ func (e *Engine) publishProjectedCellsNoCAS(ctx context.Context, cells map[game.
 // breaks lockstep with the other player's retry loop, then drops + flashes.
 // Write-throughs the committed (first-attempt or merged) cells on success;
 // reports whether the batch committed.
-func (e *Engine) publishProjectedCellsWithMergeRetry(ctx context.Context, cells map[game.CellPos]game.Cell, flashCells [][2]int, locked bool) bool
+func (e *Engine) publishProjectedCellsWithMergeRetry(ctx context.Context, cells map[game.CellPos]game.Cell, seqs map[game.CellPos]uint64, flashCells [][2]int, locked bool) bool
 
 // lockFootingLocked picks the footing of a piece locking at landing on a
 // shared board: the lowest settled cell right under one of its cells, with
@@ -1849,7 +1859,10 @@ func (e *Engine) lockFootingLocked(landing game.Piece) *lockFoot
 // intentLocked takes it in the same hold of the replica as the landing
 // (settles: a lock, with its footing). Nil on a competitive board and on a
 // journal. publishStep builds a gravity step's from the piece before and
-// after it.
+// after it. A lock that stands on the stack of a board behind the gate
+// (gatedBoard: a team's, a crew's whose floor rises) also carries the txn
+// register's sequence of then (gated, txnSeq): its footing's message
+// asserts that no transform committed since (expectFooting).
 func (e *Engine) intentLocked(piece, landing game.Piece, cells map[game.CellPos]game.Cell, settles bool) *pieceIntent
 
 // stale reports, off the stream's latest account of the write's cells, the
@@ -1858,7 +1871,14 @@ func (e *Engine) intentLocked(piece, landing game.Piece, cells map[game.CellPos]
 // collapse can put the footing's image in its place, unwritten — a cell of
 // the piece that is not the piece's any more (a transform moved it), or a
 // cell of the landing that holds a settled cell (the stack rose into it).
-func (in *pieceIntent) stale(latest map[game.CellPos]game.Cell, latestSeq map[game.CellPos]uint64, playerIdx int) *movedCell
+func (in *pieceIntent) stale(latest map[game.CellPos]game.Cell, latestSeq map[game.CellPos]uint64, txnSeq uint64, playerIdx int) *movedCell
+
+// transformOpenLocked reports a crewmate's transform the replica has taken
+// in only in part: its txn register delivered — the batch's first message —
+// and its last message (Nats-Batch-Commit) not yet. No lock is decided on
+// that board: the lock delay's lock is not made, a hard drop waits
+// (awaitTransformWhole), awaitMoved does not return. Call with e.mu held.
+func (e *Engine) transformOpenLocked() bool
 
 // publishLockCells is publishProjectedCellsWithMergeRetry for a shared-board
 // lock (the hard drop's, the lock delay's), published as it was decided:
@@ -1988,7 +2008,10 @@ func (e *Engine) handleGarbageRegisterEcho(boardKey string, isOpponent bool, pay
 // these paths off its own echo — its write-through already advanced txnSeq to
 // the commit sequence, so the echo fails the strictly-higher guard; it handles
 // its own elimination inline (applyOwedGarbage).
-func (e *Engine) handleTxnRegisterEcho(ctx context.Context, isOpponent bool, payload []byte, seq uint64)
+// open is the batch the register opened, when cells follow it: until its
+// last message is applied the replica holds the transform in part
+// (transformOpenLocked).
+func (e *Engine) handleTxnRegisterEcho(ctx context.Context, isOpponent bool, payload []byte, seq uint64, open string)
 
 // signalGarbageApply nudges runInput to run one garbage-application attempt.
 // Non-blocking; the channel holds at most one pending signal, and a signal
@@ -2858,7 +2881,7 @@ These are the only two orbit.go modules used (`natsext` comes in as an indirect 
 ### Integration tests (require a NATS server)
 
 - `internal/nats` — stream creation, KV operations, atomic batch publish happy path, CAS failure path, stream sealing, `FetchPlayfieldState` via `GetLastMsgsFor`. `publish_test.go` covers the gated-batch mechanics against a real server: a batch mixing all three `ExpectMode`s commits atomically, an `ExpectForSubject` carrier rejects the whole batch when the guarded foreign cell moves, an expectation about a subject the same batch already wrote is rejected by the server (the carriers-precede-writes rule), and `classifyPublishErr` maps the API error codes onto the sentinel errors. Tests use a local NATS context pointing at the test server so that `natscontext.Connect` is exercised end-to-end rather than bypassed.
-- `internal/engine` — start an engine against a real NATS server with a test game stream. Submit moves and verify the playfield reaches the expected state. Simulate CAS failure by publishing a conflicting update from a second client. Verify the `FetchPlayfieldState` snapshot correctly seeds `LastSeq` before the ordered consumer starts. Verify cooperative score deltas propagated via `EventLineClear` converge to the same local total across two engine instances. `garbage_test.go` covers the ledger protocol end-to-end: the full attack path (clear → CAS-add → gated application, `TestCompetitiveRaiseLedgerFlow`), simultaneous attackers' totals **summing** on every victim register (the high-RTT double-clear the old event path collapsed, `TestCompetitiveSimultaneousAttacksSum`), a raise cascading a hovering piece off the top and eliminating its owner (`TestShrinkCascadeTopsOutSqueezedPlayer`), rows owed before an engine starts being reconciled from the Start snapshot (`TestLateJoinAppliesOwedGarbage`), and spectators/eliminated players never applying (`TestSpectatorNeverAppliesGarbage`). `gatedclear_test.go` covers the gated clear: the collapse diffs the full row range headroom included, and — via the `testHookBeforeGatedCommit` seam — a stale gate atomically rejecting the whole batch and the recompute converging. `lockfooting_test.go` covers a shared-board lock against a transform in its round trip, through the `testHookBeforeLockPublish` seam: the stack taken from under the landing (hard drop and lock delay), a teammate's engine raising the stack into the landing of a hard drop onto like cells (the footing reads as it did; the lock must not be merged through the risen stack), and two rows collapsed under a piece tucked beneath its footing's image (the lock must not be made again beside the piece the collapse carried down). `mergeretrystale_test.go` covers the merge-retry itself against a transform in its round trip: a gravity step is not merged through a stack that rose into its target, nor made again beside a piece a collapse carried down, and no merge-retried batch writes over or vacates a settled cell. `sharedtransformguard_test.go` covers the transform's half of the lock-footing rule: a teammate's piece that spawns and locks between a team collapse's (or a raise's) snapshot and its batch rejects the batch through the stack's own expectations and is in the recompute — not left in the air, not written through — with the crew's CAS collapse as the control, the batch's expectations per board kind (`TestGatedItemsExpectations`), and which of them an oversized batch keeps (`TestSplitGatedItemsKeepsTheGuardsThatMatter`). `teams_test.go` covers teams mode end-to-end: garbage is applied to the target team's shared board **exactly once** despite racing teammates, and the elimination/team-win flow (eliminated player spectates while the team plays on; whole-team elimination flips every winning-team member to `Won: true`).
+- `internal/engine` — start an engine against a real NATS server with a test game stream. Submit moves and verify the playfield reaches the expected state. Simulate CAS failure by publishing a conflicting update from a second client. Verify the `FetchPlayfieldState` snapshot correctly seeds `LastSeq` before the ordered consumer starts. Verify cooperative score deltas propagated via `EventLineClear` converge to the same local total across two engine instances. `garbage_test.go` covers the ledger protocol end-to-end: the full attack path (clear → CAS-add → gated application, `TestCompetitiveRaiseLedgerFlow`), simultaneous attackers' totals **summing** on every victim register (the high-RTT double-clear the old event path collapsed, `TestCompetitiveSimultaneousAttacksSum`), a raise cascading a hovering piece off the top and eliminating its owner (`TestShrinkCascadeTopsOutSqueezedPlayer`), rows owed before an engine starts being reconciled from the Start snapshot (`TestLateJoinAppliesOwedGarbage`), and spectators/eliminated players never applying (`TestSpectatorNeverAppliesGarbage`). `gatedclear_test.go` covers the gated clear: the collapse diffs the full row range headroom included, and — via the `testHookBeforeGatedCommit` seam — a stale gate atomically rejecting the whole batch and the recompute converging. `lockfooting_test.go` covers a shared-board lock against a transform in its round trip, through the `testHookBeforeLockPublish` seam: the stack taken from under the landing (hard drop and lock delay), a teammate's engine raising the stack into the landing of a hard drop onto like cells (the footing reads as it did; the lock must not be merged through the risen stack), and two rows collapsed under a piece tucked beneath its footing's image (the lock must not be made again beside the piece the collapse carried down). `lockfooting_test.go` also has a teammate's engine make the raise that changes no cell the lock names (the gated lock's assertion of the txn register turns it away, `TestHardDropNotMadePastARisenStack`) and holds a lock back while a transform is on the replica in part (`TestLockWaitsForATransformToArriveWhole`). `mergeretrystale_test.go` covers a step's batch expecting the sequences of the board it was computed on, however far the replica has moved since (`TestStepExpectsTheBoardItWasComputedOn`), and the merge-retry itself against a transform in its round trip: a gravity step is not merged through a stack that rose into its target, nor made again beside a piece a collapse carried down, and no merge-retried batch writes over or vacates a settled cell. `sharedtransformguard_test.go` covers the transform's half of the lock-footing rule: a teammate's piece that spawns and locks between a team collapse's (or a raise's) snapshot and its batch rejects the batch through the stack's own expectations and is in the recompute — not left in the air, not written through — with the crew's CAS collapse as the control, the batch's expectations per board kind (`TestGatedItemsExpectations`), and which of them an oversized batch keeps (`TestSplitGatedItemsKeepsTheGuardsThatMatter`). `teams_test.go` covers teams mode end-to-end: garbage is applied to the target team's shared board **exactly once** despite racing teammates, and the elimination/team-win flow (eliminated player spectates while the team plays on; whole-team elimination flips every winning-team member to `Won: true`).
 - `internal/lobby` — create/join/leave game operations, presence heartbeat expiry, KV watcher delivery. `teamjoin_test.go` covers the teams join CAS loop: team capacity (`ErrTeamFull`), atomic `TeamSlot` assignment under concurrent joins, and the both-teams-full → `starting` transition. `abandoned_test.go` covers the abandonment rules (`isAbandoned` takes `now` as a parameter precisely so tests inject a future time instead of waiting out the timeouts, plus the deleted-stream case and a `checkAbandoned` end-to-end pass) and `DeleteGame`'s full teardown (stream gone, KV listing gone, game chat purged, lobby chat untouched, idempotent re-delete).
 - `internal/cleanup` — seed a NATS server with stale game streams in various states and verify cleanup produces the correct outcomes, including orphaned-stream deletion (via the `StreamNames` listing) when KV entries are missing.
 

@@ -213,6 +213,13 @@ func (g *Game) handleBoardMsg(m jetstream.Msg) {
 		seq = md.Sequence.Stream
 	}
 	g.noteStreamSeq(seq)
+	// The batch the message committed in, and whether it is that batch's
+	// last: how a transform is known to have arrived whole.
+	var batchID string
+	var batchEnd bool
+	if h := m.Headers(); h != nil {
+		batchID, batchEnd = h.Get(hBatchID), h.Get(hBatchCommit) != ""
+	}
 	if strings.HasSuffix(subject, ".playfield.garbage") {
 		var reg garbageReg
 		if len(m.Data()) > 0 {
@@ -249,6 +256,7 @@ func (g *Game) handleBoardMsg(m jetstream.Msg) {
 		g.mu.Lock()
 		if seq > g.txnSeq {
 			g.txnSeq = seq
+			g.noteTransformBatch(true, batchID, batchEnd)
 			if t.Applied > g.txnApplied {
 				g.txnApplied = t.Applied
 			}
@@ -277,6 +285,7 @@ func (g *Game) handleBoardMsg(m jetstream.Msg) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.noteTransformBatch(false, batchID, batchEnd)
 	g.foldCell(cell{r, c}, wc, seq)
 }
 

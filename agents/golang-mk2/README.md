@@ -99,6 +99,11 @@ shared board, `golang-mk2` agents on one team **coordinate through a blackboard*
   or vacate carries its expectation, as the crew's CAS collapse always did. The
   gate does not see a teammate's lock; a team board's collapse used to commit
   behind one made inside its round trip, and leave the piece in the air.
+  Behind the gate the footing's message asserts the board's **txn register**
+  in place of its own sequence — no transform committed since the landing was
+  decided: a raise can change no cell a lock names and still put a cell in
+  the piece's way down — and no lock is decided while a teammate's transform
+  is folded only in part (`noteTransformBatch`).
 - **The shared-board rules golang-mk1 left out** (`sweep.go`, `game.go`): a crewmate's
   piece nobody has moved for 10 s, or whose seat has left, is **vacated** (a CAS batch
   on the crew's board, the txn-gated `vacate` on a team's or a survival board); a piece

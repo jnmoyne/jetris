@@ -630,6 +630,18 @@ must be "all settled AND some non-`g` cell", not "all settled AND no `g` cell".
     footing reads as it did, was never written, and the stack has risen into
     your landing — a lock with no expectation on its own cells is written
     straight through it. On a shared board a lock is a CAS batch, whole.
+  - **And look at your own board once more as you build the lock.** The
+    expectations above turn away what you did *not* see. A transform of your
+    **own** — a raise you applied yourself, on another task, while the turn
+    that was about to lock waited for its pipeline to settle — hands you
+    every sequence the lock will assert, the txn register's too: a landing
+    worked out before it is written straight into the rows it brought up,
+    and nothing on the wire objects. So a lock is decided and built in one
+    look at the board, with nothing awaited in between; and whatever was
+    worked out before the turn let go of the board (the walk, the drop row)
+    is worked out again after. As the last line of defence, a lock whose
+    landing your own view holds taken — a settled cell, a teammate's piece —
+    or standing on nothing is not published: plan again.
   - **A rejection (a CAS conflict) means nothing was written**: your piece is
     still active where the stream has it. Refetch the board and plan the piece
     again from there. **Never re-publish the lock from what you had** — a
@@ -923,7 +935,14 @@ each lock of yours:
    let every move, lock and spawn of yours vacate any cell of yours that is
    no part of the piece you hold, in the same batch: a stray of your own is
    an obstacle nobody else may clear for 10 s, and it held a crewmate's spawn
-   box for the rest of a game once. Watch the listing while you play: the roster it
+   box for the rest of a game once. Write your own **transforms** through to
+   that record as you do your moves: the echo of a batch whose sequences you
+   already hold is one you skip, so a raise of yours that lifts your own
+   piece otherwise leaves the cells it left yours on your books — and the
+   piece's next write vacates them as strays, at sequences the raise itself
+   gave you, when one of them is the stack by then (a hole punched in the
+   risen rows, after every such raise, on the side being buried). And never
+   sweep, as a stray, a cell your board holds settled or a teammate's. Watch the listing while you play: the roster it
    holds is who is seated — a seat gone means that player's piece may go,
    the deal may change (`split_pieces`), and a playfield nobody holds a seat
    on any more is OUT of a multi-playfield game (the last one left wins; a
@@ -1082,6 +1101,8 @@ each lock of yours:
 - [ ] On a shared playfield, every cell message of a gated transform (collapse, raise, vacate) carries the sequence you hold for it — the gate does not see a teammate's lock — and a rejected transform is projected again off the refetched board (§4.4)
 - [ ] On a board behind the gate, the footing's message of a lock asserts the txn register (the for-subject expectation) at the sequence held when the landing was computed, and no lock is decided while a transform's batch is only partly folded (its register in, its `Nats-Batch-Commit` message not yet) (§4.3)
 - [ ] On a shared playfield, every lock is a CAS batch — each cell it writes at the sequence held when the landing was computed — and asserts its footing, a settled cell under the landing written again as it is; a rejected lock is planned again on the refetched board, or retried only once the piece is seen where it was, the landing free of settled cells and the footing unmoved by sequence — never re-published as it was (§4.3)
+- [ ] A lock is decided and built in one look at the board — nothing awaited between working out the landing and writing it, and a landing your own view holds taken or unsupported is never published: a transform of your own (a raise you applied meanwhile) gives you every sequence the lock asserts (§4.3)
+- [ ] Your own transforms are written through to your record of your own active cells, and a stray sweep never vacates a cell your board holds settled or a teammate's (§5)
 - [ ] On a shared playfield, your pieces spawned at your point among the seats PRESENT — one `extra_columns` step from your neighbours, the group centred on the board, alone in the middle of it — recomputed from the listing's roster at every spawn (§2/§3/§5 of the gameplays)
 - [ ] On a shared playfield with the meta's `split_pieces`, pieces drawn from YOUR seat's ration — the deal computed off `seed` and the seats of your playfield for your slot, and in an open game re-dealt among the seats PRESENT whenever the roster changes (§1.2)
 - [ ] Your `seat` taken as the lowest free one at the join, kept as your player index, never renumbered

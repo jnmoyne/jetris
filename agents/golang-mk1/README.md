@@ -51,6 +51,12 @@ strong **Dellacherie** brain and its `easy`/`medium`/`hard` difficulties.
   instead — no transform committed since the landing was decided, whatever the cells
   read — and no lock is decided while a teammate's transform is folded only in part
   (`noteTransformBatch`).
+  A transform of the agent's **own** gives it every sequence a lock asserts, so the lock
+  looks at the board once more as it is built (`landable`): a landing its own view holds
+  taken or unsupported — worked out before a raise it applied itself — is not published.
+  And a gated batch is written through to the agent's record of its own cells
+  (`noteOwnWrites`): a raise that lifted its own piece used to leave the old cells on its
+  books as strays, and the next move vacated them — the stack, by then.
 - On a shared board **every cell of a gated transform carries its expectation**
   (`publishGatedBatch`): the gate orders transforms against each other, and a teammate's
   lock is no transform. A collapse or a raise projected off a view a teammate's piece was

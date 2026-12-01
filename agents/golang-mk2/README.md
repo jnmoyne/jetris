@@ -104,6 +104,14 @@ shared board, `golang-mk2` agents on one team **coordinate through a blackboard*
   decided: a raise can change no cell a lock names and still put a cell in
   the piece's way down — and no lock is decided while a teammate's transform
   is folded only in part (`noteTransformBatch`).
+  A transform of the agent's **own** gives it every sequence a lock asserts,
+  so the lock looks at the board once more as it is built (`landable`): a
+  landing worked out before a raise the agent applied itself — while the turn
+  waited for its pipeline to settle — is dropped and planned again, and the
+  walk-and-drop is worked out again after that settle. And a gated batch is
+  written through to the agent's record of its own cells (`noteOwnWrites`):
+  a raise that lifted its own piece used to leave the old cells on its books
+  as strays, and the next move vacated them — the stack, by then.
 - **The shared-board rules golang-mk1 left out** (`sweep.go`, `game.go`): a crewmate's
   piece nobody has moved for 10 s, or whose seat has left, is **vacated** (a CAS batch
   on the crew's board, the txn-gated `vacate` on a team's or a survival board); a piece

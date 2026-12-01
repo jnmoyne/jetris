@@ -415,6 +415,11 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         batch is still writing are not strays: theirs is the batch's to
         settle. Ordered top to bottom, left to right."""
         own = set(self.piece.cells()) if self.piece is not None else ()
+        # Where our view holds the stack, or a crewmate's piece, there is no
+        # cell of ours to vacate, whatever own_act was left saying: a sweep
+        # never empties a settled cell, nor takes a cell of theirs.
+        for at in [at for at in self.own_act if at not in own and (at in self.locked or at in self.others_act)]:
+            del self.own_act[at]
         return sorted(at for at in self.own_act if at not in own and self.inflight_cells.get(at, 0) <= 0)
 
     def best_own_piece(self):
@@ -473,6 +478,13 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         self.txn_applied = txn["applied"]
         for i, u in enumerate(cells):
             self.seqs[u.at] = commit_seq - (n - 1 - (i + 1))
+        # Written through to our own cells too, as publish_batch does: a
+        # transform of ours that moves our own piece (a raise lifting it)
+        # leaves its old cells ours in own_act otherwise (nobody folds the
+        # echo of a batch we hold the sequences of) and the piece's next
+        # write swept them as strays, vacating whatever the transform had
+        # put there: the stack.
+        self.note_own_writes(cells)
 
     # ---- board writes ------------------------------------------------------
 
@@ -721,6 +733,15 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
                 return True
         return False
 
+    def landable(self, dest):
+        """Whether a piece can settle at dest on the board as our view holds
+        it: no cell of the landing taken by the stack or by another seat's
+        falling piece, and something under it to stand on (rests). Caller
+        holds mu."""
+        if any(c in self.locked or c in self.others_act for c in dest):
+            return False
+        return self.rests(dest)
+
     async def lock_piece(self, dest):
         """Settle the piece at dest and run the lock's consequences: the
         clears, the score, the announcement, the piece index. On a
@@ -752,6 +773,17 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         txn = self.txn_seq  # the transforms the landing was decided after
         dest_cells = dest.cells()
         dest_set = set(dest_cells)
+        if not self.landable(dest_cells):
+            # The landing was worked out a moment ago, and the turn let go
+            # of the board since (the pipeline settling ahead of the lock):
+            # a transform of our own committed meanwhile (a raise we
+            # applied) or a teammate's write was folded, and the board our
+            # view holds is not the one the landing stood on. Every sequence
+            # the lock would assert is the new board's own, so nothing on
+            # the wire would turn it away. Nothing is written; the caller
+            # plans again.
+            self.st.locks_dropped += 1
+            return False
         lp = self.locked_payload(dest.pt)
         shared = self.shared()
         attempt = 0
@@ -1897,6 +1929,17 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
                         # the piece is on the board one round trip less.
                         if await self.settle_for_lock(p):
                             return _DONE
+                        # The settle lets go of the board while the acks
+                        # drain: the walk and the landing are worked out
+                        # again on the board it comes back to, and a turn
+                        # that finds them changed does nothing; the next
+                        # one takes the board as it is.
+                        again = self.find_path(p, plan, self.teammate_boxes(), self.keep_out())
+                        if not again.reached or again.end != res.end:
+                            return _CONTINUE
+                        dr2, clear2 = self.drop_clear_at(again.end)
+                        if not clear2 or dr2 != dr or self.deps_pending():
+                            return _CONTINUE
                         if self.spoils(Active(p.pt, plan.orient, dr, plan.col)):
                             self.request_replan(REPLAN_HOLES)
                             return _DONE

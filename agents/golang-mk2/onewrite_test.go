@@ -210,3 +210,66 @@ func TestMergeCellsOneWriteACell(t *testing.T) {
 		}
 	}
 }
+
+// A raise of our own that lifts our own piece is written through to our view
+// of our cells, like any other write of ours: the echo of a batch we
+// published is folded by nobody (foldCell skips a sequence we already hold),
+// so the cells the piece left stayed ours in ownAct — strays, for the next
+// write of the piece to sweep. That write vacated them with the raise's own
+// sequences, and one of them was the stack by then: the row that had risen
+// into the piece's place lost the cells under it (a 2v2 at mixed round
+// trips, the team being buried: a hole punched in the stack on the lock
+// after every such raise).
+func TestOwnRaiseThatLiftsOurPieceLeavesNoStray(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	g := sharedTestGame(t, ctx, modeTeams, 0, 2)
+	g.holes = 1
+	g.mu.Lock()
+	if _, placed, topped := g.spawn(ctx); !placed || topped {
+		g.mu.Unlock()
+		t.Fatalf("spawn: placed %v topped %v", placed, topped)
+	}
+	// A few rows down, so the raise has room to lift it.
+	if !g.publishPieceMove(ctx, active{g.piece.pt, g.piece.orient, g.piece.row + 3, g.piece.col}) {
+		g.mu.Unlock()
+		t.Fatal("the piece did not move")
+	}
+	p := *g.piece
+	low := 0
+	for _, c := range pieceCells(p.pt, p.orient, p.row, p.col) {
+		low = max(low, c.r)
+	}
+	// The stack, right under the piece.
+	settled := wireCell{O: true, T: 3, Pi: 1}
+	for c := 1; c < g.w; c++ {
+		at := cell{low + 1, c}
+		g.seqs[at] = publishCell(t, ctx, g, at, &settled)
+		g.locked[at] = settled
+	}
+	g.garbageOwed = 1
+	g.mu.Unlock()
+
+	g.applyOwedGarbage(ctx)
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	lifted := active{p.pt, p.orient, p.row - 1, p.col}
+	if g.piece == nil || *g.piece != lifted {
+		t.Fatalf("our piece: %+v, want it lifted to %+v", g.piece, lifted)
+	}
+	if s := g.strayOwnCells(); len(s) != 0 {
+		t.Errorf("stray cell(s) of ours after our own raise: %v", s)
+	}
+	// The next write of the piece — a step aside — sweeps what it takes for
+	// strays of ours; none of them may be the stack.
+	if !g.publishPieceMove(ctx, active{lifted.pt, lifted.orient, lifted.row, lifted.col + 1}) {
+		t.Fatal("the piece did not move")
+	}
+	snap := streamCells(t, ctx, g)
+	for c := 1; c < g.w; c++ {
+		if m := snap[cell{low, c}]; m.wc != settled {
+			t.Errorf("the risen stack at %v on the stream: %+v", cell{low, c}, m.wc)
+		}
+	}
+}

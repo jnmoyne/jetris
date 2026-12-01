@@ -507,6 +507,17 @@ func (g *Game) strayOwnCells() []cell {
 		if own[at] || g.inflightCells[at] > 0 {
 			continue
 		}
+		if _, settled := g.locked[at]; settled {
+			// Our view holds the stack there: no cell of ours to vacate,
+			// whatever ownAct was left saying. A sweep never empties a
+			// settled cell.
+			delete(g.ownAct, at)
+			continue
+		}
+		if _, theirs := g.othersAct[at]; theirs {
+			delete(g.ownAct, at) // a crewmate's piece: theirs to keep
+			continue
+		}
 		out = append(out, at)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -602,6 +613,12 @@ func (g *Game) publishGatedBatch(ctx context.Context, txn txnReg, cells []cellUp
 	for i, u := range cells {
 		g.seqs[u.at] = commitSeq - uint64(n-1-(i+1))
 	}
+	// Written through to our own cells too, as publishBatch does: a
+	// transform of ours that moves our own piece (a raise lifting it) leaves
+	// its old cells ours in ownAct otherwise — nobody folds the echo of a
+	// batch we hold the sequences of — and the piece's next write swept them
+	// as strays, vacating whatever the transform had put there: the stack.
+	g.noteOwnWrites(cells)
 	return nil
 }
 
@@ -922,6 +939,30 @@ func (g *Game) footing(dest [4]cell) (cell, wireCell, bool) {
 	return best, g.locked[best], true
 }
 
+// landable reports whether a piece can settle at dest on the board as our
+// view holds it: no cell of the landing taken by the stack or by another
+// seat's falling piece, and something under it to stand on — the floor, or
+// a settled cell that is not its own. Caller holds mu.
+func (g *Game) landable(dest [4]cell) bool {
+	set := cellSet(dest)
+	rests := false
+	for _, c := range dest {
+		if _, settled := g.locked[c]; settled {
+			return false
+		}
+		if _, theirs := g.othersAct[c]; theirs {
+			return false
+		}
+		under := cell{c.r + 1, c.c}
+		if under.r >= g.height() {
+			rests = true
+		} else if _, ok := g.locked[under]; ok && !set[under] {
+			rests = true
+		}
+	}
+	return rests
+}
+
 // lockPiece settles the piece at dest, runs line clears, bumps the piece
 // index. On a board of our own the lock is authoritative — NoCAS: nobody
 // else writes there. On a shared board it is a CAS batch: every cell it
@@ -955,6 +996,16 @@ func (g *Game) lockPiece(ctx context.Context, dest active) bool {
 	}
 	destCells := pieceCells(dest.pt, dest.orient, dest.row, dest.col)
 	destSet := cellSet(destCells)
+	if !g.landable(destCells) {
+		// The landing was worked out a moment ago, and the turn let go of
+		// the board since (the pipeline settling ahead of the lock): a
+		// transform of our own committed meanwhile — a raise we applied —
+		// or a teammate's write was folded, and the board our view holds is
+		// not the one the landing stood on. Every sequence the lock would
+		// assert is the new board's own, so nothing on the wire would turn
+		// it away. Nothing is written; the caller plans again.
+		return false
+	}
 	lp := g.lockedPayload(dest.pt)
 	var cells []cellUpd
 	for _, c := range destCells {

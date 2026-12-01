@@ -548,6 +548,17 @@ func (g *Game) strayOwnCells() []cell {
 		if own[at] || g.inflightCells[at] > 0 {
 			continue
 		}
+		if _, settled := g.locked[at]; settled {
+			// Our view holds the stack there: no cell of ours to vacate,
+			// whatever ownAct was left saying. A sweep never empties a
+			// settled cell.
+			delete(g.ownAct, at)
+			continue
+		}
+		if _, theirs := g.othersAct[at]; theirs {
+			delete(g.ownAct, at) // a crewmate's piece: theirs to keep
+			continue
+		}
 		out = append(out, at)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -643,6 +654,12 @@ func (g *Game) publishGatedBatch(ctx context.Context, txn txnReg, cells []cellUp
 	for i, u := range cells {
 		g.seqs[u.at] = commitSeq - uint64(n-1-(i+1))
 	}
+	// Written through to our own cells too, as publishBatch does: a
+	// transform of ours that moves our own piece (a raise lifting it) leaves
+	// its old cells ours in ownAct otherwise — nobody folds the echo of a
+	// batch we hold the sequences of — and the piece's next write swept them
+	// as strays, vacating whatever the transform had put there: the stack.
+	g.noteOwnWrites(cells)
 	return nil
 }
 
@@ -999,6 +1016,22 @@ func (g *Game) rests(dest [4]cell) bool {
 	return false
 }
 
+// landable reports whether a piece can settle at dest on the board as our
+// view holds it: no cell of the landing taken by the stack or by another
+// seat's falling piece, and something under it to stand on (rests). Caller
+// holds mu.
+func (g *Game) landable(dest [4]cell) bool {
+	for _, c := range dest {
+		if _, settled := g.locked[c]; settled {
+			return false
+		}
+		if _, theirs := g.othersAct[c]; theirs {
+			return false
+		}
+	}
+	return g.rests(dest)
+}
+
 // lockPiece settles the piece at dest and runs the lock's consequences: the
 // clears, the score, the announcement, the piece index. On a competitive
 // board the lock is authoritative — NoCAS (guide §4.3): nobody else writes
@@ -1033,6 +1066,17 @@ func (g *Game) lockPiece(ctx context.Context, dest active) bool {
 	txn := g.txnSeq // the transforms the landing was decided after
 	destCells := pieceCells(dest.pt, dest.orient, dest.row, dest.col)
 	destSet := cellSet(destCells)
+	if !g.landable(destCells) {
+		// The landing was worked out a moment ago, and the turn let go of
+		// the board since (the pipeline settling ahead of the lock): a
+		// transform of our own committed meanwhile — a raise we applied —
+		// or a teammate's write was folded, and the board our view holds is
+		// not the one the landing stood on. Every sequence the lock would
+		// assert is the new board's own, so nothing on the wire would turn
+		// it away. Nothing is written; the caller plans again.
+		g.st.locksDropped++
+		return false
+	}
 	lp := g.lockedPayload(dest.pt)
 	for attempt := 0; ; attempt++ {
 		old := g.ownActiveCells() // the piece's cells, and any stray of ours: swept with the lock
@@ -2550,6 +2594,16 @@ func (g *Game) execute(ctx context.Context, plan placement, spawnT time.Time) {
 						if g.settleForLock(ctx, p) {
 							leave(now)
 							return
+						}
+						// The settle lets go of the board while the acks
+						// drain: the walk and the landing are worked out
+						// again on the board it comes back to, and a turn
+						// that finds them changed does nothing — the next
+						// one takes the board as it is.
+						if again := g.findPathKeep(p, plan, g.teammateBoxes(), g.keepOut()); !again.reached || again.end != res.end {
+							break
+						} else if dr2, clear2 := g.dropClearAt(again.end); !clear2 || dr2 != dr || g.depsPending() {
+							break
 						}
 						if g.spoils(active{p.pt, plan.orient, dr, plan.col}) {
 							g.requestReplan(replanHoles)

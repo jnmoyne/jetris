@@ -123,3 +123,39 @@ async def test_garbage_lifts_a_piece_into_anothers_cells():
             assert_piece_on_stream(snap, 0, Active(ours.pt, ours.orient, ours.row - 1, ours.col))
             assert_piece_on_stream(snap, 1, Active(theirs.pt, theirs.orient, theirs.row - 1, theirs.col))
             assert sum(1 for _, wc in snap.values() if wc.a) == 8, "want the two pieces' 8 active cells"
+
+
+async def test_own_raise_that_lifts_our_piece_leaves_no_stray():
+    """A raise of our own that lifts our own piece is written through to our
+    view of our cells, like any other write of ours: the echo of a batch we
+    published is folded by nobody (fold_cell skips a sequence we already
+    hold), so the cells the piece left stayed ours in own_act: strays, for
+    the next write of the piece to sweep. That write vacated them with the
+    raise's own sequences, and one of them was the stack by then: the row
+    that had risen into the piece's place lost the cells under it (a 2v2 at
+    mixed round trips, the team being buried: a hole punched in the stack on
+    the write after every such raise)."""
+    async with ServerEnv() as env:
+        g = await env.shared_test_game(MODE_TEAMS, 0, 2)
+        g.holes = 1
+        settled = WireCell(o=True, t=3, pi=1)
+        async with g.mu:
+            p = Active(2, 0, g.height() - 8, 3)  # a T
+            g.piece = p
+            low = max(r for r, _ in p.cells())
+            for c in range(1, g.w):  # the stack, right under the piece
+                g.locked[(low + 1, c)] = settled
+            await seed_board(g)
+            g.garbage_owed = 1
+        await g.apply_owed_garbage()
+        async with g.mu:
+            lifted = Active(p.pt, p.orient, p.row - 1, p.col)
+            assert g.piece == lifted, f"our piece: {g.piece}, want it lifted to {lifted}"
+            assert g.stray_own_cells() == [], "stray cells of ours after our own raise"
+            # The next write of the piece (a step aside) sweeps what it takes
+            # for strays of ours; none of them may be the stack.
+            assert await g.publish_piece_move(Active(lifted.pt, lifted.orient, lifted.row, lifted.col + 1))
+            snap = await g.fetch_board()
+            for c in range(1, g.w):
+                wc = snap[(low, c)][1] if (low, c) in snap else None
+                assert wc == settled, f"the risen stack at {(low, c)} on the stream: {wc}"

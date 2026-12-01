@@ -287,3 +287,34 @@ async def test_lock_waits_for_a_transform_to_arrive_whole():
             assert not g.transform_in_part()
             assert await g.lock_piece(dest), "the lock was dropped on a whole view"
             await assert_converged(g)
+
+
+async def test_lock_not_made_into_the_stack_our_own_raise_brought_up():
+    """A landing is locked on the board our view holds when the lock is made,
+    not the one it was worked out on. Between the two the turn can let go of
+    the board (the pipeline settling ahead of the lock) and a transform of
+    OUR OWN commits meanwhile: a raise we applied ourselves. Nothing on the
+    wire turns the lock away then (every sequence it asserts is one the raise
+    itself gave us, the txn register's too) and it settled the piece inside
+    the rows that had just come up."""
+    async with ServerEnv() as env:
+        g = await env.shared_test_game(MODE_TEAMS, 0, 2)
+        g.holes = 1
+        async with g.mu:
+            _, placed, topped = await g.spawn()
+            assert placed and not topped
+            p = g.piece
+            dest = Active(p.pt, p.orient, g.drop_row_shared(p), p.col)  # on the floor, as the board stands
+            g.garbage_owed = 2
+        await g.apply_owed_garbage()  # two rows come up, into the landing
+        async with g.mu:
+            assert g.txn_applied == 2, "the raise did not commit"
+            assert not await g.lock_piece(dest), "locked into the rows our own raise brought up"
+            assert g.piece == p, f"our piece: {g.piece}, want it standing at {p}"
+            snap = await stream_cells(g)
+            for c in dest.cells():
+                wc = snap[c][1] if c in snap else None
+                assert wc is None or not wc.o or wc.g, f"the landing's cell {c} on the stream: {wc}"
+            for c in p.cells():
+                wc = snap[c][1] if c in snap else None
+                assert wc is not None and wc.a and wc.pi == 0, f"our cell {c} on the stream: {wc}"

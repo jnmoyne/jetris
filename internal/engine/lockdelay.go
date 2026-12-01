@@ -159,20 +159,22 @@ func (e *Engine) lockPieceIfGrounded(ctx context.Context) {
 	cells := diffCells(e.playfield.Rows, rows)
 	flashCells := p.Cells()
 	shared := e.sharedBoard()
-	foot := e.lockFootingLocked(*p)
+	lock := e.intentLocked(*p, *p, cells, true)
 	e.mu.Unlock()
 
 	if shared {
 		// Coop shares cell subjects: CAS+merge-retry so this lock can't
 		// clobber another player's mid-flight piece with our stale view —
-		// with the landing's footing asserted (lockFootingLocked), so it
-		// can't settle the piece over rows a crewmate's clear has taken
-		// either: then nothing is written, the piece is still the
-		// player's, and gravity carries on from where the clear left it.
+		// published as it was decided (intentLocked), so it can't
+		// settle the piece over rows a crewmate's clear has taken, through
+		// a stack a raise brought up, or beside the piece a transform
+		// moved, either: then nothing is written, the piece is still the
+		// player's, and gravity carries on from where the transform left
+		// it.
 		if e.testHookBeforeLockPublish != nil {
 			e.testHookBeforeLockPublish()
 		}
-		e.publishLockCells(ctx, cells, flashCells, foot)
+		e.publishLockCells(ctx, cells, flashCells, lock)
 		e.noteLockSent(false)
 		return
 	}

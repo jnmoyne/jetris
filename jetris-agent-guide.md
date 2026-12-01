@@ -597,15 +597,29 @@ must be "all settled AND some non-`g` cell", not "all settled AND no `g` cell".
     **when you computed the landing** — not one re-read when the batch is
     built. A clear of any row at or under that cell moves it (what comes down
     into it is your landing's own column, empty), so one cell sees every clear
-    that matters. A NoCAS lock stays NoCAS for its own cells: this message
-    alone carries an expectation.
+    that matters.
+  - **And every cell the lock writes carries its expectation too** — the
+    landing's cells, the cells of your piece it vacates — at the sequences
+    you held when you computed the landing. The footing is one witness, and
+    it can be fooled: a transform writes only the cells it changes, and the
+    cell that comes into the footing's place can be its image. Under a raise
+    that is the common case (garbage on garbage, two cells of one piece): the
+    footing reads as it did, was never written, and the stack has risen into
+    your landing — a lock with no expectation on its own cells is written
+    straight through it. On a shared board a lock is a CAS batch, whole.
   - **A rejection (a CAS conflict) means nothing was written**: your piece is
     still active where the stream has it. Refetch the board and plan the piece
     again from there. **Never re-publish the lock from what you had** — a
     merge-retry that refreshes the expectations and writes "your cells" again
-    is the same bug with one more round trip. If you do retry in place, check
-    first that the landing still stands on something (the floor, or a settled
-    cell that is not its own).
+    is the same bug with one more round trip. If you do retry in place, look
+    at the refetched board first, and drop the lock unless all of it still
+    holds: **your piece is where it was** (a collapse carries it down with
+    the stack, a raise lifts it off the stack that rose into it — a lock made
+    again where it was decided settles a copy of the piece there and leaves
+    the piece itself falling); **no cell of the landing is settled** (the
+    stack rose into it) **or a crewmate's**; and **the footing is the cell you
+    took, by sequence and not only by content** (or, with no footing, the
+    landing still stands on the floor).
   - The same message closes the race the other way about: a collapse computed
     on a snapshot your piece was not yet in (you spawned and locked inside
     its round trip) writes that cell expecting its old sequence, meets yours,
@@ -615,9 +629,11 @@ must be "all settled AND some non-`g` cell", not "all settled AND no `g` cell".
   - None for a landing on the floor (nothing clears under it), nor on a
     competitive board (nobody else clears your rows).
 
-  `golang-mk1` (`footing`, `lockPiece`) is the plain form; `golang-mk2` and
-  `python-mk2` the same on a CAS lock; the GUI's engine is
-  `lockFootingLocked` / `publishLockCells`. The general lesson: an
+  `golang-mk1` (`footing`, `lockPiece`) is the plain form — a CAS batch, and
+  any rejection re-plans; `golang-mk2` and `python-mk2` retry in place behind
+  those checks; the GUI's engine is `intentLocked` / `publishLockCells`
+  (`pieceIntent.stale`), which holds its merge-retried gravity steps to the
+  same rule and never merges a write over a settled cell. The general lesson: an
   expectation guards the subjects a batch names — when a write is decided
   from other cells than the ones it writes, name those too.
 - **Write-through**: after a successful publish, apply the committed cells and
@@ -1000,6 +1016,17 @@ each lock of yours:
   `agents/golang-mk2/lock_server_test.go`,
   `agents/python-mk2/tests/test_lock_server.py`,
   `internal/engine/lockfooting_test.go`).
+- **The retry, deterministically**: with two rows of like cells under your
+  landing, write a settled cell into the landing from another connection (the
+  stack a raise brought up; the footing untouched, as the raise leaves it)
+  and publish the lock — it must be dropped, the risen cell intact. And move
+  your own piece's cells two rows down from another connection (a collapse
+  carried it) and publish the lock decided before: dropped, no settled cell
+  written (`TestLockDroppedWhenTheStackRoseIntoItsLanding`,
+  `TestLockDroppedWhenATransformMovedThePiece` and their python twins;
+  `TestHardDropNotMergedIntoARisenStack` and
+  `TestLockNotMadeBesideAPieceAClearMoved` in
+  `internal/engine/lockfooting_test.go`).
 - **The transform's half, deterministically**: fill a row of a team board as
   your agent sees it, then — behind its back, from another connection —
   settle a teammate's piece on that row (its four cells, and the cell under
@@ -1029,7 +1056,7 @@ each lock of yours:
 - [ ] CAS-failure flashes broadcast on `jetris.flash.<id>.<name>` (core NATS)
 - [ ] Gravity, lock-in, clears, garbage, spawn rules implemented
 - [ ] On a shared playfield, every cell message of a gated transform (collapse, raise, vacate) carries the sequence you hold for it — the gate does not see a teammate's lock — and a rejected transform is projected again off the refetched board (§4.4)
-- [ ] On a shared playfield, every lock's batch asserts its footing — a settled cell under the landing, written again as it is with the sequence held when the landing was computed — and a rejected lock is planned again on the refetched board, never re-published as it was (§4.3)
+- [ ] On a shared playfield, every lock is a CAS batch — each cell it writes at the sequence held when the landing was computed — and asserts its footing, a settled cell under the landing written again as it is; a rejected lock is planned again on the refetched board, or retried only once the piece is seen where it was, the landing free of settled cells and the footing unmoved by sequence — never re-published as it was (§4.3)
 - [ ] On a shared playfield, your pieces spawned at your point among the seats PRESENT — one `extra_columns` step from your neighbours, the group centred on the board, alone in the middle of it — recomputed from the listing's roster at every spawn (§2/§3/§5 of the gameplays)
 - [ ] On a shared playfield with the meta's `split_pieces`, pieces drawn from YOUR seat's ration — the deal computed off `seed` and the seats of your playfield for your slot, and in an open game re-dealt among the seats PRESENT whenever the roster changes (§1.2)
 - [ ] Your `seat` taken as the lowest free one at the join, kept as your player index, never renumbered

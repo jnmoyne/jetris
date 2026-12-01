@@ -681,11 +681,12 @@ func (e *Engine) publishHardDropCoop(ctx context.Context) error {
 		return nil
 	}
 	// The drop is made again, from where the piece stands on the board as
-	// it is then, when the landing's footing went meanwhile (a crewmate's
-	// clear took the rows under it — publishLockCells): the piece was still
-	// falling, and it goes on down to the new landing. A few times at most;
-	// past that the drop is lost like any other step, flashed, and the
-	// player's to make again.
+	// it is then, when the stream no longer held what its lock was decided
+	// on (publishLockCells): a crewmate's clear took the rows under the
+	// landing, a raise brought the stack up into it, a transform moved the
+	// piece. The piece was still falling, and it goes on to the landing
+	// that is there now. A few times at most; past that the drop is lost
+	// like any other step, flashed, and the player's to make again.
 	for attempt := 0; ; attempt++ {
 		e.mu.Lock()
 		p := e.playfield.ActivePieceForPlayer(e.playerIdx)
@@ -709,10 +710,9 @@ func (e *Engine) publishHardDropCoop(ctx context.Context) error {
 		rows := e.playfield.ProjectHardDrop(affected, dest, e.playerIdx, !landedOnActivePiece)
 		cells := diffCells(e.playfield.Rows, rows)
 		flashCells := p.Cells()
-		var foot *lockFoot
-		if !landedOnActivePiece {
-			foot = e.lockFootingLocked(dest)
-		}
+		// The drop as it was decided: a lock with its footing, or — resting
+		// on a crewmate's falling piece — a move that leaves it active.
+		lock := e.intentLocked(*p, dest, cells, !landedOnActivePiece)
 		e.mu.Unlock()
 
 		// Coop shares cell subjects: CAS+merge-retry so this drop can't clobber the
@@ -722,11 +722,11 @@ func (e *Engine) publishHardDropCoop(ctx context.Context) error {
 		if e.testHookBeforeLockPublish != nil {
 			e.testHookBeforeLockPublish()
 		}
-		_, footMoved := e.publishLockCells(ctx, cells, flashCells, foot)
-		if !footMoved {
+		_, moved := e.publishLockCells(ctx, cells, flashCells, lock)
+		if moved == nil {
 			break
 		}
-		if attempt+1 >= hardDropFootingRetries || !e.awaitFootingMoved(ctx, foot) {
+		if attempt+1 >= hardDropFootingRetries || !e.awaitMoved(ctx, moved) {
 			e.emitCASFlash(flashCells, nil)
 			break
 		}
@@ -736,27 +736,28 @@ func (e *Engine) publishHardDropCoop(ctx context.Context) error {
 }
 
 // hardDropFootingRetries bounds how many times a hard drop is made again
-// because its landing's footing went (publishHardDropCoop).
+// because the stream no longer held what its lock was decided on
+// (publishHardDropCoop).
 const hardDropFootingRetries = 4
 
 // footingCatchUp is how long a hard drop waits for the replica to take in
-// the clear that took its footing, before it is made again: the clear is
-// on the stream already (the merge-retry read it there), a consumer
-// delivery away.
+// the transform that moved what its lock was decided on, before it is made
+// again: the transform is on the stream already (the merge-retry read it
+// there), a consumer delivery away.
 const footingCatchUp = 250 * time.Millisecond
 
-// awaitFootingMoved waits for the replica to hold something else than the
-// footing the landing was decided on — the clear that took it has reached
-// the board the next drop is computed from. False when it has not within
-// footingCatchUp, or the engine is stopping.
-func (e *Engine) awaitFootingMoved(ctx context.Context, foot *lockFoot) bool {
-	if foot == nil {
+// awaitMoved waits for the replica to hold another sequence than the one a
+// lock was decided on for the cell that turned it away — the transform that
+// moved it has reached the board the next drop is computed from. False when
+// it has not within footingCatchUp, or the engine is stopping.
+func (e *Engine) awaitMoved(ctx context.Context, cell *movedCell) bool {
+	if cell == nil {
 		return false
 	}
 	deadline := time.Now().Add(footingCatchUp)
 	for {
 		e.mu.Lock()
-		moved := e.playfield.CellLastSeq(foot.pos.Row, foot.pos.Col) != foot.seq
+		moved := e.playfield.CellLastSeq(cell.pos.Row, cell.pos.Col) != cell.seq
 		e.mu.Unlock()
 		if moved {
 			return true

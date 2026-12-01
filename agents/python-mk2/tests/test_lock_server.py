@@ -152,3 +152,74 @@ async def test_team_clear_meets_a_lock_it_did_not_see():
             for at, (_, wc) in snap.items():
                 assert not (wc.o and at[0] < h - 2), f"a settled cell at {at}: the piece hangs in the air"
             await assert_converged(g)
+
+
+async def test_lock_dropped_when_the_stack_rose_into_its_landing():
+    """A lock whose landing the stack rose into is dropped: a teammate's
+    raise brought it up between the decision and the publish. The cells
+    under the landing are alike, so the footing reads exactly as it did (the
+    cell that rose into its place is its image, and a raise writes only what
+    changes); it is the landing's own cells that turn the lock away, and the
+    look at the refetched board that keeps the retry from writing through
+    them."""
+    async with ServerEnv() as env:
+        g = await env.shared_test_game(MODE_TEAMS, 0, 2)
+        async with g.mu:
+            _, placed, topped = await g.spawn()
+            assert placed and not topped
+            p = g.piece
+            h = g.height()
+            # Two rows of like cells under the piece's columns, as we saw them.
+            settled = WireCell(o=True, t=3, pi=1)
+            for r in (h - 2, h - 1):
+                for c in sorted({c for _, c in p.cells()}):
+                    g.seqs[(r, c)] = await publish_cell(g, (r, c), settled)
+                    g.locked[(r, c)] = settled
+            dest = Active(p.pt, p.orient, g.drop_row_shared(p), p.col)
+            foot = g.footing(dest.cells())
+            assert foot is not None, "the landing has no footing"
+            # The raise, behind our back: the stack comes up a row into the
+            # landing. The footing's cell and the ones under it are alike and
+            # are not written.
+            risen = [c for c in dest.cells() if c[0] == foot[0] - 1]
+            for c in risen:
+                await publish_cell(g, c, settled)
+            assert not await g.lock_piece(dest), "locked through the stack that rose into the landing"
+            assert g.piece == p, "our piece should stand where it was"
+            assert g.st.locks_dropped == 1
+            snap = await stream_cells(g)
+            for c in risen:
+                assert snap[c][1] == settled, f"the risen cell {c} on the stream: {snap[c][1]}"
+            for c in p.cells():
+                wc = snap[c][1]
+                assert wc.a and wc.pi == 0, f"our cell {c} on the stream: {wc}"
+
+
+async def test_lock_dropped_when_a_transform_moved_the_piece():
+    """A lock whose piece a transform moved is dropped: a crewmate's collapse
+    carried the piece down with the stack between the decision and the
+    publish. Whatever the footing reads (a collapse can bring its image down
+    into its place), the piece is not where the lock was decided, and a lock
+    made again there would settle a copy of it beside the piece itself."""
+    async with ServerEnv() as env:
+        g = await env.shared_test_game(MODE_COOPERATIVE, 0, 2)
+        async with g.mu:
+            _, placed, topped = await g.spawn()
+            assert placed and not topped
+            p = g.piece
+            dest = Active(p.pt, p.orient, g.drop_row_shared(p), p.col)
+            # The collapse, behind our back: our piece two rows down, as a
+            # crewmate's batch writes it (its cells where it goes, then the
+            # ones it leaves).
+            moved = Active(p.pt, p.orient, p.row + 2, p.col)
+            pl = WireCell(t=moved.pt, a=True, r=moved.orient, ar=moved.row, ac=moved.col)
+            for c in moved.cells():
+                await publish_cell(g, c, pl)
+            for c in p.cells():
+                if c not in moved.cells():
+                    await publish_cell(g, c, None)
+            assert not await g.lock_piece(dest), "locked where the piece no longer is"
+            assert g.piece == moved, "our piece should be where the collapse left it"
+            assert g.st.locks_dropped == 1
+            for at, (_, wc) in (await stream_cells(g)).items():
+                assert not wc.o, f"a settled cell at {at}: {wc}"

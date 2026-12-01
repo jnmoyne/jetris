@@ -503,8 +503,14 @@ func (e *Engine) publishStep(ctx context.Context, cells map[game.CellPos]game.Ce
 	if internal && e.sharedBoard() {
 		// A step carrying gravity on a shared board keeps falling under
 		// contention: refetch + retry, flashing only if every retry is
-		// exhausted.
-		e.publishProjectedCellsWithMergeRetry(ctx, cells, pre.Cells(), false)
+		// exhausted — but only while the stream still holds the piece
+		// where the step was computed from, and no settled cell where it
+		// goes (pieceIntent.stale). A crewmate's transform in the round
+		// trip — a collapse that carried the piece down, a raise that
+		// brought the stack up under it — leaves the step with nothing to
+		// be merged onto: it is dropped, and the next tick falls from
+		// where the replica, caught up, has the piece.
+		e.publishMergeRetry(ctx, cells, pre.Cells(), false, &pieceIntent{piece: pre, landing: target})
 	} else {
 		e.publishProjectedCellsFlash(ctx, cells, pre.Cells(), target.Cells(), false)
 	}

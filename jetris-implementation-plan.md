@@ -1280,12 +1280,12 @@ Mapping from engine action to publish path (every path takes a `diffCells`/
 | ----- | ---- | ---- |
 | Move left/right/rotate/down (player input, all modes) | `publishProjectedCells` → `PublishMoveAtomically` | yes, per-subject (drop on fail) |
 | Gravity tick (competitive) | `publishProjectedCells` | yes, per-subject (drop on fail) |
-| Gravity tick (coop/teams) | `publishProjectedCellsWithMergeRetry` | yes, per-subject (merge-retry) |
+| Gravity tick (coop/teams) | `publishMergeRetry` with the step's intent (`publishStep`) | yes, per-subject; merge-retried only while the stream still holds the piece where the step was computed from and no settled cell where it goes (dropped otherwise — the next tick falls from where the transform left the piece) |
 | Spawn (competitive) | `publishProjectedCells` | yes, per-subject (drop on fail) |
-| Spawn (coop/teams) | `publishProjectedCellsWithMergeRetry` | yes, per-subject (merge-retry) |
-| Lock-on-blocked-down (coop/teams) | `publishLockCells` | yes, per-subject (merge-retry) **+ the landing's footing** (dropped, not merged, when the footing went) |
+| Spawn (coop/teams) | `publishProjectedCellsWithMergeRetry` | yes, per-subject (merge-retry; never over a settled cell — the spawn is deferred and tried again) |
+| Lock-on-blocked-down (coop/teams) | `publishLockCells` | yes, per-subject at the sequences of the decision **+ the landing's footing**; merge-retried only while the stream still holds the footing, the piece and a free landing (dropped otherwise) |
 | Lock-on-blocked-down (competitive) | `publishProjectedCellsNoCAS` | no |
-| Hard drop (coop/teams) | `publishLockCells` | yes, per-subject (merge-retry) **+ the landing's footing** (the drop made again on the board as it is when the footing went) |
+| Hard drop (coop/teams) | `publishLockCells` | yes, per-subject at the sequences of the decision **+ the landing's footing**; merge-retried only while the stream still holds the footing, the piece and a free landing (the drop made again on the board as it is otherwise) |
 | Hard drop (competitive) | `publishProjectedCellsNoCAS` | no |
 | Line clear (coop) | `publishProjectedCellsWithMergeRetry`, **changed cells only** | yes, per-subject (merge-retry — coop has no registers) |
 | Line clear (competitive/teams) | `publishGatedTransform` (op `clear`), **changed cells only, full 0..H−1 row range** | txn gate: register CAS; cells NoCAS on a competitive board, **every cell per-subject CAS at the snapshot sequence on a team board** (**recompute from a fresh server snapshot on any rejection**) |
@@ -1307,15 +1307,31 @@ the landing, written again with its own content, expecting the sequence the
 replica held for it **when the landing was computed** (taken under the same
 `e.mu` hold — `buildBatchUpdates` re-reads sequences when the batch is built,
 by which time the consumer may have applied the clear, and would hand the
-footing a fresh one). The footing is never merged: on a CAS rejection
-`refetchAndMerge` compares the stream's cell with the one the landing stood
-on and reports `moved` when they differ — nothing is published, the piece is
-still the player's. The lock delay's lock simply is not made (gravity
-resumes, `updateLockDelay` re-times); a hard drop waits for the replica to
-take the clear in (`awaitFootingMoved`, at most `footingCatchUp`) and is made
-again from where the piece stands, `hardDropFootingRetries` times at most,
-then lost and flashed like any other step. Where the stream still holds the
-footing as it was, it stays in the retried batch with its refreshed
+footing a fresh one). The same holds for every cell the lock writes: the
+whole **intent** of the lock is taken with the landing (`intentLocked` —
+the piece where it stood, the landing, the footing, the sequence of every
+cell of the batch), and the first attempt expects those sequences, not the
+ones `buildBatchUpdates` reads. A lock is never merged onto a board it was
+not decided on: on a CAS rejection `refetchAndMerge` hands the stream's
+account of the lock's cells to `pieceIntent.stale`, which reports `moved` —
+nothing is published, the piece is still the player's — unless (1) the
+footing is the cell that was taken, by content AND by sequence, (2) every
+cell of the piece still holds the piece as it stood, and (3) no cell of the
+landing is settled. The footing's content alone is no witness: a transform
+writes only the cells it changes, and the cell that comes into the footing's
+place can be its image — garbage on garbage or two cells of one piece under
+a raise, a matching overhang over a tucked piece under a collapse — so it
+reads as it did and was never written. Judged by content, a hard drop onto
+like cells with a teammate's raise in its round trip was merged through the
+risen stack (three of the stack's cells gone), and a tucked piece with a
+two-row clear under it was locked a second time where the lock had been
+decided, the piece itself falling on two rows down. The lock delay's lock
+simply is not made (gravity resumes, `updateLockDelay` re-times); a hard
+drop waits for the replica to move on from the cell that told (`awaitMoved`,
+at most `footingCatchUp`) and is made again from where the piece stands,
+`hardDropFootingRetries` times at most, then lost and flashed like any other
+step. Where the stream still holds all of it, the lock is merged like any
+step and the footing stays in the retried batch with its refreshed
 expectation, so the guard holds across retries. The footing also turns a
 stale transform away — one projected off a snapshot the piece was not yet in
 writes the footing's cell at its old sequence and is projected again —
@@ -1324,8 +1340,12 @@ expectation**: the crew's collapse (`publishCoopTransform`) and the gated
 transform (`buildGatedItems`, below) alike. The gate does not do it: a lock
 is no transform.
 No footing on a competitive board, on a journal (a crew of one), or for a
-landing on the floor. Tests: `lockfooting_test.go`, which takes the stack
-from under a landing through `testHookBeforeLockPublish`.
+landing on the floor (its intent still carries the piece and the landing,
+and is judged by them). Tests: `lockfooting_test.go`, which through
+`testHookBeforeLockPublish` takes the stack from under a landing, has a
+teammate's engine raise it into one (`TestHardDropNotMergedIntoARisenStack`),
+and collapses two rows under a piece tucked beneath its footing's image
+(`TestLockNotMadeBesideAPieceAClearMoved`).
 
 **The txn-gated transform** (`publishGatedTransform`, `internal/engine/transform.go`)
 is the single publish path for every whole-board state change on a
@@ -2237,9 +2257,23 @@ output of `diffCells`/`changedCells`) and orders the batch with
   backoff of `(attempt+playerIdx)×200µs` capped at 2ms to break lockstep)
   before dropping + flashing. If the merge skips EVERY cell (all covered by
   the other player's mid-flight piece), the step is dropped with a flash.
+  The merge never goes over the stack either: a cell that holds a SETTLED
+  cell by the time of the retry (a raise brought the stack up, a crewmate
+  locked there) is skipped — a non-empty write of ours there drops the step
+  whole, an empty one would have vacated a cell of the stack. And a write of
+  the player's own piece carries its **intent** (`pieceIntent`: the piece
+  where it stood, where the write puts it; for a lock also the footing and
+  the sequences of the decision — `publishMergeRetry`, called by
+  `publishStep` for a gravity step and by `publishLockCells`): it is merged
+  only while the stream still holds what it was decided on
+  (`pieceIntent.stale`), and dropped otherwise — a step merged from where
+  the piece WAS, after a collapse carried it down or a raise brought the
+  stack up under it, put a second piece on the wire or walked the piece into
+  the stack.
   Write-throughs the committed (first-attempt or merged) cells on success.
-  Used for ALL coop shared-cell writes (spawn, gravity, lock, hard drop,
-  line clear).
+  Used for the shared-cell writes that must land (spawn, gravity, lock, hard
+  drop, the pipeline's repair); the line clear is a transform. Tests:
+  `mergeretrystale_test.go`.
 - `publishProjectedCellsNoCAS(ctx, cells, locked)` — atomic batch with no CAS,
   for authoritative competitive writes (lock, hard-drop landing) where the
   publisher owns the per-player subjects. Write-throughs on
@@ -2291,8 +2325,9 @@ output of `diffCells`/`changedCells`) and orders the batch with
   `ProjectShrinkCascade`; every caller passes the full `0, Height` range).
   Call with `e.mu` held.
 - Hard drops: `publishHardDrop` (competitive, NoCAS) and `publishHardDropCoop`
-  (coop, merge-retry with the landing's footing asserted — made again on the
-  board as it is when a crewmate's clear took the footing) in `move.go`.
+  (coop, merge-retry of the lock as it was decided, its footing asserted —
+  made again on the board as it is when a crewmate's transform took the
+  footing, rose into the landing or moved the piece) in `move.go`.
 
 The consumer still signals `e.cellUpdated` (non-blocking) after each `pf.Apply`
 so other paths can observe progress, but no CAS path blocks on it:

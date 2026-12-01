@@ -40,6 +40,7 @@ func TestGameShareLink(t *testing.T) {
 	if link, why = a.gameShareLink(gameID); link != "" || !strings.Contains(why, "nats://") {
 		t.Fatalf("link = %q why = %q, want no link and why", link, why)
 	}
+	a.usingEmbedded = true
 	a.embHTTPAddr, a.embWSAddr, a.embName, a.embHTTPScheme = "192.168.1.20:8080", "192.168.1.20:4223", "Party", "https"
 	if link, why = a.gameShareLink(gameID); why != "" || !strings.Contains(link, "https://192.168.1.20:8080/join.html?") || !strings.Contains(link, "game="+gameID) {
 		t.Fatalf("LAN link = %s (%s)", link, why)

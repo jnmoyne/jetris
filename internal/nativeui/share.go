@@ -147,19 +147,28 @@ func (a *App) gameShareLink(gameID string) (link, why string) {
 // shareLinkParts is what every share link built here is made of — the page,
 // the server's WebSocket address and the server's name — or why there is no
 // link to build (why is "" when the parts are set). The page and the server
-// come from wherever this build is: the LAN party's own page and listener;
-// in the browser, this page and the server it dialed; on the desktop, the
-// GitHub Pages copy of the game (webdist.DefaultPage) and the server's
-// WebSocket address — the dialed one when it is a ws:// or wss:// URL, else
-// the WebSocket sibling of the same host among the favorites.
+// come from wherever this build is: the LAN party's own page and listener
+// while this session is IN the party; in the browser, this page and the
+// server it dialed; on the desktop, the GitHub Pages copy of the game
+// (webdist.DefaultPage) and the server's WebSocket address — the dialed one
+// when it is a ws:// or wss:// URL, else the WebSocket sibling of the same
+// host among the favorites.
+//
+// The party's servers outlive the connection to them (disconnect leaves
+// them up for the friends still there), so that they are running says
+// nothing about where this session is: a host who went on to another server
+// shares that server's games, which the party's server has never heard of.
 func (a *App) shareLinkParts() (page, server, name, why string) {
-	if page, server, name, ok := a.lanLinkParts(); ok {
-		return page, server, name, ""
-	}
 	a.mu.Lock()
+	hosting := a.usingEmbedded
 	nc, connName, connURL := a.nc, a.connName, a.connURL
 	favorites := append([]prefs.Favorite(nil), a.favorites...)
 	a.mu.Unlock()
+	if hosting {
+		if page, server, name, ok := a.lanLinkParts(); ok {
+			return page, server, name, ""
+		}
+	}
 	// The server: what the connection actually reached; failing that, the
 	// lobby header's URL — which for a plain URL with no name to go by is
 	// the header's name (connectionParts).
@@ -621,6 +630,10 @@ func linkedJoinTeam(g lobby.GameListing, me string, invited bool) (team int, why
 // lanLinkParts is the LAN party's join link in its parts — the page, the
 // WebSocket server and the server's name — or ok false while no party is
 // up. lanJoinLink is these joined; the replay share link names a game too.
+// Up is not the same as connected to: the party runs on after this session
+// leaves it for another server, and the page it serves still needs its join
+// link then — so whoever wants the link for where this session IS checks
+// usingEmbedded first (shareLinkParts, handleQRModal).
 func (a *App) lanLinkParts() (page, server, name string, ok bool) {
 	a.mu.Lock()
 	httpAddr, wsAddr, embName, scheme := a.embHTTPAddr, a.embWSAddr, a.embName, a.embHTTPScheme

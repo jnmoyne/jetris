@@ -1439,6 +1439,15 @@ func (e *Engine) spawnPiece(ctx context.Context, locked bool) {
 	if !locked {
 		e.mu.Lock()
 	}
+	if e.eliminatedPlayers[e.playerID] {
+		// Out: nothing spawns for us again, whichever path asks (the
+		// lock-in edge, a deferred spawn's retry, the watchdog) in the
+		// moment between the elimination and the engine turning spectator.
+		if !locked {
+			e.mu.Unlock()
+		}
+		return
+	}
 	p := e.spawnPositionLocked(e.seqNow().Piece(e.pieceIdx.Load()))
 
 	// Check placement (shared boards check against other players' active pieces too)

@@ -77,8 +77,10 @@ func (a *App) lanPageURL() string {
 // OK, and reports whether the modal is up. Show QR code sits in the menu
 // column, under the scrim when another modal is up; its press is then spent
 // and not answered, as the bar's are (handleLobbyBarClicks). The modal also
-// closes on its own should the party end under it (the connection dropped
-// to a plain server): a code for a server that is gone is worse than none.
+// closes on its own should this session leave the party under it (the
+// connection dropped, and the next one is to a plain server): the party's
+// servers run on, so its link still builds, but a code for a server this
+// lobby is not on is worse than none.
 func (a *App) handleQRModal(gtx C, modal bool) bool {
 	if a.qrShowBtn.Clicked(gtx) && !modal {
 		a.qrOpen = true
@@ -86,7 +88,7 @@ func (a *App) handleQRModal(gtx C, modal bool) bool {
 	if a.qrOKBtn.Clicked(gtx) {
 		a.qrOpen = false
 	}
-	if a.qrOpen && a.lanJoinLink() == "" {
+	if _, _, page := a.lanAddrs(); a.qrOpen && (page == "" || a.lanJoinLink() == "") {
 		a.qrOpen = false
 	}
 	return a.qrOpen

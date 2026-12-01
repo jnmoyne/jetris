@@ -91,6 +91,7 @@ func TestReplayShareLink(t *testing.T) {
 	}
 
 	// A LAN party shares its own page and listener, whatever else is set.
+	a.usingEmbedded = true
 	a.embHTTPAddr, a.embWSAddr, a.embName, a.embHTTPScheme = "192.168.1.20:8080", "192.168.1.20:4223", "Party", "https"
 	link, why = a.replayShareLink(gameID)
 	if why != "" {
@@ -98,6 +99,33 @@ func TestReplayShareLink(t *testing.T) {
 	}
 	if page, q = parseShare(t, link); page != "https://192.168.1.20:8080/join.html" || q.Get("server") != "wss://192.168.1.20:8080" || q.Get("name") != "Party" || q.Get("replay") != gameID {
 		t.Fatalf("LAN link = %s", link)
+	}
+}
+
+// The party's servers run on after its host disconnects from them and
+// connects somewhere else — and the games played there are that server's:
+// the share link names it, not the party still up in the background, while
+// the party's own join link (what its page redirects to) stays what it was.
+func TestShareLinkFollowsTheConnectionNotTheParty(t *testing.T) {
+	const gameID = "1a2b-3c4d"
+	a := newTestApp()
+	a.favorites = prefs.DefaultFavorites()
+	a.embHTTPAddr, a.embWSAddr, a.embName, a.embHTTPScheme = "10.0.10.36:8080", "10.0.10.36:4223", "", "https"
+	a.usingEmbedded = false // disconnect's mark: the servers stay, the session left
+	a.connName, a.connURL = "Jetris EU central", "nats://eu-central.jetris.net:4222"
+
+	for what, share := range map[string]func(string) (string, string){"replay": a.replayShareLink, "game": a.gameShareLink} {
+		link, why := share(gameID)
+		if why != "" {
+			t.Fatalf("%s: no link: %s", what, why)
+		}
+		page, q := parseShare(t, link)
+		if page != webdist.DefaultPage+"join.html" || q.Get("server") != prefs.JetrisEUWS.URL || q.Get("name") != "Jetris EU central" || q.Get(what) != gameID {
+			t.Fatalf("%s link = %s, want the connected server's, not the LAN party's", what, link)
+		}
+	}
+	if link := a.lanJoinLink(); !strings.HasPrefix(link, "https://10.0.10.36:8080/join.html?") {
+		t.Fatalf("party's join link = %q, want it still served", link)
 	}
 }
 
@@ -192,5 +220,25 @@ func TestLinkedReplayOpens(t *testing.T) {
 	b.mu.Unlock()
 	if screen != screenLobby || !strings.Contains(note, "no-such-game") {
 		t.Fatalf("screen %v note %q, want the lobby and a note naming the game", screen, note)
+	}
+}
+
+// The lobby's QR modal is the LAN party's, and goes with it: left open
+// when the connection dropped, it does not come back over the lobby of the
+// next server — the party's servers are still up and its link still builds,
+// but that code would take a scanner to a server this lobby is not on.
+func TestQRModalClosesOffTheParty(t *testing.T) {
+	a := newTestApp()
+	a.embAddr, a.embWSAddr, a.embHTTPAddr, a.embHTTPScheme = "10.0.10.36:4222", "10.0.10.36:4223", "10.0.10.36:8080", "https"
+	gtx := testCtx(800, 600)
+
+	a.usingEmbedded, a.qrOpen = true, true
+	if !a.handleQRModal(gtx, false) {
+		t.Fatal("QR modal closed while this session is on the party")
+	}
+	a.usingEmbedded = false
+	a.connName, a.connURL = "Jetris EU central", "nats://eu-central.jetris.net:4222"
+	if a.handleQRModal(gtx, false) || a.qrOpen {
+		t.Fatal("QR modal still up on another server's lobby")
 	}
 }

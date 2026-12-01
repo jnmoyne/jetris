@@ -19,31 +19,52 @@ import (
 //
 // A transform is one atomic batch:
 //
-//	[ txn register (per-subject CAS — the gate) | changed cells (NoCAS) ]
+//	[ txn register (per-subject CAS — the gate) | changed cells ]
 //
 // The txn register's CAS expectation makes the transform exactly-once: when
 // two appliers race (teammates applying the same garbage, or a clear racing a
 // shrink on the same board), the server atomically rejects the LOSER'S ENTIRE
 // batch — nothing of it is stored — and the loser recomputes from a freshly
-// fetched consistent snapshot. The cells themselves carry no expectations: a
-// raise overrides a victim's in-flight move by design (the move's own
-// per-subject CAS then fails against the transform's committed cells, and the
-// move is dropped and flashed — the existing discipline).
+// fetched consistent snapshot. On a board of the player's own the cells carry
+// no expectations: nobody else writes them, and a raise overrides the
+// player's in-flight move by design (the move's own per-subject CAS then
+// fails against the transform's committed cells, and the move is dropped and
+// flashed — the existing discipline).
 //
-// On a TEAM board the batch additionally guards teammate concurrency:
+// On a SHARED board (a team's, a crew's whose floor rises through the gate)
+// the gate is not enough: it orders transforms against each other, and a
+// teammate's move, spawn or lock is no transform. So there EVERY cell the
+// transform writes carries its per-subject CAS at the snapshot sequence —
+// the batch is what the snapshot says, or it is nothing:
 //
-//   - every write to a cell of another player's snapshot piece, and every
-//     write to a headroom row (where a teammate's fresh spawn can land after
-//     the snapshot), carries per-subject CAS at the snapshot sequence;
+//   - a write to a cell of another player's snapshot piece, or to a headroom
+//     row (where a teammate's fresh spawn can land after the snapshot), fails
+//     on that teammate's move/lock/spawn;
+//   - a write to a cell of the stack fails on a lock the snapshot did not
+//     see. A teammate's piece that spawned AND locked between the snapshot
+//     and the batch is in no snapshot piece to guard; without the stack's
+//     expectations the transform committed behind it and moved the stack
+//     without the piece — a collapse left it in the air over the rows that
+//     came down, a raise wrote the risen stack through its bottom rows. The
+//     lock wrote its landing's cells and rewrote its footing (gameplays §3,
+//     publishLockCells): the footing is the cell the transform meets, the
+//     settled cell right under the landing, which every transform that moves
+//     the stack there rewrites;
 //   - every foreign piece the transform leaves completely untouched
 //     contributes one expectation "carrier" — a batch message asserting that
 //     piece's first cell is still at its snapshot sequence (the batch never
-//     writes that cell, so the assertion is legal at any batch position).
+//     writes that cell, so the assertion is legal at any batch position). A
+//     message carries one expectation, so a carrier takes the place of the
+//     own expectation of an INTERIOR cell's write — a settled cell with a
+//     settled cell right above it in the snapshot, which no spawn or lock
+//     made since can have written (a landing is not settled, a footing has
+//     the landing over it): the one kind of cell whose expectation only the
+//     gate's already covers.
 //
 // Any teammate move/lock/spawn that committed between the snapshot and the
 // batch therefore rejects the whole batch, and the recompute sees the
 // teammate's new reality — a stale projection can never bury or duplicate a
-// mid-flight piece.
+// mid-flight piece, nor leave a settled one behind.
 type gatedProjection func(pf *game.Playfield, owed GarbageRegister, txn TxnRegister) (rows []game.Row, newTxn TxnRegister, ok bool)
 
 // gatedUpdate pairs a batch message with the cell it writes (isTxn for the
@@ -53,12 +74,24 @@ type gatedUpdate struct {
 	u     natspkg.CellUpdate
 	pos   game.CellPos
 	isTxn bool
+	// rank orders the expectations an oversized batch gives up, last first
+	// (splitGatedItems): gatedKeep is never given up — the gate, the guards
+	// of the other players' pieces and of the headroom; gatedStack is a
+	// shared board's stack cell a spawn or a lock made since the snapshot
+	// can have written; gatedInterior one none can have.
+	rank int
 }
+
+const (
+	gatedKeep = iota
+	gatedStack
+	gatedInterior
+)
 
 const (
 	// gatedBatchLimit mirrors the server's default max atomic batch size. A
 	// gated batch above it is split into a gate head plus NoCAS tail chunks
-	// (see publishGatedItems) — only reachable on the largest team boards.
+	// (see publishGatedItems) — only reachable on the largest shared boards.
 	gatedBatchLimit = 1000
 	// gatedTransformMaxAttempts bounds gate-rejection recomputes. Contention
 	// is NOT rare: on a busy team board, teammate moves keep bumping the
@@ -212,8 +245,9 @@ func (e *Engine) fetchBoardSnapshot(ctx context.Context) (*game.Playfield, Garba
 
 // buildGatedItems assembles the transform batch: the txn register first, then
 // the changed cells in orderedCellKeys order (active → locked → empty, so a
-// consumer never sees a piece with zero active cells mid-batch), with the
-// teammate guards described at the top of the file on team boards.
+// consumer never sees a piece with zero active cells mid-batch) — on a shared
+// board every one of them with its expectation, as described at the top of
+// the file.
 func (e *Engine) buildGatedItems(snap *game.Playfield, cells map[game.CellPos]game.Cell, newTxn TxnRegister, txnSeq uint64) ([]gatedUpdate, error) {
 	txnPayload, err := json.Marshal(newTxn)
 	if err != nil {
@@ -232,16 +266,17 @@ func (e *Engine) buildGatedItems(snap *game.Playfield, cells map[game.CellPos]ga
 	// Teammate guards (shared boards only — a team's, or a crew's whose
 	// floor rises through the gate): collect the other players' pieces
 	// from the snapshot, split them into "moved by this transform" (any of
-	// their cells is rewritten → CAS those writes) and "held untouched" (no
-	// cell rewritten → one expectation carrier per piece).
-	teams := e.sharedBoard()
+	// their cells is rewritten → those writes' expectations guard them) and
+	// "held untouched" (no cell rewritten → one expectation carrier per
+	// piece).
+	shared := e.sharedBoard()
 	guardedCells := make(map[game.CellPos]bool)
 	type heldGuard struct {
 		pos game.CellPos
 		seq uint64
 	}
 	var carriers []heldGuard
-	if teams {
+	if shared {
 		byPlayer := make(map[int][]game.CellPos)
 		for r := range snap.Rows {
 			for c := range snap.Rows[r].Cells {
@@ -276,34 +311,44 @@ func (e *Engine) buildGatedItems(snap *game.Playfield, cells map[game.CellPos]ga
 		if mErr != nil {
 			return nil, mErr
 		}
-		u := natspkg.CellUpdate{
+		it := gatedUpdate{pos: k, u: natspkg.CellUpdate{
 			Subject: e.cellSubject(k.Row, k.Col),
 			Payload: data,
 			Expect:  natspkg.ExpectNone,
+		}}
+		if shared {
+			// The write is what the snapshot says, or the batch is nothing:
+			// a teammate's move, spawn or lock since rejects it whole.
+			it.u.Expect = natspkg.ExpectOwnSubject
+			it.u.ExpectLastSeq = snap.CellLastSeq(k.Row, k.Col)
+			switch {
+			case guardedCells[k] || k.Row < e.visibleRowStart:
+				// A moved foreign piece's snapshot cell, or a headroom cell
+				// a teammate's spawn could have claimed.
+			case !interiorCell(snap, k):
+				it.rank = gatedStack
+			case carrierIdx < len(carriers):
+				// An interior cell's own expectation guards nothing the
+				// gate does not: its message carries a held piece's instead
+				// (the batch never writes the asserted subject, so position
+				// doesn't matter).
+				c := carriers[carrierIdx]
+				carrierIdx++
+				it.u.Expect = natspkg.ExpectForSubject
+				it.u.ExpectSubject = e.cellSubject(c.pos.Row, c.pos.Col)
+				it.u.ExpectLastSeq = c.seq
+			default:
+				it.rank = gatedInterior
+			}
 		}
-		switch {
-		case teams && (guardedCells[k] || k.Row < e.visibleRowStart):
-			// Rewriting a moved foreign piece's snapshot cell, or a headroom
-			// cell a teammate spawn could have claimed: guard the write.
-			u.Expect = natspkg.ExpectOwnSubject
-			u.ExpectLastSeq = snap.CellLastSeq(k.Row, k.Col)
-		case carrierIdx < len(carriers):
-			// Attach a held-piece carrier to this plain write (the batch never
-			// writes the asserted subject, so position doesn't matter).
-			c := carriers[carrierIdx]
-			carrierIdx++
-			u.Expect = natspkg.ExpectForSubject
-			u.ExpectSubject = e.cellSubject(c.pos.Row, c.pos.Col)
-			u.ExpectLastSeq = c.seq
-		}
-		items = append(items, gatedUpdate{u: u, pos: k})
+		items = append(items, it)
 	}
 
-	// Degenerate case: more held-piece carriers than plain writes to ride on
-	// (a tiny diff on a crowded board). Fall back to re-writing one snapshot
-	// cell of each remaining held piece with its unchanged content under
-	// per-subject CAS — an equivalent guard. Idempotent content, so consumers
-	// see no change.
+	// More held-piece carriers than interior writes to ride on (a raise
+	// under a low stack, a tiny diff on a crowded board): re-write one
+	// snapshot cell of each remaining held piece with its unchanged content
+	// under per-subject CAS — an equivalent guard. Idempotent content, so
+	// consumers see no change.
 	for ; carrierIdx < len(carriers); carrierIdx++ {
 		c := carriers[carrierIdx]
 		content := snap.Rows[c.pos.Row].Cells[c.pos.Col]
@@ -321,6 +366,18 @@ func (e *Engine) buildGatedItems(snap *game.Playfield, cells map[game.CellPos]ga
 		})
 	}
 	return items, nil
+}
+
+// interiorCell reports a settled cell of the snapshot with a settled cell
+// right above it: one no spawn and no lock made since the snapshot can have
+// written — a piece moves through cells that are not settled and lands in
+// them, and the footing its lock rewrites has the landing right over it.
+func interiorCell(snap *game.Playfield, k game.CellPos) bool {
+	settled := func(r, c int) bool {
+		cell := snap.Rows[r].Cells[c]
+		return cell.Occupied && !cell.Active
+	}
+	return k.Row > 0 && settled(k.Row, k.Col) && settled(k.Row-1, k.Col)
 }
 
 // publishGatedItems publishes an assembled transform. Batches above the
@@ -370,36 +427,55 @@ func (e *Engine) publishGatedItems(ctx context.Context, op string, items []gated
 }
 
 // splitGatedItems returns the transform's gate head and NoCAS tail. Batches
-// within the server limit come back whole. Oversized batches keep the txn
-// register and EVERY expectation-carrying message in the head (a guard in a
-// NoCAS tail would be no guard at all), fill the rest of the head with the
-// leading plain cells, and spill the remaining plain cells to the tail —
-// relative order preserved on both sides.
+// within the server limit come back whole. An oversized one keeps in the
+// head the txn register and every expectation that is never given up
+// (gatedKeep: a guard in a NoCAS tail would be no guard at all), then as
+// many of a shared board's stack expectations as fit — the cells a spawn or
+// a lock can have written first (gatedStack), the interior ones after
+// (gatedInterior) — then the leading plain cells; whatever is left spills to
+// the tail with no expectation, relative order preserved on both sides. On
+// such a board the stack's guard is as wide as the batch limit lets it be.
 func splitGatedItems(items []gatedUpdate) (head, tail []gatedUpdate) {
 	if len(items) <= gatedBatchLimit {
 		return items, nil
 	}
 	log.Printf("gated batch of %d messages exceeds the %d-message limit; splitting into gate head + NoCAS tail", len(items), gatedBatchLimit)
-	mustKeep := 0
+	plain := func(it gatedUpdate) bool { return !it.isTxn && it.u.Expect == natspkg.ExpectNone }
+	budget := gatedBatchLimit
 	for _, it := range items {
-		if it.isTxn || it.u.Expect != natspkg.ExpectNone {
-			mustKeep++
+		if !plain(it) && it.rank == gatedKeep {
+			budget--
 		}
 	}
-	plainBudget := gatedBatchLimit - mustKeep
+	inHead := make([]bool, len(items))
+	for _, pass := range []func(gatedUpdate) bool{
+		func(it gatedUpdate) bool { return !plain(it) && it.rank == gatedKeep },
+		func(it gatedUpdate) bool { return !plain(it) && it.rank == gatedStack },
+		func(it gatedUpdate) bool { return !plain(it) && it.rank == gatedInterior },
+		plain,
+	} {
+		for i, it := range items {
+			if inHead[i] || !pass(it) {
+				continue
+			}
+			if it.rank != gatedKeep || plain(it) {
+				if budget <= 0 {
+					continue
+				}
+				budget--
+			}
+			inHead[i] = true
+		}
+	}
 	head = make([]gatedUpdate, 0, gatedBatchLimit)
 	tail = make([]gatedUpdate, 0, len(items)-gatedBatchLimit)
-	for _, it := range items {
-		if it.isTxn || it.u.Expect != natspkg.ExpectNone {
+	for i, it := range items {
+		if inHead[i] {
 			head = append(head, it)
 			continue
 		}
-		if plainBudget > 0 {
-			plainBudget--
-			head = append(head, it)
-		} else {
-			tail = append(tail, it)
-		}
+		it.u.Expect, it.u.ExpectLastSeq, it.u.ExpectSubject = natspkg.ExpectNone, 0, ""
+		tail = append(tail, it)
 	}
 	return head, tail
 }

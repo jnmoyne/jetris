@@ -420,9 +420,18 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
     async def publish_gated_batch(self, txn, cells):
         """Publish one bulk transform (garbage application or line-clear
         collapse) as a single gated atomic batch: message 1 is the txn
-        register carrying the per-subject CAS gate; every cell after it
-        carries no expectation (a guard cell excepted). A stale gate
-        atomically rejects the WHOLE batch (CASError) and nothing is stored."""
+        register carrying the per-subject CAS gate. A stale gate atomically
+        rejects the WHOLE batch (CASError) and nothing is stored. On a board
+        of our own the cells after it carry no expectation: nobody else
+        writes them. On a SHARED board every one of them carries its own:
+        the gate orders transforms against each other, and a teammate's lock
+        is no transform. A piece that spawned and locked since our view of
+        the board is in no piece we guard, and a collapse committed behind it
+        took the rows from under it and left it in the air (a raise wrote the
+        risen stack through its bottom rows). The lock wrote its landing and
+        rewrote its footing (footing), so the transform's write of either
+        meets a sequence we do not hold, the batch is rejected whole, and
+        the caller projects it again off the board as it is (guide §4.3)."""
         order_cells(cells)
         n = len(cells) + 1
         batch_id = rand_id(22)
@@ -436,7 +445,7 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         nc = self.a.nc
         for i, u in enumerate(cells):
             hh = {jsx.H_BATCH_ID: batch_id, jsx.H_BATCH_SEQ: str(i + 2)}
-            if u.guard:
+            if u.guard or self.shared():
                 hh[jsx.H_EXPECT_LAST] = str(self.seqs.get(u.at, 0))
             if i == len(cells) - 1:
                 hh[jsx.H_BATCH_COMMIT] = "1"

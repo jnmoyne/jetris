@@ -123,3 +123,57 @@ func TestLockKeepsItsFooting(t *testing.T) {
 	}
 	assertConverged(t, ctx, g)
 }
+
+// A team board's collapse projected off a view a teammate's lock is not in
+// — the piece spawned and locked since, on the row being cleared — is not
+// committed behind that lock: the gate says nothing of it (a lock is no
+// transform) and no piece of our view guards it, but the collapse's write of
+// the lock's footing carries the sequence we hold, meets the one the lock
+// gave it, and the collapse is made again with the piece in it. Without the
+// expectation the row went from under the piece and left it in the air.
+func TestTeamClearMeetsALockItDidNotSee(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	g := sharedLockTestGame(t, ctx)
+	g.mode, g.playerCount, g.teamCount, g.team, g.teamSlot = modeTeams, 4, 2, 0, 0
+	g.teamScores, g.teamLines = make([]int, 2), make([]int, 2)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	h := g.height()
+	settled := wireCell{O: true, T: 1}
+	for c := 0; c < g.w; c++ {
+		at := cell{h - 1, c}
+		g.seqs[at] = peerWrite(t, ctx, g, at, &settled)
+		g.locked[at] = settled
+	}
+	// The teammate's O, settled on the row since our view of the board: its
+	// landing's cells, and the footing under it written again as it is.
+	theirs := wireCell{O: true, T: 4, Pi: 1}
+	dest := [4]cell{{h - 3, 1}, {h - 3, 2}, {h - 2, 1}, {h - 2, 2}}
+	for _, at := range dest {
+		peerWrite(t, ctx, g, at, &theirs)
+	}
+	peerWrite(t, ctx, g, cell{h - 1, 1}, &settled)
+
+	g.clearRows(ctx, []int{h - 1}, 0)
+
+	if g.lines != 1 {
+		t.Fatalf("lines %d, want the row cleared", g.lines)
+	}
+	snap, err := g.fetchBoard(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range dest {
+		down := cell{at.r + 1, at.c}
+		if m := snap[down]; !m.wc.O || m.wc.Pi != 1 {
+			t.Errorf("the teammate's cell %v did not come down to %v with the stack: %+v", at, down, m.wc)
+		}
+	}
+	for at, m := range snap {
+		if m.wc.O && at.r < h-2 {
+			t.Errorf("a settled cell at %v, over the floor's two rows: the piece hangs in the air", at)
+		}
+	}
+	assertConverged(t, ctx, g)
+}

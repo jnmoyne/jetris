@@ -1288,10 +1288,10 @@ Mapping from engine action to publish path (every path takes a `diffCells`/
 | Hard drop (coop/teams) | `publishLockCells` | yes, per-subject (merge-retry) **+ the landing's footing** (the drop made again on the board as it is when the footing went) |
 | Hard drop (competitive) | `publishProjectedCellsNoCAS` | no |
 | Line clear (coop) | `publishProjectedCellsWithMergeRetry`, **changed cells only** | yes, per-subject (merge-retry — coop has no registers) |
-| Line clear (competitive/teams) | `publishGatedTransform` (op `clear`), **changed cells only, full 0..H−1 row range** | txn gate only: register CAS + NoCAS cells (**recompute from a fresh server snapshot on gate rejection**) |
+| Line clear (competitive/teams) | `publishGatedTransform` (op `clear`), **changed cells only, full 0..H−1 row range** | txn gate: register CAS; cells NoCAS on a competitive board, **every cell per-subject CAS at the snapshot sequence on a team board** (**recompute from a fresh server snapshot on any rejection**) |
 | Garbage attack (attacker bumps every victim board's garbage register) | `bumpVictimLedgers` → `bumpLedger` → `PublishMoveAtomically` (one register message) | yes, per-subject CAS-add (read `total`, publish `total+lines` expecting the read seq; refresh-and-re-add on a lost race, ≤ 20 attempts) |
-| Garbage application (victim applies owed−applied on its own board, competitive/teams) | `applyOwedGarbage` → `publishGatedTransform` (op `shrink`), **changed cells only, full row range** | txn gate (+ teammate guards on team boards); cells NoCAS — the raise overrides in-flight moves |
-| Elimination vacate (teams — topped-out player erases own active piece) | `handleTeamTopOut` → `publishGatedTransform` (op `vacate`) | txn gate — a racing garbage application can never resurrect the dead piece from a stale snapshot |
+| Garbage application (victim applies owed−applied on its own board, competitive/teams) | `applyOwedGarbage` → `publishGatedTransform` (op `shrink`), **changed cells only, full row range** | txn gate; cells NoCAS on a competitive board — the raise overrides in-flight moves — and **every cell per-subject CAS at the snapshot sequence on a shared board** (the teammates' pieces, the headroom, and the stack: a lock the snapshot did not see) |
+| Elimination vacate (teams — topped-out player erases own active piece) | `handleTeamTopOut` → `publishGatedTransform` (op `vacate`) | txn gate — a racing garbage application can never resurrect the dead piece from a stale snapshot — and, the board being shared, per-subject CAS on every cell |
 
 **A shared-board lock asserts its footing** (`lockFootingLocked`,
 `publishLockCells`, `internal/engine/engine.go`; the callers are
@@ -1317,8 +1317,12 @@ again from where the piece stands, `hardDropFootingRetries` times at most,
 then lost and flashed like any other step. Where the stream still holds the
 footing as it was, it stays in the retried batch with its refreshed
 expectation, so the guard holds across retries. The footing also turns a
-stale collapse away: one projected off a snapshot the piece was not yet in
-carries the footing's cell down at its old sequence and is projected again.
+stale transform away — one projected off a snapshot the piece was not yet in
+writes the footing's cell at its old sequence and is projected again —
+**because every cell a shared board's transform writes carries its
+expectation**: the crew's collapse (`publishCoopTransform`) and the gated
+transform (`buildGatedItems`, below) alike. The gate does not do it: a lock
+is no transform.
 No footing on a competitive board, on a journal (a crew of one), or for a
 landing on the floor. Tests: `lockfooting_test.go`, which takes the stack
 from under a landing through `testHookBeforeLockPublish`.
@@ -1339,22 +1343,44 @@ at commit), and the loser recomputes from a freshly fetched consistent
 snapshot (`fetchBoardSnapshot`: all cells + both registers, sequences
 included), up to `gatedTransformMaxAttempts` (6) tries. A recompute that finds
 nothing left to do (deficit already zero, rows already cleared) ends the
-transform as a no-op — no merge-retry, no double-shift. On TEAM boards the
-batch additionally guards teammate concurrency (`buildGatedItems`): every
-write to a cell of another player's snapshot piece — and every write to a
-headroom row a teammate's fresh spawn could claim — carries per-subject CAS at
-the snapshot sequence, and every foreign piece the transform leaves completely
-untouched contributes one `ExpectForSubject` **carrier** (a batch message
-asserting that piece's first cell is still at its snapshot sequence; the batch
-never writes that subject, so the assertion is legal at any batch position —
-with a fallback that re-writes one unchanged snapshot cell under per-subject
-CAS if there are more held pieces than plain writes to ride on). Any teammate
-move/lock/spawn committed since the snapshot rejects the whole batch. Batches
-above the 1000-message server limit are split (`splitGatedItems`) into a gate
-head — the txn register, EVERY expectation-carrying message (a guard in a
-NoCAS tail would be no guard at all), and as many leading plain cells as fit —
-plus NoCAS tail chunks; winning the gate has already excluded every concurrent
-bulk transform. Committed batches write through via `applyGatedItems` (the txn
+transform as a no-op — no merge-retry, no double-shift. On SHARED boards (a
+team's, a crew's whose floor rises) the gate is not enough — it orders
+transforms against each other, and a teammate's move, spawn or lock is no
+transform — so there **every cell the batch writes carries per-subject CAS at
+the snapshot sequence** (`buildGatedItems`): the batch is what the snapshot
+says, or it is nothing. A write to a cell of another player's snapshot piece,
+or to a headroom row a teammate's fresh spawn could claim, fails on that
+teammate's move. A write to a cell of the stack fails on **a lock the
+snapshot did not see**: a teammate's piece that spawned and locked between
+the snapshot and the batch is in no snapshot piece to guard, and until the
+stack's cells carried expectations the transform committed behind it — a
+collapse took the rows from under the piece and left it in the air, a raise
+wrote the risen stack through its bottom rows (the window is the transform's
+round trip against the teammate's spawn-to-lock time: a far seat's collapse,
+a near seat's hard agent). The lock wrote its landing's cells and rewrote its
+footing; the transform's write of either meets a sequence the snapshot did
+not have. Every foreign piece the transform leaves completely untouched
+contributes one `ExpectForSubject` **carrier** (a batch message asserting
+that piece's first cell is still at its snapshot sequence; the batch never
+writes that subject, so the assertion is legal at any batch position). A
+message carries one expectation, so a carrier takes the place of the own
+expectation of an INTERIOR cell's write (`interiorCell`: a settled cell with
+a settled cell right above it in the snapshot, which no spawn or lock made
+since can have written — a landing is not settled, a footing has its landing
+over it), with a fallback that re-writes one unchanged snapshot cell of the
+piece under per-subject CAS if there are more held pieces than interior
+writes to ride on. Any teammate move/lock/spawn committed since the snapshot
+rejects the whole batch. Batches above the 1000-message server limit are
+split (`splitGatedItems`) into a gate head — the txn register, every guard of
+a piece or of the headroom (`gatedKeep`: a guard in a NoCAS tail would be no
+guard at all), then as many of the stack's expectations as fit, the cells a
+spawn or lock can have written (`gatedStack`) ahead of the interior ones
+(`gatedInterior`), then the leading plain cells of a competitive board — plus
+tail chunks with no expectation; winning the gate has already excluded every
+concurrent bulk transform, and on such a board the stack's guard is as wide
+as the limit lets it be. Tests: `sharedtransformguard_test.go` (a teammate's
+spawn and lock inside a collapse's, and a raise's, window, through
+`testHookBeforeGatedCommit`; the batch's expectations; the split). Committed batches write through via `applyGatedItems` (the txn
 register occupies `commitSeq−(N−1)`; the cells follow at consecutive
 sequences), so the applier's own echoes are no-ops.
 
@@ -2175,11 +2201,14 @@ handful of cells, so on the shared coop board this sharply cuts
 the per-subject CAS contention that was otherwise failing the clear's
 merge-retry against the other player's moving piece — exhausting the retries
 and dropping the clear (uncleared line) and the follow-up spawn (stuck player).
-Competitive/teams clears and raises publish their changed cells NoCAS behind
-the txn gate (the gate serializes bulk transforms against each other; the
-NoCAS cells override in-flight moves by design); the coop clear stays
-CAS+merge-retry because coop has no registers and a NoCAS shared-cell write
-from a stale snapshot could clobber the other player's mid-flight piece.
+Competitive/teams clears and raises publish their changed cells behind the
+txn gate, which serializes bulk transforms against each other: NoCAS on a
+competitive board (the cells override the player's in-flight move by design),
+each with its per-subject CAS at the snapshot sequence on a team board — a
+NoCAS shared-cell write from a stale snapshot clobbers what a teammate did
+since, a mid-flight piece or a lock the snapshot did not see. The coop clear
+has no registers and is one CAS batch, projected again off a server snapshot
+when it loses (`publishCoopTransform`).
 
 #### Publish & CAS helpers (`engine.go` / `move.go` / `transform.go` / `ledger.go`)
 
@@ -2223,10 +2252,13 @@ output of `diffCells`/`changedCells`) and orders the batch with
   bulk-transform driver: project (against the live replica on the first
   attempt, against a fetched snapshot on retries) → `buildGatedItems` (the txn
   register first with per-subject CAS at `txnSeq` — the gate — then the
-  changed cells in `orderedCellKeys` order, NoCAS except the teammate guards
-  and `ExpectForSubject` carriers on team boards) → `publishGatedItems`
+  changed cells in `orderedCellKeys` order — NoCAS on a competitive board; on
+  a shared one every cell with per-subject CAS at its snapshot sequence, an
+  interior cell's message carrying a held piece's `ExpectForSubject` carrier
+  instead) → `publishGatedItems`
   (splitting oversized batches via `splitGatedItems`: the gate head keeps the
-  txn register + every expectation-carrying message) → on `ErrCASFailure`/
+  txn register, every piece and headroom guard, and as many of the stack's
+  expectations as fit) → on `ErrCASFailure`/
   `ErrBatchTransient`, `fetchBoardSnapshot` and recompute (≤ 6 attempts).
   Committed items write through via `applyGatedItems` (register mirror + cells
   at the inferred consecutive sequences). Callers: `handleLockIn` (op
@@ -2846,11 +2878,12 @@ locked rows pushed past the top (`Full`) take the whole board — every
 remaining player on it. What makes the multi-writer application safe is no
 longer "never touch pieces" but the txn-gated batch: the gate admits exactly
 one applier (a loser's ENTIRE batch is atomically rejected and its recompute
-finds the deficit closed), and the teammate guards — per-subject CAS on every
-rewritten foreign-piece/headroom cell plus one `ExpectForSubject` carrier per
-untouched foreign piece — reject any batch built from a snapshot a teammate's
-move/lock/spawn has since overtaken, so a stale projection can never bury or
-duplicate a mid-flight piece.
+finds the deficit closed), and the batch's own expectations — per-subject CAS
+on every cell it writes, the stack's included, plus one `ExpectForSubject`
+carrier per untouched foreign piece — reject any batch built from a snapshot
+a teammate's move/lock/spawn has since overtaken, so a stale projection can
+never bury or duplicate a mid-flight piece, nor move the stack without a
+piece that locked on it since.
 
 ### 8.1 `internal/config`
 
@@ -3011,16 +3044,21 @@ safe:
   `owed.Total − txn.Applied == 0` and no-ops. No merge-retry, no double-shift;
   the cumulative registers make the same math idempotent across duplicate
   signals, replays, and reconnects.
-- **The cells are NoCAS — raises override moves.** A teammate's (or the
-  victim's own) in-flight move that raced the raise fails its own per-subject
-  CAS against the risen board and is dropped + flashed — the established
-  discipline for any lost move.
-- **Teammate guards protect mid-flight pieces.** The batch CAS-guards every
-  write to a cell of another player's snapshot piece and to the headroom rows
-  a fresh spawn could claim, and adds one `ExpectForSubject` carrier per
-  foreign piece it leaves untouched — so a teammate move/lock/spawn committed
-  since the snapshot rejects the whole batch and the recompute sees the
-  piece's new reality (never buried, never duplicated).
+- **Raises override moves.** The applier's own in-flight move cannot race the
+  raise (both run on `runInput`, the raise a barrier); a teammate's move that
+  commits AFTER the raise fails its own per-subject CAS against the risen
+  board and is dropped + flashed — the established discipline for any lost
+  move.
+- **Every cell carries its expectation.** The batch CAS-guards every cell it
+  writes at the snapshot sequence — the cells of another player's snapshot
+  piece, the headroom rows a fresh spawn could claim, and the stack — and
+  adds one `ExpectForSubject` carrier per foreign piece it leaves untouched
+  (riding an interior cell's message). So a teammate move/lock/spawn
+  committed since the snapshot rejects the whole batch and the recompute sees
+  the board's new reality: a mid-flight piece is never buried or duplicated,
+  and a piece that spawned and locked since — in no snapshot piece to guard —
+  is never left behind by the stack (hung in the air by a collapse, written
+  through by a raise).
 - **Eliminations travel in-band.** `ProjectShrinkCascade` reports `topped`
   (pieces pushed off the top — each owner is out) and `boardFull` (locked rows
   past the top — the team board is lost, every remaining player on it is

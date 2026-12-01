@@ -45,6 +45,12 @@ strong **Dellacherie** brain and its `easy`/`medium`/`hard` difficulties.
   clear that took the rows under the landing rejects the batch — the piece would have
   settled in the air — and the piece, still active, is planned again on the refetched
   board (guide §4.3).
+- On a shared board **every cell of a gated transform carries its expectation**
+  (`publishGatedBatch`): the gate orders transforms against each other, and a teammate's
+  lock is no transform. A collapse or a raise projected off a view a teammate's piece was
+  not in yet — it spawned and locked inside the round trip — meets the sequences that
+  lock left on its landing and its footing, is rejected whole, and is made again on the
+  refetched board, instead of taking the stack from under the piece (guide §4.4).
 - **Pipelines its move batches** (guide §4.3): `--publish` picks the discipline — the
   same two settings as the human client's MOVE PUBLISHING switch. `pessimistic` awaits
   every commit ack (the classic one-round-trip-per-batch path). `optimistic` (the

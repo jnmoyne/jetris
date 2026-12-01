@@ -3,7 +3,7 @@
 from conftest import needs_server
 from server_helpers import ServerEnv, assert_converged, publish_cell, stream_cells
 
-from python_mk2.consts import MODE_COOPERATIVE
+from python_mk2.consts import MODE_COOPERATIVE, MODE_TEAMS
 from python_mk2.path import Active
 from python_mk2.wire import WireCell
 
@@ -113,4 +113,42 @@ async def test_lock_keeps_its_footing():
             assert await g.lock_piece(dest), "the lock was dropped"
             assert g.st.lock_retries == 0
             assert g.locked[foot] == settled
+            await assert_converged(g)
+
+
+async def test_team_clear_meets_a_lock_it_did_not_see():
+    """A team board's collapse projected off a view a teammate's lock is not
+    in (the piece spawned and locked since, on the row being cleared) is not
+    committed behind that lock. The gate says nothing of it (a lock is no
+    transform) and no piece of our view guards it, but the collapse's write
+    of the lock's footing carries the sequence we hold, meets the one the
+    lock gave it, and the collapse is made again with the piece in it.
+    Without the expectation the row went from under the piece and left it in
+    the air."""
+    async with ServerEnv() as env:
+        g = await env.shared_test_game(MODE_TEAMS, 0, 2)
+        async with g.mu:
+            h = g.height()
+            settled = WireCell(o=True, t=1)
+            for c in range(g.w):
+                g.seqs[(h - 1, c)] = await publish_cell(g, (h - 1, c), settled)
+                g.locked[(h - 1, c)] = settled
+            # The teammate's O, settled on the row since our view of the
+            # board: its landing's cells, and the footing under it written
+            # again as it is.
+            theirs = WireCell(o=True, t=4, pi=1)
+            dest = [(h - 3, 1), (h - 3, 2), (h - 2, 1), (h - 2, 2)]
+            for at in dest:
+                await publish_cell(g, at, theirs)
+            await publish_cell(g, (h - 1, 1), settled)
+
+            await g.clear_rows([h - 1], 0)
+
+            assert g.lines == 1, "the row was not cleared"
+            snap = await stream_cells(g)
+            for r, c in dest:
+                wc = snap[(r + 1, c)][1]
+                assert wc.o and wc.pi == 1, f"the teammate's cell {(r, c)} did not come down with the stack: {wc}"
+            for at, (_, wc) in snap.items():
+                assert not (wc.o and at[0] < h - 2), f"a settled cell at {at}: the piece hangs in the air"
             await assert_converged(g)

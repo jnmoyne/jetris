@@ -529,10 +529,11 @@ must be "all settled AND some non-`g` cell", not "all settled AND no `g` cell".
   at once, on a tall stack, show it every time, and rows that are full but
   never clear are what it looks like. A raise has the same seam (a piece
   lifted into the cells the piece right above it leaves), and so has any
-  transform behind the board's gate (§4.4) — where it is worse than a
-  refusal: the gated cells carry no expectation of their own, the batch
-  commits, and the empty write, ordered last, wins — the piece is on the
-  wire short of the cells it moved into, or gone from it.
+  transform behind the board's gate (§4.4): on a shared board its cells
+  carry their expectations too, and the batch is refused the same way; on a
+  board of your own, where they carry none, it is worse than a refusal — the
+  batch commits, and the empty write, ordered last, wins: the piece is on
+  the wire short of the cells it moved into, or gone from it.
 - **A batch can carry the whole walk.** Nothing limits a batch to one step:
   validate the path to your planned orientation and column step by step on your
   local board (each rotation in place, each shift one column), and publish the
@@ -573,8 +574,9 @@ must be "all settled AND some non-`g` cell", not "all settled AND no `g` cell".
   below).
 - **Authoritative writes** (your lock-in, hard-drop landing) publish **without
   CAS** on a board of your own (competitive). Bulk transforms — your line-clear
-  collapse and applying owed garbage — are GATED batches: cells NoCAS,
-  exactly-once through the txn register (§4.4).
+  collapse and applying owed garbage — are GATED batches, exactly-once
+  through the txn register: cells NoCAS on a board of your own, **every cell
+  with its expectation on a shared one** (§4.4).
 - **On a shared board a lock asserts its footing** — the trap every peer that
   writes a shared board falls into once. Your landing is where it is because of
   what is under it, and the cells your lock writes say nothing of that: a
@@ -606,8 +608,10 @@ must be "all settled AND some non-`g` cell", not "all settled AND no `g` cell".
     cell that is not its own).
   - The same message closes the race the other way about: a collapse computed
     on a snapshot your piece was not yet in (you spawned and locked inside
-    its round trip) carries that cell down at its old sequence, meets yours,
-    and is recomputed with your piece in it.
+    its round trip) writes that cell expecting its old sequence, meets yours,
+    and is recomputed with your piece in it — **if the collapse's write
+    carries an expectation**, which is the transform's half of this rule:
+    on a shared board every cell of every transform does (§4.4).
   - None for a landing on the floor (nothing clears under it), nor on a
     competitive board (nobody else clears your rows).
 
@@ -679,7 +683,9 @@ board's GARBAGE register and applied by the victim as a GATED transform:
   txn.applied`. Apply it as ONE atomic batch whose FIRST message is your txn
   register — `{"applied": <new total>, "op": "shrink", "by": <you>}` with a
   per-subject CAS expectation at the txn's last sequence (**the gate**) — and
-  whose remaining messages are the changed cells with NO expectations. A
+  whose remaining messages are the changed cells — with NO expectations on a
+  board of your own, each with its own on a shared board (next bullet but
+  one). A
   stale gate atomically rejects the whole batch (nothing is stored): refetch,
   recompute the deficit (now possibly zero), and retry. The same gated shape
   is used for your line-clear collapse (`"op": "clear"`, `applied` restated
@@ -700,9 +706,32 @@ board's GARBAGE register and applied by the victim as a GATED transform:
   `topped`); settled rows pushed past the top mean the board is full
   (`"full": true`) — competitive: you top out; teams: the whole board's
   players are out.
-- **Raises override moves.** The gated batch's cells carry no expectations,
-  so an in-flight move loses to a committed raise (the move's own CAS then
-  fails against the risen board — drop it and re-plan, as with any lost CAS).
+- **Raises override moves.** On a board of your own the gated batch's cells
+  carry no expectations, so an in-flight move loses to a committed raise (the
+  move's own CAS then fails against the risen board — drop it and re-plan, as
+  with any lost CAS).
+- **On a shared board, every cell of a transform carries its expectation**
+  (a team's board; the crew's when its floor rises — and the crew's ungated
+  collapse, a plain CAS batch, always did). The gate orders transforms
+  against each other and nothing else: a teammate's move, spawn or lock does
+  not touch the txn register. Guarding the pieces your view holds (rewrite
+  their cells, moved or not, at the sequences you hold) catches every piece
+  you have SEEN — not the one that spawned **and locked** since your view was
+  taken, inside your round trip. That piece is in nothing you guard; your
+  collapse commits behind its lock, takes the rows it stands on and leaves it
+  in the air, and your raise writes the risen stack through its bottom rows.
+  What that lock did write is its landing's cells and its footing (§4.3), and
+  a transform that moves the stack there writes one or the other: put
+  `Nats-Expected-Last-Subject-Sequence` at the sequence you hold on **every**
+  cell message of the batch — the batch is what your view says, or it is
+  nothing — and on the rejection refetch the board and the registers and
+  project the transform again. It costs no contention you were not already
+  paying: any teammate move rejects the batch through the piece guards
+  anyway. Fold the batch by cell first (§4.3): two writes to one subject
+  can never both meet their expectation. The window is the transform's round
+  trip against a teammate's spawn-to-lock time, so it takes a fast seat
+  beside a far one — rare, and a game-ender on a banked well when it
+  happens.
 - **The rising floor (a survival game: the meta's `survival` is
   `"too_easy"`, `"super_easy"`, `"very_easy"`, `"easy"`, `"normal"` or
   `"hard"`; cooperative only).** Nobody attacks anybody: the
@@ -971,6 +1000,16 @@ each lock of yours:
   `agents/golang-mk2/lock_server_test.go`,
   `agents/python-mk2/tests/test_lock_server.py`,
   `internal/engine/lockfooting_test.go`).
+- **The transform's half, deterministically**: fill a row of a team board as
+  your agent sees it, then — behind its back, from another connection —
+  settle a teammate's piece on that row (its four cells, and the cell under
+  it written again as it is) and have the agent collapse the row. The
+  collapse must be rejected once and made again: the teammate's piece comes
+  down with the stack, and no settled cell is left over an empty one
+  (`TestTeamClearMeetsALockItDidNotSee` in both Go agents,
+  `test_team_clear_meets_a_lock_it_did_not_see` in `python-mk2`,
+  `internal/engine/sharedtransformguard_test.go` for the collapse and the
+  raise).
 - **With teammates that talk**: run two or three `golang-mk2` residents on a
   cooperative game and `nats kv watch JETRIS_BLACKBOARD` beside them — the
   claims are the agents' conversation, live. `scripts/bench-mk2.sh` runs
@@ -989,6 +1028,7 @@ each lock of yours:
 - [ ] Moves published as atomic CAS batches; dropped moves re-planned, not retried (pipelined/async batches allowed — a lost one drains, repairs, and re-plans; barriers settle the pipeline first, §4.3)
 - [ ] CAS-failure flashes broadcast on `jetris.flash.<id>.<name>` (core NATS)
 - [ ] Gravity, lock-in, clears, garbage, spawn rules implemented
+- [ ] On a shared playfield, every cell message of a gated transform (collapse, raise, vacate) carries the sequence you hold for it — the gate does not see a teammate's lock — and a rejected transform is projected again off the refetched board (§4.4)
 - [ ] On a shared playfield, every lock's batch asserts its footing — a settled cell under the landing, written again as it is with the sequence held when the landing was computed — and a rejected lock is planned again on the refetched board, never re-published as it was (§4.3)
 - [ ] On a shared playfield, your pieces spawned at your point among the seats PRESENT — one `extra_columns` step from your neighbours, the group centred on the board, alone in the middle of it — recomputed from the listing's roster at every spawn (§2/§3/§5 of the gameplays)
 - [ ] On a shared playfield with the meta's `split_pieces`, pieces drawn from YOUR seat's ration — the deal computed off `seed` and the seats of your playfield for your slot, and in an open game re-dealt among the seats PRESENT whenever the roster changes (§1.2)

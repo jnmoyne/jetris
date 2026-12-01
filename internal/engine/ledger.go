@@ -181,9 +181,12 @@ func (e *Engine) publishSurvivalRaise(ctx context.Context, owed int, seq uint64,
 // applyOwedGarbage runs on runInput — the engine's single gameplay-write
 // goroutine, so it can never race the player's own move publishes — and
 // applies the board's outstanding deficit (owed − applied) as ONE gated
-// cascade transform. The cells are written NoCAS: the raise overrides any
-// in-flight move, whose own per-subject CAS then fails against the risen
-// board and is dropped + flashed. Exactly-once across duplicate signals,
+// cascade transform. On a board of the player's own the cells are written
+// NoCAS: the raise overrides any in-flight move, whose own per-subject CAS
+// then fails against the risen board and is dropped + flashed. On a shared
+// board every cell carries its snapshot expectation, so the raise is never
+// written over a teammate's move, spawn or lock it did not see
+// (transform.go). Exactly-once across duplicate signals,
 // replays, teams applier races, and reconnects comes from the txn gate plus
 // the cumulative registers — a loser's recompute sees deficit 0 and no-ops.
 func (e *Engine) applyOwedGarbage(ctx context.Context) {

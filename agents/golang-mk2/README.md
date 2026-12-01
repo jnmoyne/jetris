@@ -94,7 +94,11 @@ shared board, `golang-mk2` agents on one team **coordinate through a blackboard*
   settles in the air over the rows that came down (the window is about a round
   trip wide). With it the lock is turned away, the piece stays active
   and lands on the board as it is; and a clear made on a snapshot older than the
-  lock is made again, with the piece in it.
+  lock is made again, with the piece in it — the transform's half of the rule
+  (`publishGatedBatch`): on a shared board every cell of a gated collapse, raise
+  or vacate carries its expectation, as the crew's CAS collapse always did. The
+  gate does not see a teammate's lock; a team board's collapse used to commit
+  behind one made inside its round trip, and leave the piece in the air.
 - **The shared-board rules golang-mk1 left out** (`sweep.go`, `game.go`): a crewmate's
   piece nobody has moved for 10 s, or whose seat has left, is **vacated** (a CAS batch
   on the crew's board, the txn-gated `vacate` on a team's or a survival board); a piece

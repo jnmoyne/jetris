@@ -364,7 +364,7 @@ func (g *Game) dropRowLocked(a active) int {
 type cellUpd struct {
 	at    cell
 	c     *wireCell // nil vacates
-	guard bool      // gated batches: carry this cell's CAS expectation anyway (teams teammate-piece guard)
+	guard bool      // carry this cell's CAS expectation whatever the batch (a lock's footing; a teammate's piece in a gated batch, where a shared board's cells all carry theirs anyway — publishGatedBatch)
 }
 
 func category(c *wireCell) int {
@@ -532,8 +532,18 @@ type txnReg struct {
 
 // publishGatedBatch publishes one bulk transform (garbage application or
 // line-clear collapse) as a single gated atomic batch: message 1 is the txn
-// register carrying the per-subject CAS gate; every cell after it is NoCAS. A
-// stale gate atomically rejects the WHOLE batch (errCAS) and nothing is stored.
+// register carrying the per-subject CAS gate. A stale gate atomically rejects
+// the WHOLE batch (errCAS) and nothing is stored. On a board of our own the
+// cells after it carry no expectation: nobody else writes them. On a SHARED
+// board every one of them carries its own — the gate orders transforms
+// against each other, and a teammate's lock is no transform: a piece that
+// spawned and locked since our view of the board is in no piece we guard, and
+// a collapse committed behind it took the rows from under it and left it in
+// the air (a raise wrote the risen stack through its bottom rows). The lock
+// wrote its landing and rewrote its footing (footing), so the transform's
+// write of either meets a sequence we do not hold, the batch is rejected
+// whole, and the caller projects it again off the board as it is (guide
+// §4.3).
 func (g *Game) publishGatedBatch(ctx context.Context, txn txnReg, cells []cellUpd) error {
 	orderCells(cells)
 	n := len(cells) + 1
@@ -553,7 +563,7 @@ func (g *Game) publishGatedBatch(ctx context.Context, txn txnReg, cells []cellUp
 	commitSeq := seq
 	for i, u := range cells {
 		hh := nats.Header{hBatchID: []string{batchID}, hBatchSeq: []string{fmt.Sprint(i + 2)}}
-		if u.guard {
+		if u.guard || g.shared() {
 			hh.Set(hExpectLast, fmt.Sprint(g.seqs[u.at]))
 		}
 		last := i == len(cells)-1

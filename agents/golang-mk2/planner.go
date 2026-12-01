@@ -198,7 +198,7 @@ func planPlacementsFrom(g *grid, pt, sOrient, sRow, sCol, spawnC int, upcoming [
 	// Every placement by its one-ply evaluation first…
 	well := noWell
 	if proj != nil {
-		well = proj.wellSpec()
+		well = proj.wellSpec().on(g)
 	}
 	for _, cand := range cands {
 		after, lines, eroded := simulateLock(g, cand.dest)
@@ -308,8 +308,9 @@ func enumerateFrom(out []placement, g *grid, pt, sOrient, sRow, sCol int) []plac
 }
 
 // simulateLock stamps dest onto a clone, clears full rows, and returns the
-// resulting board, the number of lines cleared, and the eroded-cells feature
-// (lines × piece cells that were in the cleared rows).
+// resulting board, the number of lines the placement clears — the completed
+// rows it has a cell in (ownRows) — and the eroded-cells feature (those
+// lines × piece cells that were in them).
 func simulateLock(g *grid, dest [4]cell) (*grid, int, int) {
 	sim := g.clone()
 	for _, c := range dest {
@@ -321,17 +322,30 @@ func simulateLock(g *grid, dest [4]cell) (*grid, int, int) {
 	if len(rows) == 0 {
 		return sim, 0, 0
 	}
-	inRow := map[int]bool{}
+	own, pieceInCleared := ownRows(rows, dest)
+	return sim.clearRows(rows), own, pieceInCleared * own
+}
+
+// ownRows is how many of the completed rows the placement has a cell in,
+// and how many of its cells are in them: the lines that are the placement's
+// own. On a settled board that is every completed row. On a projection it
+// is not — a crewmate's claimed landing completes rows for whatever is
+// placed next (their I down the well: four of them), and counted as the
+// placement's they multiplied its eroded cells and read as its quad.
+func ownRows(rows []int, dest [4]cell) (own, cells int) {
 	for _, r := range rows {
-		inRow[r] = true
-	}
-	pieceInCleared := 0
-	for _, c := range dest {
-		if inRow[c.r] {
-			pieceInCleared++
+		hit := false
+		for _, c := range dest {
+			if c.r == r {
+				cells++
+				hit = true
+			}
+		}
+		if hit {
+			own++
 		}
 	}
-	return sim.clearRows(rows), len(rows), pieceInCleared * len(rows)
+	return own, cells
 }
 
 // simulateOn is simulateLock for a board that is only looked at, never
@@ -352,15 +366,8 @@ func simulateOn(scratch, g *grid, dest [4]cell) (*grid, int, int) {
 	if len(rows) == 0 {
 		return scratch, 0, 0
 	}
-	pieceInCleared := 0
-	for _, c := range dest {
-		for _, r := range rows {
-			if c.r == r {
-				pieceInCleared++
-			}
-		}
-	}
-	return scratch.clearRows(rows), len(rows), pieceInCleared * len(rows)
+	own, pieceInCleared := ownRows(rows, dest)
+	return scratch.clearRows(rows), own, pieceInCleared * own
 }
 
 // evaluateBoard scores one placement: the Dellacherie feature combination
@@ -376,10 +383,53 @@ func evaluateBoard(g *grid, dest [4]cell, lines, eroded int) float64 {
 
 // wellSpec is the well a plan keeps: its column (-1: none), and whether
 // the stack beside it stands high — then an I piece takes whatever rows the
-// well gives it, instead of waiting for four.
+// well gives it, instead of waiting for four. buried is how many empty
+// cells of the column already lie under something on the board a placement
+// is made on (wellUnder): what was buried before it is not its doing.
 type wellSpec struct {
-	col  int
-	high bool
+	col    int
+	high   bool
+	buried int
+}
+
+// on is the spec for a placement made on board g: the same well, with what
+// g already has buried in it.
+func (ws wellSpec) on(g *grid) wellSpec {
+	if ws.col >= 0 && ws.col < g.w {
+		ws.buried = wellUnder(g, ws.col)
+	}
+	return ws
+}
+
+// wellUnder is how many empty cells of the column have something over
+// them — but for the holes of garbage rows: those were raised under the
+// well, not buried in it (coord.go wellOpen).
+func wellUnder(g *grid, col int) int {
+	under, covered := 0, false
+	for r := 0; r < g.h; r++ {
+		if g.filled(r, col) {
+			covered = true
+		} else if covered && !garbageRow(g, r) {
+			under++
+		}
+	}
+	return under
+}
+
+// garbageRow reports whether the row is one a raise landed: full but for
+// its holes, garbage in every cell it has.
+func garbageRow(g *grid, r int) bool {
+	any := false
+	for c := 0; c < g.w; c++ {
+		switch g.at(r, c) {
+		case 0:
+		case 2:
+			any = true
+		default:
+			return false
+		}
+	}
+	return any
 }
 
 // noWell is the plan that keeps no well.
@@ -394,6 +444,16 @@ const (
 	// placement costs it: a piece laid across the top of the well buries
 	// the rows banked beside it, and nothing but digging gets them back.
 	wellCover = 25.0
+	// wellBuried is what burying any of the well costs on top of that: it
+	// ranks the placement below every one that leaves the well open, as
+	// routeBlocked does a placement out of reach (and above a top-out,
+	// lookaheadTopOutPenalty). A price by the cell was not enough: the
+	// cells a piece hangs into the well are ones the evaluation no longer
+	// sees (the column reads as filled), every ply of the lookahead scored
+	// the lighter board, and the sum of them outbid the price — one piece
+	// in thirty on a low stack went into the well over an empty cell of
+	// it, and the crew played without a well for the next hundred plans.
+	wellBuried = 1e3
 )
 
 // evaluateWell is evaluateBoard for a crew keeping a column open (ws;
@@ -433,9 +493,6 @@ func evaluateWell(g *grid, dest [4]cell, lines, eroded int, ws wellSpec) float64
 	}
 	score += weightRowTransitions * float64(2*banked)
 	copy(g.rows, saved)
-	if lines >= 4 {
-		return score
-	}
 	in := 0
 	for _, c := range dest {
 		if c.c == well {
@@ -445,21 +502,22 @@ func evaluateWell(g *grid, dest [4]cell, lines, eroded int, ws wellSpec) float64
 	if in == 0 {
 		return score
 	}
-	// What is empty in the well with something over it is buried: the well
-	// was open before this piece (wellFor), so this piece is what buried
-	// it — laid across the top, or hung into it from the side.
-	under, covered := 0, false
-	for r := 0; r < g.h; r++ {
-		if g.filled(r, well) {
-			covered = true
-		} else if covered {
-			under++
-		}
+	// The four-row clear: the placement's own lines (ownRows), so an I down
+	// the well and nothing else.
+	if lines >= 4 {
+		return score
 	}
+	// What is empty in the well with something over it is buried, and what
+	// was not buried before this piece (ws.buried) this piece buried — laid
+	// across the top, or hung into it from the side.
+	under := max(wellUnder(g, well)-ws.buried, 0)
 	if !(ws.high && under == 0) {
 		score -= wellSpoil * float64(in)
 	}
-	return score - wellCover*float64(under)
+	if under > 0 {
+		score -= wellBuried + wellCover*float64(under)
+	}
+	return score
 }
 
 func landingHeight(g *grid, dest [4]cell) float64 {
@@ -551,10 +609,11 @@ func (s *lookaheadSearch) from(g *grid, upcoming []int) (float64, []placement) {
 		return lookaheadTopOutPenalty, nil
 	}
 	xs := s.ranked[:0]
+	ws := s.ws.on(g)
 	for _, cand := range s.cands {
 		after, lines, eroded := simulateOn(s.scratch, g, cand.dest)
 		cand.lines = lines
-		xs = append(xs, scoredPlacement{evaluateWell(after, cand.dest, lines, eroded, s.ws), cand})
+		xs = append(xs, scoredPlacement{evaluateWell(after, cand.dest, lines, eroded, ws), cand})
 	}
 	s.ranked = xs
 	slices.SortStableFunc(xs, func(a, b scoredPlacement) int { return cmp.Compare(b.score, a.score) })

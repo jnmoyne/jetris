@@ -12,7 +12,7 @@ from .consts import HEADROOM, MODE_TEAMS
 from .engine import GRID_CLAIMED, Grid
 from .path import Active, SpawnBox, find_path, flood
 from .pieces import SPAWN_ROW, piece_cells
-from .planner import DEP_PENALTY, ROUTE_MOVE, SILENT_LEAVE, Projection
+from .planner import DEP_PENALTY, ROUTE_MOVE, SILENT_LEAVE, Projection, well_under
 
 # Why the piece in play is re-planned from where it stands (play_pieces
 # re-plans after a RETHINK_DELAY instead of the full think pause).
@@ -121,14 +121,13 @@ class ForecastPiece:
 
 
 def well_open(gr, w):
-    """Whether nothing sits over an empty cell of the column."""
-    covered = False
-    for r in range(gr.h):
-        if gr.filled(r, w):
-            covered = True
-        elif covered:
-            return False
-    return True
+    """Whether nothing of the crew's sits over an empty cell of the column.
+    The hole of a garbage row is not such a cell: a raise whose hole comes up
+    in the well's column, under a floor a cell high, buried nothing anybody
+    banked, and read as a well covered it had a crew play without one for
+    the rest of the game (every team game in which a raise drew that
+    column)."""
+    return well_under(gr, w) == 0
 
 
 def well_high(gr, w):
@@ -143,17 +142,21 @@ def well_high(gr, w):
 
 def well_ready(gr, well):
     """How many rows stand full but for the well's column, from the well's
-    floor up: what an I piece dropped down it would clear."""
+    floor (the topmost cell in the column) up: what an I piece dropped down
+    it would clear."""
     if well < 0 or well >= gr.w:
         return 0
     bit = 1 << well
-    n = 0
-    for r in range(gr.h - 1, -1, -1):
+    floor = gr.h
+    for r in range(gr.h):
         if gr.rows[r] & bit:
-            continue  # the well's floor, or below it
-        if gr.rows[r] | bit != gr.full:
+            floor = r
             break
+    n = 0
+    r = floor - 1
+    while r >= 0 and gr.rows[r] | bit == gr.full:
         n += 1
+        r -= 1
     return n
 
 

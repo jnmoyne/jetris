@@ -1109,17 +1109,14 @@ func (g *Game) wellFor(gr *grid) (col int, on, high bool) {
 	return w, wellOpen(gr, w), wellHigh(gr, w)
 }
 
-// wellOpen reports whether nothing sits over an empty cell of the column.
+// wellOpen reports whether nothing of the crew's sits over an empty cell
+// of the column. The hole of a garbage row is not such a cell: a raise
+// whose hole comes up in the well's column, under a floor a cell high,
+// buried nothing anybody banked — and read as a well covered it had a crew
+// play without one for the rest of the game, every team game in which a
+// raise drew that column.
 func wellOpen(gr *grid, w int) bool {
-	covered := false
-	for r := 0; r < gr.h; r++ {
-		if gr.filled(r, w) {
-			covered = true
-		} else if covered {
-			return false
-		}
-	}
-	return true
+	return wellUnder(gr, w) == 0
 }
 
 // wellHigh reports whether the stack beside the column stands higher than
@@ -1135,20 +1132,22 @@ func wellHigh(gr *grid, w int) bool {
 }
 
 // wellReady is how many rows stand full but for the well's column, from
-// the well's floor up: what an I piece dropped down it would clear.
+// the well's floor — the topmost cell in the column — up: what an I piece
+// dropped down it would clear.
 func wellReady(gr *grid, well int) int {
 	if well < 0 || well >= gr.w {
 		return 0
 	}
 	bit := uint64(1) << uint(well)
-	n := 0
-	for r := gr.h - 1; r >= 0; r-- {
+	floor := gr.h
+	for r := 0; r < gr.h; r++ {
 		if gr.rows[r]&bit != 0 {
-			continue // the well's floor, or below it
-		}
-		if gr.rows[r]|bit != gr.full {
+			floor = r
 			break
 		}
+	}
+	n := 0
+	for r := floor - 1; r >= 0 && gr.rows[r]|bit == gr.full; r-- {
 		n++
 	}
 	return n

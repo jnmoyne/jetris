@@ -50,10 +50,15 @@ shared board, `golang-mk2` agents on one team **coordinate through a blackboard*
 - **A well** (`coord.go` `wellFor`, `planner.go` `evaluateWell`; `--well`). A crew
   whose claims all name the same `well` — the board's last column — keeps it open:
   the board is evaluated as if it were a column narrower, nothing is laid in the
-  well or across it (a cell buried in it costs more than three holes), a row banked
+  well or across it (a cell put in it costs more than a hole, and a placement that
+  buries any of it ranks below every one that does not), a row banked
   beside it counts as the empty row a clear will make of it (or the evaluator hoards
   rows instead of clearing them), and an I piece goes down it for four rows at once —
-  for whatever rows there are, once the stack stands past half the board. With a human or a `golang-mk1`
+  for whatever rows there are, once the stack stands past half the board. The four rows
+  are the placement's own: a crewmate's I claimed down the well completes its rows on
+  the projection for whatever is placed next, and those are not counted as that
+  piece's lines. A garbage row whose hole comes up in the well's column is not a well
+  covered: the well is kept from its floor up. With a human or a `golang-mk1`
   on the board there is no agreement and no well (a `python-mk2` names the well as this agent does).
 - **A plan is checked against the board it lands on** (`game.go` `spoils`,
   `execute`). A claim is a plan made on a projection; by the time the piece drops,

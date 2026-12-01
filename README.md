@@ -228,6 +228,8 @@ What: Every gameplay write carries a `Nats-Expected-Last-Subject-Sequence` heade
 
 Why it's necessary: This is what makes a *shared, contended* board safe with no central authority. Two players (or a player's own gravity tick and a line-clear) can target the same cell at the same time. Without CAS, the slower write would silently clobber the faster one and the boards would diverge. With per-subject CAS, a write that was computed from a stale view of a cell is *rejected by the server*, and the peer reacts — drop the move and flash the piece (player input), or refetch-merge-and-retry (engine-driven gravity and spawn on shared boards). Because the expectation is per cell subject, concurrent writes to *different* cells never falsely conflict — only genuine same-cell races do. This single mechanism replaces what would otherwise be a server holding locks.
 
+What it does *not* see — and the trap to know before writing a peer of your own: **an expectation guards the subjects a write names, not the ones the write was decided from.** A lock is the plain case. A piece settles where it does because of the cells *under* it, and those are not in its batch. So a teammate's line clear can take the rows a piece was about to stand on, leave the landing's own cells exactly as empty as they were, and the lock — decided before the clear, committed after it — passes every expectation it carries: the piece settles in mid-air, over the rows that came down. (Databases call it write skew: two writes, each valid on the snapshot it read, with disjoint write sets.) It showed up as crews of fast agents falling apart at an 80 ms round trip — the window is about one round trip wide, so a local server never shows it — and it was in the GUI's engine just the same. The cure is to put what you read into what you assert: on a shared board a lock's batch also carries its **footing** — one settled cell right under the landing, written again as it is, expecting the sequence it had when the landing was decided. A clear under the landing moves that cell, the batch is rejected whole, and the piece — still falling, as the rule has it — goes on down to the board that is there. (Jetris's transforms make the same kind of assertion about a teammate's piece they leave untouched; `jetris-gameplays.md` §3 and §9, `jetris-agent-guide.md` §4.3.)
+
 Whole-board transforms — a line-clear collapse, a garbage raise, an elimination vacate — invert the pattern: their cells publish with NO expectations (the transform *overrides* in-flight moves; a raise must never lose to a keypress), and a single **txn register** message at the head of the batch carries the one CAS expectation that gates the whole thing. Two racing transforms — teammates applying the same garbage, a clear racing a raise — resolve atomically: the server rejects the loser's entire batch and it recomputes from fresh state. One expectation, exactly-once semantics, no locks.
 
 ### 5.3 Atomic batch publish (all-or-nothing multi-cell writes)
@@ -339,6 +341,30 @@ Player A moves left.  Engine diffs → 3 changed cells, each with its expected s
 ```
 
 No lock, no leader — the server's per-subject sequence check is the entire concurrency-control mechanism.
+
+### A lock and a clear under it: assert what you stand on
+
+```
+   Player A (dropping a piece)                              Player B (just completed a row)
+   ───────────────────────────                              ───────────────────────────────
+   landing decided: cells 16.4-16.7,
+   resting on 17.4-17.7 (the stack)
+                                                            clear of row 19: the stack comes
+                                                            down a row  →  17.4-17.7 now EMPTY,
+                                                            16.4-16.7 empty as before
+   lock batch arrives after the clear:
+     write 16.4-16.7  expect "still empty"   ✓  (they are)
+     ─────────────────────────────────────────────────────
+     without a footing:  COMMITTED — the piece hangs a row
+                         over the stack, a hole under it
+     with a footing:     + rewrite 17.4 as it was, expect
+                           the sequence A saw on it      ✗  (the clear moved it)
+                         → whole batch rejected (10071);
+                           A's piece is still falling and
+                           lands on the board as it is
+```
+
+The cells a write names are not always the cells it depends on. Where they differ, name the ones it depends on too.
 
 ### Joining: snapshot, then resume
 

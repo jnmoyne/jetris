@@ -572,8 +572,50 @@ must be "all settled AND some non-`g` cell", not "all settled AND no `g` cell".
   On a dropped move, **broadcast a CAS-failure flash** so spectators can see it (see
   below).
 - **Authoritative writes** (your lock-in, hard-drop landing) publish **without
-  CAS**. Bulk transforms — your line-clear collapse and applying owed garbage —
-  are GATED batches: cells NoCAS, exactly-once through the txn register (§4.4).
+  CAS** on a board of your own (competitive). Bulk transforms — your line-clear
+  collapse and applying owed garbage — are GATED batches: cells NoCAS,
+  exactly-once through the txn register (§4.4).
+- **On a shared board a lock asserts its footing** — the trap every peer that
+  writes a shared board falls into once. Your landing is where it is because of
+  what is under it, and the cells your lock writes say nothing of that: a
+  crewmate's clear takes the rows you were to stand on, leaves your landing's
+  cells exactly as empty as they were, and a lock decided before the clear
+  commits after it — with or without per-cell expectations, they are all met.
+  Your piece has settled in the air over the rows that came down, where the
+  rule is that a piece still falling when a line under it clears goes on down
+  to the new landing (gameplays §3). Nothing looks wrong to the writer: the
+  ack is clean, your own tally says "no holes". The window is about one round
+  trip wide — invisible on a local server, hit within a game at 80 ms — and
+  one such lock over a banked well or a flat stack is enough to end that game.
+  So:
+  - **Add ONE message to the lock's batch**: a settled cell right under the
+    landing (the lowest one, if several of your cells rest on the stack),
+    published again with the content it has and
+    `Nats-Expected-Last-Subject-Sequence` at the sequence you held for it
+    **when you computed the landing** — not one re-read when the batch is
+    built. A clear of any row at or under that cell moves it (what comes down
+    into it is your landing's own column, empty), so one cell sees every clear
+    that matters. A NoCAS lock stays NoCAS for its own cells: this message
+    alone carries an expectation.
+  - **A rejection (a CAS conflict) means nothing was written**: your piece is
+    still active where the stream has it. Refetch the board and plan the piece
+    again from there. **Never re-publish the lock from what you had** — a
+    merge-retry that refreshes the expectations and writes "your cells" again
+    is the same bug with one more round trip. If you do retry in place, check
+    first that the landing still stands on something (the floor, or a settled
+    cell that is not its own).
+  - The same message closes the race the other way about: a collapse computed
+    on a snapshot your piece was not yet in (you spawned and locked inside
+    its round trip) carries that cell down at its old sequence, meets yours,
+    and is recomputed with your piece in it.
+  - None for a landing on the floor (nothing clears under it), nor on a
+    competitive board (nobody else clears your rows).
+
+  `golang-mk1` (`footing`, `lockPiece`) is the plain form; `golang-mk2` and
+  `python-mk2` the same on a CAS lock; the GUI's engine is
+  `lockFootingLocked` / `publishLockCells`. The general lesson: an
+  expectation guards the subjects a batch names — when a write is decided
+  from other cells than the ones it writes, name those too.
 - **Write-through**: after a successful publish, apply the committed cells and
   their inferred sequences to your in-memory board immediately (batch messages get
   consecutive sequences ending at the commit ack); your own echo then no-ops via a
@@ -915,6 +957,20 @@ each lock of yours:
   resident to find, or `--join` it in directly.
 - **In Go**: `internal/testutil.StartServer` gives an embedded JetStream server
   for protocol experiments and tests.
+- **With a round trip**: a local server hides every race that is a round trip
+  wide — put a delay between your agent and the server (a TCP proxy that holds
+  each chunk 40 ms each way is enough) and run a crew of four on one board
+  before believing a shared-board result. The lock that settles in the air
+  (§4.3) never showed at 0 ms and ended games at 80.
+- **The footing, deterministically**: spawn a piece over a stack, compute its
+  landing, then — before the lock is published — vacate the stack's cells on
+  the stream from another connection, as a crewmate's clear would, and publish
+  the lock. It must be rejected, the piece must still be active, and no
+  settled cell may be on the stream above the floor. The in-repo tests do
+  exactly this (`agents/golang-mk1/lock_server_test.go`,
+  `agents/golang-mk2/lock_server_test.go`,
+  `agents/python-mk2/tests/test_lock_server.py`,
+  `internal/engine/lockfooting_test.go`).
 - **With teammates that talk**: run two or three `golang-mk2` residents on a
   cooperative game and `nats kv watch JETRIS_BLACKBOARD` beside them — the
   claims are the agents' conversation, live. `scripts/bench-mk2.sh` runs
@@ -933,6 +989,7 @@ each lock of yours:
 - [ ] Moves published as atomic CAS batches; dropped moves re-planned, not retried (pipelined/async batches allowed — a lost one drains, repairs, and re-plans; barriers settle the pipeline first, §4.3)
 - [ ] CAS-failure flashes broadcast on `jetris.flash.<id>.<name>` (core NATS)
 - [ ] Gravity, lock-in, clears, garbage, spawn rules implemented
+- [ ] On a shared playfield, every lock's batch asserts its footing — a settled cell under the landing, written again as it is with the sequence held when the landing was computed — and a rejected lock is planned again on the refetched board, never re-published as it was (§4.3)
 - [ ] On a shared playfield, your pieces spawned at your point among the seats PRESENT — one `extra_columns` step from your neighbours, the group centred on the board, alone in the middle of it — recomputed from the listing's roster at every spawn (§2/§3/§5 of the gameplays)
 - [ ] On a shared playfield with the meta's `split_pieces`, pieces drawn from YOUR seat's ration — the deal computed off `seed` and the seats of your playfield for your slot, and in an open game re-dealt among the seats PRESENT whenever the roster changes (§1.2)
 - [ ] Your `seat` taken as the lowest free one at the join, kept as your player index, never renumbered

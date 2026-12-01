@@ -59,6 +59,13 @@ WELL_SPOIL = 10.0
 # piece laid across the top of the well buries the rows banked beside it, and
 # nothing but digging gets them back.
 WELL_COVER = 25.0
+# What burying any of the well costs on top of that: it ranks the placement
+# below every one that leaves the well open, as ROUTE_BLOCKED does a placement
+# out of reach (and above a top-out, LOOKAHEAD_TOP_OUT_PENALTY). A price by
+# the cell was not enough: the cells a piece hangs into the well are ones the
+# evaluation no longer sees (the column reads as filled), every ply of the
+# lookahead scored the lighter board, and the sum of them outbid the price.
+WELL_BURIED = 1e3
 
 # The plan that keeps no well: (column, the stack beside it stands high).
 NO_WELL = (-1, False)
@@ -226,8 +233,13 @@ def enumerate_placements(g, pt, s_row, s_col, s_orient=0):
 
 def simulate_lock(g, dest):
     """Stamp dest onto a clone, clear full rows, and return the resulting
-    board, the number of lines cleared, and the eroded-cells feature (lines ×
-    piece cells that were in the cleared rows)."""
+    board, the number of lines the placement clears (the completed rows it
+    has a cell in) and the eroded-cells feature (those lines × piece cells
+    that were in them). On a settled board every completed row is the
+    placement's own. On a projection it is not: a crewmate's claimed landing
+    completes rows for whatever is placed next (their I down the well: four
+    of them), and counted as the placement's they multiplied its eroded
+    cells and read as its quad."""
     sim = g.clone()
     for r, c in dest:
         if 0 <= r < sim.h and 0 <= c < sim.w:
@@ -237,7 +249,8 @@ def simulate_lock(g, dest):
         return sim, 0, 0
     in_row = set(rows)
     piece_in_cleared = sum(1 for r, _ in dest if r in in_row)
-    return sim.clear_rows(rows), len(rows), piece_in_cleared * len(rows)
+    own = len({r for r, _ in dest if r in in_row})
+    return sim.clear_rows(rows), own, piece_in_cleared * own
 
 
 def landing_height(g, dest):
@@ -257,6 +270,49 @@ def evaluate_board(g, dest, lines, eroded):
             WEIGHT_WELLS * float(g.wells()))
 
 
+def well_under(g, col):
+    """How many empty cells of the column have something over them, but for
+    the holes of garbage rows: those were raised under the well, not buried
+    in it (coord.well_open)."""
+    under, covered = 0, False
+    for r in range(g.h):
+        if g.filled(r, col):
+            covered = True
+        elif covered and not garbage_row(g, r):
+            under += 1
+    return under
+
+
+def garbage_row(g, r):
+    """Whether the row is one a raise landed: full but for its holes,
+    garbage in every cell it has."""
+    return g.rows[r] != 0 and not (g.stack[r] | g.foreign[r])
+
+
+def well_on(g, ws):
+    """The well spec for a placement made on board g: the same well, with
+    what g already has buried in it (what was buried before a placement is
+    not its doing)."""
+    well, high = ws[0], ws[1]
+    if well < 0 or well >= g.w:
+        return (well, high)
+    return (well, high, well_under(g, well))
+
+
+def _well_under(geo, a, live, well):
+    """well_under on a packed board: a every filled cell, live the stack's
+    and the foreign pieces' (what is filled and not live is garbage)."""
+    s, row = geo.stride, (1 << geo.w) - 1
+    under, covered = 0, False
+    for r in range(geo.h):
+        sh = r * s
+        if a >> (sh + well) & 1:
+            covered = True
+        elif covered and ((live >> sh) & row or not (a >> sh) & row):
+            under += 1
+    return under
+
+
 def evaluate_well(g, dest, lines, eroded, ws):
     """evaluate_board for a crew keeping a column open (ws: the column and
     whether the stack beside it stands high; NO_WELL: it is evaluate_board
@@ -270,7 +326,8 @@ def evaluate_well(g, dest, lines, eroded, ws):
     every empty cell of the well it leaves under it. The four-row clear needs
     no reward of its own: eroded cells pay it 16. (The reference form of the
     packed search's: the two are pinned to each other by the tests.)"""
-    well, high = ws
+    well, high = ws[0], ws[1]
+    buried = ws[2] if len(ws) > 2 else 0
     if well < 0 or well >= g.w:
         return evaluate_board(g, dest, lines, eroded)
     saved = g.rows
@@ -291,18 +348,15 @@ def evaluate_well(g, dest, lines, eroded, ws):
     inside = sum(1 for _, c in dest if c == well)
     if inside == 0:
         return score
-    # What is empty in the well with something over it is buried: the well
-    # was open before this piece (coord.well_for), so this piece is what
-    # buried it: laid across the top, or hung into it from the side.
-    under, covered = 0, False
-    for r in range(g.h):
-        if g.filled(r, well):
-            covered = True
-        elif covered:
-            under += 1
+    # What is empty in the well with something over it is buried, and what
+    # was not buried before this piece (ws: well_on) this piece buried: laid
+    # across the top, or hung into it from the side.
+    under = max(well_under(g, well) - buried, 0)
     if not (high and under == 0):
         score -= WELL_SPOIL * float(inside)
-    return score - WELL_COVER * float(under)
+    if under > 0:
+        score -= WELL_BURIED + WELL_COVER * float(under)
+    return score
 
 
 # ---- the packed search --------------------------------------------------------
@@ -326,6 +380,7 @@ def _expand(geo, b, st, fo, pt, s_row, s_col, well=-1, high=False, s_orient=0):
     if well < 0 or well >= w:
         well = -1
     well_mask = geo.col_mask[well] if well >= 0 else 0
+    buried = _well_under(geo, b, st | fo, well) if well >= 0 else 0
     shapes = geo.shapes[pt]
     base = s_row * s
 
@@ -416,7 +471,9 @@ def _expand(geo, b, st, fo, pt, s_row, s_col, well=-1, high=False, s_orient=0):
                             rows.append(r)
                     rows.sort()
                 if rows:
-                    lines = len(rows)
+                    # The placement's own lines: the rows it completed. A
+                    # row complete before it (pre) is a crewmate's claim's.
+                    lines = len(rows) - len(pre)
                     in_cleared = 0
                     for ro, _ in offs:
                         if dr + ro in rows:
@@ -462,17 +519,14 @@ def _expand(geo, b, st, fo, pt, s_row, s_col, well=-1, high=False, s_orient=0):
                         if col + co == well:
                             inside += 1
                     if inside:
-                        under, covered = 0, False
-                        x = a >> well
-                        for _ in range(h):
-                            if x & 1:
-                                covered = True
-                            elif covered:
-                                under += 1
-                            x >>= s
+                        live = st | fo | p
+                        if rows:
+                            live = geo.clear(live, rows)
+                        under = max(_well_under(geo, a, live, well) - buried, 0)
                         if not (high and under == 0):
                             score -= WELL_SPOIL * float(inside)
-                        score = score - WELL_COVER * float(under)
+                        if under > 0:
+                            score -= WELL_BURIED + WELL_COVER * float(under)
             out.append((score, o, col, dr, lines, a, p, rows))
     return out
 

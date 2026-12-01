@@ -1761,7 +1761,10 @@ type lockDelayState struct { ... }
 func (e *Engine) updateLockDelay(before pieceSnapshot)
 
 // lockPieceIfGrounded is the timer's expiry: the in-place lock publish,
-// skipped if the piece can fall again.
+// skipped if the piece can fall again — and, on a shared board, not made
+// when the rows the piece rests on were taken by a crewmate's clear between
+// the decision and the publish (the lock asserts its footing,
+// publishLockCells): the piece is still the player's, and gravity carries on.
 func (e *Engine) lockPieceIfGrounded(ctx context.Context)
 ```
 
@@ -1829,6 +1832,26 @@ func (e *Engine) publishProjectedCellsNoCAS(ctx context.Context, cells map[game.
 // reports whether the batch committed.
 func (e *Engine) publishProjectedCellsWithMergeRetry(ctx context.Context, cells map[game.CellPos]game.Cell, flashCells [][2]int, locked bool) bool
 
+// lockFootingLocked picks the footing of a piece locking at landing on a
+// shared board: the lowest settled cell right under one of its cells, with
+// the content and the sequence the replica holds for it NOW (call with e.mu
+// held, in the same hold the landing is computed in). Nil on a competitive
+// board, on a journal, and for a landing on the floor.
+func (e *Engine) lockFootingLocked(landing game.Piece) *lockFoot
+
+// publishLockCells is publishProjectedCellsWithMergeRetry for a shared-board
+// lock (the hard drop's, the lock delay's), with the landing's footing riding
+// the batch: the footing's cell written again as it is, expecting the
+// sequence it had when the landing was decided. A crewmate's clear that took
+// the rows under the landing moves that cell: the batch is rejected, the
+// footing is NOT merged (refetchAndMerge reports it moved), nothing is
+// written and footMoved is true — the piece is still falling, and the caller
+// lets gravity carry on (lockPieceIfGrounded) or makes the drop again on the
+// board as it is (publishHardDropCoop). Without it the lock's own cells, as
+// empty after the clear as before, met every expectation and the piece
+// settled in the air.
+func (e *Engine) publishLockCells(ctx context.Context, cells map[game.CellPos]game.Cell, flashCells [][2]int, foot *lockFoot) (committed, footMoved bool)
+
 // publishCoopTransform publishes a bulk transform of the crew's board — the
 // collapse of its complete rows, which carries the other seats' falling pieces
 // down with the stack — as one CAS batch: projected off the live replica, and
@@ -1884,7 +1907,7 @@ func diffCells(cur []game.Row, projected map[int]game.Row) map[game.CellPos]game
 func changedCells(cur, projected []game.Row, fromRow, toRow int) map[game.CellPos]game.Cell
 ```
 
-There is no recompute-and-retry-until-it-lands hard-drop loop. The hard-drop destination is computed **once** (`game.HardDropDestination` / `HardDropDestinationCoop`). In competitive mode the landing cells are published NoCAS (`publishHardDrop`); in cooperative mode through the merge-retry path (`publishHardDropCoop`, ≤16 retries). The `orderedCellKeys` category ordering guarantees the landing cells are applied before the vacates, so a line completed by the drop is detected at the lock, not one piece later. See the publish-strategy summary below.
+There is no recompute-and-retry-until-it-lands hard-drop loop for a lost CAS race. The hard-drop destination is computed **once** (`game.HardDropDestination` / `HardDropDestinationCoop`). In competitive mode the landing cells are published NoCAS (`publishHardDrop`); in cooperative mode through the merge-retry path with the landing's footing asserted (`publishHardDropCoop` → `publishLockCells`, ≤16 retries). The one case the drop IS computed again is the footing's: a crewmate's clear took the rows under the landing between the decision and the publish, so the destination itself is wrong — the piece is still falling, and the drop is made again from where it stands on the board as it is (`hardDropFootingRetries` times at most), rather than merged in the air. The `orderedCellKeys` category ordering guarantees the landing cells are applied before the vacates, so a line completed by the drop is detected at the lock, not one piece later. See the publish-strategy summary below.
 
 #### `registers.go` — the board registers
 

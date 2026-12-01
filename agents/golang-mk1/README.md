@@ -39,6 +39,12 @@ strong **Dellacherie** brain and its `easy`/`medium`/`hard` difficulties.
   (active → locked → empty ordering, per-subject expected-last-sequence, write-through), and
   every bulk transform (line-clear collapse, garbage cascade) as a **gated** batch behind
   its txn register — exactly as the guide specifies.
+- On a shared board its **lock asserts its footing** (`footing`, `lockPiece`): the lock
+  is published without expectations of its own, plus one settled cell right under the
+  landing, written again as it is with the sequence the agent holds for it. A crewmate's
+  clear that took the rows under the landing rejects the batch — the piece would have
+  settled in the air — and the piece, still active, is planned again on the refetched
+  board (guide §4.3).
 - **Pipelines its move batches** (guide §4.3): `--publish` picks the discipline — the
   same two settings as the human client's MOVE PUBLISHING switch. `pessimistic` awaits
   every commit ack (the classic one-round-trip-per-batch path). `optimistic` (the

@@ -359,6 +359,11 @@ type Engine struct {
 	// uses to move a crewmate's piece under the projection and assert the
 	// collapse is projected again rather than merged. Nil in production.
 	testHookBeforeCoopClearPublish func()
+	// testHookBeforeLockPublish, when set by a test, runs between a
+	// shared-board lock's landing being decided (and its footing taken) and
+	// its publish — the window a crewmate's clear takes the rows under the
+	// landing in.
+	testHookBeforeLockPublish func()
 
 	// lockDelay is this engine's lock delay (config.LockDelay; tests shorten
 	// it) and lockState times the current piece's lock — see lockdelay.go.
@@ -2372,21 +2377,107 @@ func (e *Engine) buildBatchUpdatesFrom(pf *game.Playfield, keys []game.CellPos, 
 // merged this way: it is projected again off a server snapshot
 // (publishCoopTransform). Reports whether the batch committed.
 func (e *Engine) publishProjectedCellsWithMergeRetry(ctx context.Context, cells map[game.CellPos]game.Cell, flashCells [][2]int, locked bool) bool {
+	committed, _ := e.publishMergeRetry(ctx, cells, flashCells, locked, nil)
+	return committed
+}
+
+// lockFoot is the footing a shared-board lock asserts beside the cells it
+// writes: a settled cell right under the landing, as the replica held it
+// when the landing was decided — its content, and its sequence.
+type lockFoot struct {
+	pos  game.CellPos
+	cell game.Cell
+	seq  uint64
+}
+
+// lockFootingLocked picks the footing of a piece locking at landing: the
+// lowest settled cell right under one of its cells. A landing is where it
+// is because of what is under it, and the cells a lock writes say nothing
+// of that: a crewmate's clear takes the rows the piece was to stand on,
+// leaves the landing's own cells as empty as they were, and the lock — its
+// expectations met, or refreshed by the merge-retry — commits behind it:
+// the piece settled in the air over the rows that came down, where the
+// rule is that a piece still falling when a line under it clears goes on
+// down to the new landing (gameplays §3). A clear of any row at or under
+// the footing moves the footing's cell — what comes down into it is the
+// landing's own column, empty — so one footing cell sees every clear that
+// matters; and the other way about, a collapse made on a snapshot older
+// than the lock meets the footing's new sequence and is made again, with
+// the piece in it. Nil on a board of the player's own, on a journal (a crew
+// of one), and for a landing on the floor: nothing clears under that. Call
+// with e.mu held.
+func (e *Engine) lockFootingLocked(landing game.Piece) *lockFoot {
+	if !e.sharedBoard() || e.solo() {
+		return nil
+	}
+	pf := e.playfield
+	cells := landing.Cells()
+	own := make(map[[2]int]bool, len(cells))
+	for _, c := range cells {
+		own[c] = true
+	}
+	var best *lockFoot
+	for _, c := range cells {
+		r, col := c[0]+1, c[1]
+		if r >= len(pf.Rows) {
+			return nil
+		}
+		if r < 0 || col < 0 || col >= len(pf.Rows[r].Cells) || own[[2]int{r, col}] {
+			continue
+		}
+		under := pf.Rows[r].Cells[col]
+		if under.Occupied && !under.Active && (best == nil || r > best.pos.Row) {
+			best = &lockFoot{pos: game.CellPos{Row: r, Col: col}, cell: under, seq: pf.CellLastSeq(r, col)}
+		}
+	}
+	return best
+}
+
+// publishLockCells is publishProjectedCellsWithMergeRetry for a lock on a
+// shared board, with the landing's footing (lockFootingLocked; nil: none)
+// riding the batch: the footing's cell written again as it is, expecting
+// the sequence it had when the landing was decided. footMoved reports that
+// the footing is no longer what the landing stood on — a crewmate's clear
+// took it — and nothing was written: the piece is still falling, on the
+// board as it is now.
+func (e *Engine) publishLockCells(ctx context.Context, cells map[game.CellPos]game.Cell, flashCells [][2]int, foot *lockFoot) (committed, footMoved bool) {
+	return e.publishMergeRetry(ctx, cells, flashCells, false, foot)
+}
+
+// publishMergeRetry is the merge-retry itself: publishProjectedCellsWithMergeRetry,
+// and publishLockCells with a footing.
+func (e *Engine) publishMergeRetry(ctx context.Context, cells map[game.CellPos]game.Cell, flashCells [][2]int, locked bool, foot *lockFoot) (committed, footMoved bool) {
 	if len(cells) == 0 {
-		return true
+		return true, false
 	}
 	if e.solo() {
 		// A crew of one shares its board with nobody: the journal (solo.go).
 		e.publishLocal(ctx, cells, locked)
-		return true
+		return true, false
+	}
+	if foot != nil {
+		if _, written := cells[foot.pos]; written {
+			foot = nil // the batch writes that cell itself: its own expectation covers it
+		} else {
+			cells[foot.pos] = foot.cell
+		}
 	}
 
-	// First attempt uses in-memory LastSeq.
+	// First attempt uses in-memory LastSeq — but for the footing, which
+	// expects the sequence it had when the landing was decided: the replica
+	// may have taken a clear in since, and its sequence for the cell with it.
 	keys := orderedCellKeys(cells)
 	updates, err := e.buildBatchUpdates(keys, cells, locked)
 	if err != nil {
 		log.Printf("build batch: %v", err)
-		return false
+		return false, false
+	}
+	if foot != nil {
+		for i, k := range keys {
+			if k == foot.pos {
+				updates[i].ExpectLastSeq = foot.seq
+			}
+		}
 	}
 	t0 := time.Now()
 	seq, err := natspkg.PublishMoveAtomically(ctx, e.js, updates)
@@ -2394,10 +2485,10 @@ func (e *Engine) publishProjectedCellsWithMergeRetry(ctx context.Context, cells 
 		// First-attempt commit: write through the cells we published.
 		e.trackRTT(t0, seq, len(updates))
 		e.applyPublishedCells(keys, func(k game.CellPos) game.Cell { return cells[k] }, seq, locked)
-		return true
+		return true, false
 	} else if !errors.Is(err, natspkg.ErrCASFailure) {
 		log.Printf("publish batch: %v", err)
-		return false
+		return false, false
 	}
 
 	const maxRetries = 16
@@ -2416,9 +2507,16 @@ func (e *Engine) publishProjectedCellsWithMergeRetry(ctx context.Context, cells 
 			}
 			time.Sleep(backoff)
 		}
-		merged, mergedCells, mergedKeys, blocked, ok := e.refetchAndMerge(ctx, keys, cells)
+		merged, mergedCells, mergedKeys, blocked, moved, ok := e.refetchAndMerge(ctx, keys, cells, foot)
 		if !ok {
-			return false
+			return false, false
+		}
+		if moved {
+			// The footing is not what the landing stood on any more: a
+			// crewmate's clear took the rows under it. The lock is not
+			// merged onto the board that is there — it would settle in the
+			// air — and the piece falls on (the caller's to see to).
+			return false, true
 		}
 		if blocked {
 			// A cell our piece was going to is under the other player's
@@ -2428,10 +2526,10 @@ func (e *Engine) publishProjectedCellsWithMergeRetry(ctx context.Context, cells 
 			// lock for the player to make again, a spawn for its retry.
 			log.Printf("engine %s: publish batch: our cells are under another player's piece, step dropped", e.playerID)
 			e.emitCASFlash(flashCells, nil)
-			return false
+			return false, false
 		}
-		if len(merged) == 0 {
-			return true // the stream holds every cell as we wanted it already
+		if len(merged) == 0 || (foot != nil && len(merged) == 1 && mergedKeys[0] == foot.pos) {
+			return true, false // the stream holds every cell as we wanted it already
 		}
 		t0 := time.Now()
 		seq, err := natspkg.PublishMoveAtomically(ctx, e.js, merged)
@@ -2439,17 +2537,17 @@ func (e *Engine) publishProjectedCellsWithMergeRetry(ctx context.Context, cells 
 			// Retry commit: write through the cells that actually committed.
 			e.trackRTT(t0, seq, len(merged))
 			e.applyPublishedCells(mergedKeys, func(k game.CellPos) game.Cell { return mergedCells[k] }, seq, locked)
-			return true
+			return true, false
 		}
 		if !errors.Is(err, natspkg.ErrCASFailure) {
 			log.Printf("publish batch retry: %v", err)
-			return false
+			return false, false
 		}
 	}
 	log.Printf("publish batch: gave up after %d retries", maxRetries)
 	// Step dropped after exhausting retries — flash the local player.
 	e.emitCASFlash(flashCells, nil)
-	return false
+	return false, false
 }
 
 // refetchAndMerge fetches the latest stream message for every cell in keys (one
@@ -2476,21 +2574,28 @@ func (e *Engine) publishProjectedCellsWithMergeRetry(ctx context.Context, cells 
 // A cell with no stream message yet is an empty cell with CAS expectation
 // 0. The returned key order preserves the caller's category order minus the
 // skipped cells.
-func (e *Engine) refetchAndMerge(ctx context.Context, keys []game.CellPos, cells map[game.CellPos]game.Cell) (merged []natspkg.CellUpdate, mergedCells map[game.CellPos]game.Cell, mergedKeys []game.CellPos, blocked, ok bool) {
+//
+// A lock's footing (foot; nil: none) is not merged: it is in the batch to
+// be asserted, not written. Where the stream still holds it as the landing
+// stood on it, it stays in the batch as it is, with its refreshed
+// expectation — the guard holds for the retry too; where it does not, the
+// landing has nothing under it any more and moved is reported, for the
+// caller to drop the lock whole.
+func (e *Engine) refetchAndMerge(ctx context.Context, keys []game.CellPos, cells map[game.CellPos]game.Cell, foot *lockFoot) (merged []natspkg.CellUpdate, mergedCells map[game.CellPos]game.Cell, mergedKeys []game.CellPos, blocked, moved, ok bool) {
 	subjects := make([]string, len(keys))
 	for i, k := range keys {
 		subjects[i] = e.cellSubject(k.Row, k.Col)
 	}
 	msgs, err := natspkg.FetchPlayfieldState(ctx, e.js, e.gameID, subjects)
 	if err != nil {
-		return nil, nil, nil, false, false
+		return nil, nil, nil, false, false, false
 	}
 	latest := make(map[game.CellPos]game.Cell, len(msgs))
 	latestSeq := make(map[game.CellPos]uint64, len(msgs))
 	for _, m := range msgs {
 		c, uErr := game.UnmarshalCell(m.Payload)
 		if uErr != nil {
-			return nil, nil, nil, false, false
+			return nil, nil, nil, false, false, false
 		}
 		pos := game.CellPos{Row: m.Row, Col: m.Col}
 		latest[pos] = c
@@ -2502,6 +2607,23 @@ func (e *Engine) refetchAndMerge(ctx context.Context, keys []game.CellPos, cells
 	mergedKeys = make([]game.CellPos, 0, len(keys))
 	for _, k := range keys {
 		lc, want := latest[k], cells[k]
+		if foot != nil && k == foot.pos {
+			if lc != want {
+				return nil, nil, nil, false, true, true
+			}
+			data, mErr := want.Marshal()
+			if mErr != nil {
+				return nil, nil, nil, false, false, false
+			}
+			merged = append(merged, natspkg.CellUpdate{
+				Subject:       e.cellSubject(k.Row, k.Col),
+				Payload:       data,
+				ExpectLastSeq: latestSeq[k],
+			})
+			mergedCells[k] = want
+			mergedKeys = append(mergedKeys, k)
+			continue
+		}
 		if lc.Active && lc.PlayerIdx != e.playerIdx {
 			// never overwrite (or vacate) the other player's mid-flight piece
 			if want != (game.Cell{}) {
@@ -2518,7 +2640,7 @@ func (e *Engine) refetchAndMerge(ctx context.Context, keys []game.CellPos, cells
 		}
 		data, mErr := want.Marshal()
 		if mErr != nil {
-			return nil, nil, nil, false, false
+			return nil, nil, nil, false, false, false
 		}
 		merged = append(merged, natspkg.CellUpdate{
 			Subject:       e.cellSubject(k.Row, k.Col),
@@ -2528,7 +2650,7 @@ func (e *Engine) refetchAndMerge(ctx context.Context, keys []game.CellPos, cells
 		mergedCells[k] = want
 		mergedKeys = append(mergedKeys, k)
 	}
-	return merged, mergedCells, mergedKeys, blocked, true
+	return merged, mergedCells, mergedKeys, blocked, false, true
 }
 
 // coopTransformMaxAttempts bounds a crew-board transform's recomputes after

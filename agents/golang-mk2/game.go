@@ -877,6 +877,62 @@ func (g *Game) spawn(ctx context.Context) (spawnT time.Time, placed, topped bool
 // lockRetries bounds the CAS lock's merge-retry on a shared board.
 const lockRetries = 5
 
+// footing is the cell a shared-board lock asserts beside the ones it
+// writes: a settled cell right under the landing, written again as it is,
+// with its expectation — the agent's carrier (a rewrite with the same
+// content, as its transforms guard a crewmate's piece). A landing is where
+// it is because of what is under it, and the cells a lock writes say
+// nothing of that: a crewmate's clear takes the rows the piece was to stand
+// on, leaves the landing's own cells as empty as they were, and the lock
+// commits behind it — the piece settled in the air, over the rows that came
+// down (an I four rows over the floor of the well, in a game at an 80 ms
+// round trip: the crew played around the hole for the rest of it). A clear
+// of any row at or under the footing moves the footing's cell — what comes
+// down into it is the landing's own column, empty — so one footing cell
+// sees every clear that matters; and the other way about, a clear made on
+// a snapshot older than this lock meets the footing's new sequence and is
+// made again, with the piece in it. None on a board of our own, and none
+// for a landing on the floor: nothing clears under that. Caller holds mu.
+func (g *Game) footing(dest [4]cell) (cell, wireCell, bool) {
+	if !g.shared() {
+		return cell{}, wireCell{}, false
+	}
+	set := cellSet(dest)
+	best, found := cell{}, false
+	for _, c := range dest {
+		under := cell{c.r + 1, c.c}
+		if under.r >= g.height() {
+			return cell{}, wireCell{}, false
+		}
+		if set[under] {
+			continue
+		}
+		if _, ok := g.locked[under]; ok && (!found || under.r > best.r) {
+			best, found = under, true
+		}
+	}
+	if !found {
+		return cell{}, wireCell{}, false
+	}
+	return best, g.locked[best], true
+}
+
+// rests reports whether the landing still stands on something: the floor,
+// or a settled cell that is not its own. Caller holds mu.
+func (g *Game) rests(dest [4]cell) bool {
+	set := cellSet(dest)
+	for _, c := range dest {
+		under := cell{c.r + 1, c.c}
+		if under.r >= g.height() {
+			return true
+		}
+		if _, ok := g.locked[under]; ok && !set[under] {
+			return true
+		}
+	}
+	return false
+}
+
 // lockPiece settles the piece at dest and runs the lock's consequences: the
 // clears, the score, the announcement, the piece index. On a competitive
 // board the lock is authoritative — NoCAS (guide §4.3): nobody else writes
@@ -916,6 +972,9 @@ func (g *Game) lockPiece(ctx context.Context, dest active) bool {
 				cells = append(cells, cellUpd{at: c})
 			}
 		}
+		if at, wc, ok := g.footing(destCells); ok {
+			cells = append(cells, cellUpd{at: at, c: &wc})
+		}
 		err := g.publishBatch(ctx, cells, g.shared())
 		if err == nil {
 			break
@@ -931,6 +990,10 @@ func (g *Game) lockPiece(ctx context.Context, dest active) bool {
 		if g.piece == nil || *g.piece != before {
 			g.st.locksDropped++
 			return false // gone, or moved by a transform: re-plan from where it is
+		}
+		if !g.rests(destCells) {
+			g.st.locksDropped++
+			return false // the stack went from under the landing (a clear): it is further down now
 		}
 		for _, c := range destCells {
 			if _, theirs := g.othersAct[c]; theirs {

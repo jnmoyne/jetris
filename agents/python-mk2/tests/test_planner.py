@@ -7,7 +7,7 @@ from python_mk2.engine import GRID_CLAIMED, Geometry, Grid
 from python_mk2.pieces import SPAWN_COL, SPAWN_ROW, WIDTH, piece_cells
 from python_mk2.planner import (LOOKAHEAD_BEAM, LOOKAHEAD_TOP_OUT_PENALTY, NO_WELL, _expand, enumerate_placements,
                                 evaluate_board, evaluate_well, lookahead, plan_placements, principal_variation,
-                                revealed_pieces, simulate_lock)
+                                revealed_pieces, simulate_lock, well_on)
 
 
 def row_transitions_slow(g):
@@ -156,7 +156,7 @@ def test_packed_search_matches_the_reference_with_a_well():
             assert [(c[1], c[2], c[3]) for c in got] == [(p.orient, p.col, p.drop_row) for p in ref]
             for cand, pl in zip(got, ref):
                 after, lines, eroded = simulate_lock(g, pl.dest)
-                assert cand[0] == evaluate_well(after, pl.dest, lines, eroded, ws), (ws, pl)
+                assert cand[0] == evaluate_well(after, pl.dest, lines, eroded, well_on(g, ws)), (ws, pl)
                 if ws[0] == well and any(c == well for _, c in pl.dest):
                     spoiled += 1
                 checked += 1
@@ -177,7 +177,7 @@ def lookahead_reference(g, spawn_c, upcoming, ws=NO_WELL):
     xs = []
     for cand in cands:
         after, lines, eroded = simulate_lock(g, cand.dest)
-        xs.append((evaluate_well(after, cand.dest, lines, eroded, ws), after, (cand.orient, cand.col)))
+        xs.append((evaluate_well(after, cand.dest, lines, eroded, well_on(g, ws)), after, (cand.orient, cand.col)))
     xs.sort(key=lambda x: -x[0])
     if len(upcoming) == 1:
         return xs[0][0], [xs[0][2]]

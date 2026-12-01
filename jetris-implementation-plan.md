@@ -1283,15 +1283,45 @@ Mapping from engine action to publish path (every path takes a `diffCells`/
 | Gravity tick (coop/teams) | `publishProjectedCellsWithMergeRetry` | yes, per-subject (merge-retry) |
 | Spawn (competitive) | `publishProjectedCells` | yes, per-subject (drop on fail) |
 | Spawn (coop/teams) | `publishProjectedCellsWithMergeRetry` | yes, per-subject (merge-retry) |
-| Lock-on-blocked-down (coop/teams) | `publishProjectedCellsWithMergeRetry` | yes, per-subject (merge-retry) |
+| Lock-on-blocked-down (coop/teams) | `publishLockCells` | yes, per-subject (merge-retry) **+ the landing's footing** (dropped, not merged, when the footing went) |
 | Lock-on-blocked-down (competitive) | `publishProjectedCellsNoCAS` | no |
-| Hard drop (coop/teams) | `publishProjectedCellsWithMergeRetry` | yes, per-subject (merge-retry) |
+| Hard drop (coop/teams) | `publishLockCells` | yes, per-subject (merge-retry) **+ the landing's footing** (the drop made again on the board as it is when the footing went) |
 | Hard drop (competitive) | `publishProjectedCellsNoCAS` | no |
 | Line clear (coop) | `publishProjectedCellsWithMergeRetry`, **changed cells only** | yes, per-subject (merge-retry — coop has no registers) |
 | Line clear (competitive/teams) | `publishGatedTransform` (op `clear`), **changed cells only, full 0..H−1 row range** | txn gate only: register CAS + NoCAS cells (**recompute from a fresh server snapshot on gate rejection**) |
 | Garbage attack (attacker bumps every victim board's garbage register) | `bumpVictimLedgers` → `bumpLedger` → `PublishMoveAtomically` (one register message) | yes, per-subject CAS-add (read `total`, publish `total+lines` expecting the read seq; refresh-and-re-add on a lost race, ≤ 20 attempts) |
 | Garbage application (victim applies owed−applied on its own board, competitive/teams) | `applyOwedGarbage` → `publishGatedTransform` (op `shrink`), **changed cells only, full row range** | txn gate (+ teammate guards on team boards); cells NoCAS — the raise overrides in-flight moves |
 | Elimination vacate (teams — topped-out player erases own active piece) | `handleTeamTopOut` → `publishGatedTransform` (op `vacate`) | txn gate — a racing garbage application can never resurrect the dead piece from a stale snapshot |
+
+**A shared-board lock asserts its footing** (`lockFootingLocked`,
+`publishLockCells`, `internal/engine/engine.go`; the callers are
+`publishHardDropCoop` in `move.go` and `lockPieceIfGrounded` in
+`lockdelay.go`). Per-subject CAS guards the cells a batch WRITES; a landing
+is decided from the cells UNDER it. A crewmate's clear that takes the rows a
+piece was to stand on leaves the landing's own cells as empty as they were,
+so a lock decided before the clear and published after it met every
+expectation — on the first attempt, or after `refetchAndMerge` had refreshed
+them — and settled the piece in the air over the rows that came down. So the
+lock's batch carries one more message: the lowest settled cell right under
+the landing, written again with its own content, expecting the sequence the
+replica held for it **when the landing was computed** (taken under the same
+`e.mu` hold — `buildBatchUpdates` re-reads sequences when the batch is built,
+by which time the consumer may have applied the clear, and would hand the
+footing a fresh one). The footing is never merged: on a CAS rejection
+`refetchAndMerge` compares the stream's cell with the one the landing stood
+on and reports `moved` when they differ — nothing is published, the piece is
+still the player's. The lock delay's lock simply is not made (gravity
+resumes, `updateLockDelay` re-times); a hard drop waits for the replica to
+take the clear in (`awaitFootingMoved`, at most `footingCatchUp`) and is made
+again from where the piece stands, `hardDropFootingRetries` times at most,
+then lost and flashed like any other step. Where the stream still holds the
+footing as it was, it stays in the retried batch with its refreshed
+expectation, so the guard holds across retries. The footing also turns a
+stale collapse away: one projected off a snapshot the piece was not yet in
+carries the footing's cell down at its old sequence and is projected again.
+No footing on a competitive board, on a journal (a crew of one), or for a
+landing on the floor. Tests: `lockfooting_test.go`, which takes the stack
+from under a landing through `testHookBeforeLockPublish`.
 
 **The txn-gated transform** (`publishGatedTransform`, `internal/engine/transform.go`)
 is the single publish path for every whole-board state change on a
@@ -2229,7 +2259,8 @@ output of `diffCells`/`changedCells`) and orders the batch with
   `ProjectShrinkCascade`; every caller passes the full `0, Height` range).
   Call with `e.mu` held.
 - Hard drops: `publishHardDrop` (competitive, NoCAS) and `publishHardDropCoop`
-  (coop, merge-retry) in `move.go`.
+  (coop, merge-retry with the landing's footing asserted — made again on the
+  board as it is when a crewmate's clear took the footing) in `move.go`.
 
 The consumer still signals `e.cellUpdated` (non-blocking) after each `pf.Apply`
 so other paths can observe progress, but no CAS path blocks on it:

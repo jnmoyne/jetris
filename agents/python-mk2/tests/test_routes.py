@@ -3,6 +3,7 @@ beyond the landing, and what the planner and the walk make of it."""
 
 import asyncio
 import json
+import random
 import time
 
 import pytest
@@ -10,8 +11,8 @@ from helpers import coord_test_game, fill_row, lock_column, planned
 
 from python_mk2 import jsx
 from python_mk2.blackboard import DROP_SOFT, PHASE_PLANNED, NextClaim, parse_claim
-from python_mk2.coord import BLOCK_PATIENCE_SILENT, DEP_WAIT_TIMEOUT, MAX_HOLE_REPLANS, well_ready
-from python_mk2.engine import Grid
+from python_mk2.coord import BLOCK_PATIENCE_SILENT, DEP_WAIT_TIMEOUT, MAX_HOLE_REPLANS, well_open, well_ready
+from python_mk2.engine import GRID_CLAIMED, Grid
 from python_mk2.path import Active, waiting_spot
 from python_mk2.pieces import SPAWN_ROW, piece_cells
 from python_mk2.planner import (DEP_PENALTY, INTENT_BONUS, ROUTE_BLOCKED, SILENT_LEAVE, TENT_PENALTY, WELL_COVER,
@@ -232,6 +233,92 @@ def test_well_placements():
     assert (evaluate_well(after, covering, lines, eroded, ws)
             < evaluate_well(after_flat, flat, 0, 0, ws) - 5 * WELL_COVER), \
         "an I laid across the top of a five-deep well is not priced for the five cells it buries"
+
+
+def buries_well(g, dest, col):
+    """Whether the placement, once locked and its rows cleared, leaves an
+    empty cell of the column with something over it."""
+    after, _, _ = simulate_lock(g, dest)
+    covered = False
+    for r in range(after.h):
+        if after.filled(r, col):
+            covered = True
+        elif covered:
+            return True
+    return False
+
+
+def test_well_kept_under_a_teammates_quad():
+    # A teammate's I claimed down the well completes four rows on the
+    # projection for whatever is placed next, and that is their quad, not
+    # the placement's: the well is kept all the same. (Every candidate read
+    # as a four-row clear and was let off the well's price: a T laid across
+    # the well's top, five cells buried under it, for the next hundred
+    # plans.) A piece may still take the one row left banked over the quad,
+    # when that leaves the well open and nothing spoiled.
+    for upcoming in ([], [1, 2, 3], [5, 6, 2, 4, 1, 3]):
+        for pt in range(7):
+            g = well_board(5)
+            proj = Projection(well=21, well_on=True)
+            for r in range(20, 24):
+                g.set(r, 21, GRID_CLAIMED)
+                proj.claimed[(r, 21)] = 1
+            best = plan_placements(g, pt, SPAWN_ROW, 3, 3, upcoming, proj)[0]
+            assert best.lines < 4, f"piece {pt}: the teammate's four rows are counted as its own"
+            if not touches(best, 21):
+                continue
+            after, _, _ = simulate_lock(g, best.dest)
+            assert (not buries_well(g, best.dest, 21) and best.lines > 0 and well_ready(after, 21) == 0
+                    and pt != 0), (pt, upcoming, best.orient, best.col, best.drop_row, best.lines)
+
+
+def test_well_never_buried():
+    # Whatever the board and the preview, a piece is not hung into the well
+    # over an empty cell of it while there is anywhere else to put it: what
+    # the lookahead makes of the cells it no longer sees (the well's column
+    # reads as filled) is not worth the well.
+    rnd = random.Random(711)
+    for trial in range(120):
+        g = Grid(24, 22)
+        for c in range(21):
+            for r in range(24 - rnd.randrange(5), 24):
+                g.set(r, c, 1)
+        pt = rnd.randrange(7)
+        upcoming = [rnd.randrange(7) for _ in range(rnd.randrange(5))]
+        ranked = plan_placements(g, pt, SPAWN_ROW, 3, 3, upcoming, Projection(well=21, well_on=True))
+        if not buries_well(g, ranked[0].dest, 21):
+            continue
+        assert all(buries_well(g, pl.dest, 21) for pl in ranked[1:]), \
+            (trial, pt, upcoming, ranked[0].orient, ranked[0].col, ranked[0].drop_row)
+
+
+def test_well_over_a_buried_hole():
+    # A garbage row whose hole comes up in the well's column, under the
+    # well's floor, is buried, and not the next piece's doing: a piece is
+    # still laid beside the well, and an I still goes down it for four.
+    def board(ready):
+        g = Grid(24, 22)
+        for c in range(21):
+            g.set(23, c, 2)  # the raise: its hole in the well's column
+        for c in range(22):
+            if c != 5:
+                g.set(22, c, 1)  # the well's floor, a cell of ours in it
+        for r in range(22 - ready, 22):
+            for c in range(21):
+                g.set(r, c, 1)
+        return g
+
+    assert well_open(board(5), 21), "the well is given up for a garbage row's hole under its floor"
+    assert well_ready(board(5), 21) == 5
+    proj = Projection(well=21, well_on=True)
+    best = plan_placements(board(5), 0, SPAWN_ROW, 3, 3, [], proj)[0]
+    assert best.lines == 4 and touches(best, 21), "five rows banked over a buried hole: the I goes down the well"
+    high = Projection(well=21, well_on=True, well_high=True)
+    best = plan_placements(board(2), 0, SPAWN_ROW, 3, 3, [], high)[0]
+    assert best.lines == 2 and touches(best, 21), "two rows banked over a buried hole, the stack high: the well for 2"
+    for pt in range(1, 7):
+        best = plan_placements(board(5), pt, SPAWN_ROW, 3, 3, [1, 2, 3], proj)[0]
+        assert not touches(best, 21), f"piece {pt} was laid in the well over a buried hole"
 
 
 def test_lookahead_takes_a_ready_well():

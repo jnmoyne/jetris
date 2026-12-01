@@ -240,7 +240,7 @@ func TestPrincipalVariationMatchesLookahead(t *testing.T) {
 			got, board := 0.0, g
 			for _, pl := range line {
 				after, lines, eroded := simulateLock(board, pl.dest)
-				got += evaluateWell(after, pl.dest, lines, eroded, ws)
+				got += evaluateWell(after, pl.dest, lines, eroded, ws.on(board))
 				board = after
 			}
 			if math.Abs(got-want) > 1e-6 {
@@ -310,9 +310,135 @@ func TestWellPlacements(t *testing.T) {
 	}
 }
 
+// buriesWell reports whether the placement, once locked and its rows
+// cleared, leaves an empty cell of the column with something over it.
+func buriesWell(g *grid, dest [4]cell, col int) bool {
+	after, _, _ := simulateLock(g, dest)
+	covered := false
+	for r := 0; r < after.h; r++ {
+		if after.filled(r, col) {
+			covered = true
+		} else if covered {
+			return true
+		}
+	}
+	return false
+}
+
+// A teammate's I claimed down the well completes four rows on the
+// projection for whatever is placed next — and that is their quad, not the
+// placement's: the well is kept all the same. (Every candidate read as a
+// four-row clear and was let off the well's price: a T laid across the
+// well's top, five cells buried under it, for the next hundred plans.) A
+// piece may still take the one row left banked over the quad, when that
+// leaves the well open and nothing spoiled.
+func TestWellKeptUnderATeammatesQuad(t *testing.T) {
+	for _, upcoming := range [][]int{nil, {1, 2, 3}, {5, 6, 2, 4, 1, 3}} {
+		for pt := 0; pt < 7; pt++ {
+			g := wellBoard(5)
+			proj := &projection{claimed: map[cell]int{}, well: 21, wellOn: true}
+			for r := 20; r < 24; r++ {
+				g.set(r, 21, gridClaimed)
+				proj.claimed[cell{r, 21}] = 1
+			}
+			best := planPlacements(g, pt, spawnRow, 3, 3, upcoming, proj)[0]
+			if best.lines >= 4 {
+				t.Errorf("piece %d (preview %v): the teammate's four rows are counted as its own (%d line(s))", pt, upcoming, best.lines)
+			}
+			if !touches(best, 21) {
+				continue
+			}
+			// The one way into the well here: a piece that takes the fifth
+			// row with it and leaves nothing banked behind, the well open.
+			after, _, _ := simulateLock(g, best.dest)
+			if buriesWell(g, best.dest, 21) || best.lines == 0 || wellReady(after, 21) != 0 || pt == 0 {
+				t.Errorf("piece %d (preview %v) under a teammate's quad: laid in the well, rot %d col %d row %d (%d line(s))", pt, upcoming, best.orient, best.col, best.dropRow, best.lines)
+			}
+		}
+	}
+}
+
+// Whatever the board and the preview, a piece is not hung into the well
+// over an empty cell of it while there is anywhere else to put it: what the
+// lookahead makes of the cells it no longer sees (the well's column reads as
+// filled) is not worth the well.
+func TestWellNeverBuried(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(7, 11))
+	for trial := 0; trial < 300; trial++ {
+		g := newGrid(24, 22)
+		// A low, uneven stack beside an empty well.
+		for c := 0; c < 21; c++ {
+			for r := 24 - rnd.IntN(5); r < 24; r++ {
+				g.set(r, c, 1)
+			}
+		}
+		pt := rnd.IntN(7)
+		upcoming := make([]int, rnd.IntN(7))
+		for i := range upcoming {
+			upcoming[i] = rnd.IntN(7)
+		}
+		proj := &projection{well: 21, wellOn: true}
+		ranked := planPlacements(g, pt, spawnRow, 3, 3, upcoming, proj)
+		if !buriesWell(g, ranked[0].dest, 21) {
+			continue
+		}
+		for _, pl := range ranked[1:] {
+			if !buriesWell(g, pl.dest, 21) {
+				t.Errorf("trial %d: piece %d (preview %v) buries the well at rot %d col %d row %d, with rot %d col %d free of it", trial, pt, upcoming, ranked[0].orient, ranked[0].col, ranked[0].dropRow, pl.orient, pl.col)
+				break
+			}
+		}
+	}
+}
+
+// A garbage row whose hole comes up in the well's column, under the well's
+// floor, is buried — and not the next piece's doing: a piece is still laid
+// beside the well, and an I still goes down it for four.
+func TestWellOverABuriedHole(t *testing.T) {
+	board := func(ready int) *grid {
+		g := newGrid(24, 22)
+		for c := 0; c < 21; c++ {
+			g.set(23, c, 2) // the raise: its hole in the well's column
+		}
+		for c := 0; c < 22; c++ {
+			if c != 5 {
+				g.set(22, c, 1) // the well's floor, a cell of ours in it
+			}
+		}
+		for r := 22 - ready; r < 22; r++ {
+			for c := 0; c < 21; c++ {
+				g.set(r, c, 1)
+			}
+		}
+		return g
+	}
+	proj := &projection{well: 21, wellOn: true}
+	if !wellOpen(board(5), 21) {
+		t.Error("the well is given up for a garbage row's hole under its floor")
+	}
+	if got := wellReady(board(5), 21); got != 5 {
+		t.Errorf("rows ready over the floor: %d, want 5", got)
+	}
+	best := planPlacements(board(5), 0, spawnRow, 3, 3, nil, proj)[0]
+	if best.lines != 4 || !touches(best, 21) {
+		t.Errorf("five rows banked over a buried hole: the I goes to col %d for %d line(s), want the well for 4", best.col, best.lines)
+	}
+	high := &projection{well: 21, wellOn: true, wellHigh: true}
+	best = planPlacements(board(2), 0, spawnRow, 3, 3, nil, high)[0]
+	if best.lines != 2 || !touches(best, 21) {
+		t.Errorf("two rows banked over a buried hole, the stack high: the I goes to col %d for %d line(s), want the well for 2", best.col, best.lines)
+	}
+	for pt := 1; pt < 7; pt++ {
+		if best := planPlacements(board(5), pt, spawnRow, 3, 3, []int{1, 2, 3}, proj)[0]; touches(best, 21) {
+			t.Errorf("piece %d was laid in the well over a buried hole: %+v", pt, best.dest)
+		}
+	}
+}
+
 // The well is kept when the agent wants one, every teammate's claim names
-// the same column and nothing sits over it; a high stack is said, not a
-// reason to stop.
+// the same column and nothing of the crew's sits over it — a garbage row's
+// hole under its floor is not that; a high stack is said, not a reason to
+// stop.
 func TestWellFor(t *testing.T) {
 	g := coordTestGame()
 	g.a.well = "auto"
@@ -354,11 +480,37 @@ func TestWellFor(t *testing.T) {
 	if _, on, high := g.wellFor(g.toGridProjected()); !on || !high {
 		t.Errorf("twelve rows banked: on %v high %v, want the well kept and the stack called high", on, high)
 	}
-	g.locked[cell{g.height() - 13, w}] = wireCell{O: true, T: 1} // a cell over the well
+	// A cell over the well: no well to keep, and the rows under it are not
+	// there for the taking.
+	g.locked[cell{g.height() - 13, w}] = wireCell{O: true, T: 1}
 	if _, on, _ := g.wellFor(g.toGridProjected()); on {
 		t.Error("the well is on with a cell sitting over it")
 	}
+	if got := wellReady(g.toGridProjected(), w); got != 0 {
+		t.Errorf("rows ready under a cell sitting over the well: %d, want 0", got)
+	}
 	delete(g.locked, cell{g.height() - 13, w})
+	// A garbage row whose hole came up in the well's column, under a floor
+	// of ours: nothing of ours is buried, and the well is kept.
+	for r := g.height() - 12; r < g.height(); r++ {
+		for c := 0; c < g.w; c++ {
+			delete(g.locked, cell{r, c})
+		}
+	}
+	for c := 0; c < w; c++ {
+		g.locked[cell{g.height() - 1, c}] = wireCell{O: true, T: 1, G: true}
+	}
+	g.locked[cell{g.height() - 2, w}] = wireCell{O: true, T: 1}
+	if _, on, _ := g.wellFor(g.toGridProjected()); !on {
+		t.Error("the well is given up for a garbage row's hole under its floor")
+	}
+	for c := 0; c < g.w; c++ {
+		delete(g.locked, cell{g.height() - 1, c})
+		delete(g.locked, cell{g.height() - 2, c})
+	}
+	for r := g.height() - 12; r < g.height(); r++ {
+		fillRow(g, r, w)
+	}
 	if got := wellReady(g.toGridProjected(), w); got != 12 {
 		t.Errorf("rows ready: %d, want 12", got)
 	}

@@ -409,7 +409,7 @@ All three are the same blackboard pattern with different subject schemes and col
 
 ### Prerequisites
 
-- Go 1.25+
+- Go 1.27+
 - A NATS server with JetStream enabled (e.g. run `nats-server -js` locally, or try demo.nats.io). Native desktop UI builds use [Gio](https://gioui.org); on Linux you'll need its system dependencies (see `.github/workflows/release.yml`).
 - Optional: the [`nats` CLI](https://github.com/nats-io/natscli) for managing contexts and inspecting streams.
   

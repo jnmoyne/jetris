@@ -53,10 +53,12 @@ func TestPadSnapshots(t *testing.T) {
 		name  string
 		size  image.Point
 		touch bool
+		noPad bool
 	}{
-		{"pad_touch_landscape", image.Pt(1180, 740), true}, // an 11" tablet, the browser's toolbar over the page
-		{"pad_touch_portrait", image.Pt(820, 1100), true},
-		{"pad_mouse_desktop", image.Pt(1280, 820), false},
+		{"pad_touch_landscape", image.Pt(1180, 740), true, false}, // an 11" tablet, the browser's toolbar over the page
+		{"pad_touch_portrait", image.Pt(820, 1100), true, false},
+		{"pad_mouse_desktop", image.Pt(1280, 820), false, false},
+		{"pad_off_desktop", image.Pt(1280, 820), false, true},
 	}
 	for i, c := range cases {
 		gameID := fmt.Sprintf("pad-shots-%d", i)
@@ -77,6 +79,7 @@ func TestPadSnapshots(t *testing.T) {
 		}
 		a := newTestApp()
 		a.touchUI = c.touch
+		a.padShown = !c.noPad
 		e := engine.New(js, gameID, "alice", "bob", config.ModeCompetitive, engine.ModePlayer, 0, 0, 0)
 		if err := e.Start(); err != nil {
 			t.Fatal(err)

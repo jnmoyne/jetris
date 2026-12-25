@@ -581,13 +581,18 @@ var (
 // too short for both: the minimum window's competitive column, mouse play,
 // where the pad gives the minimum-cell playfield its rows first (small
 // buttons still click; a playfield under the chat panel does not play).
-// padSideGap (dp) is the gap between a flanking column — a side well over
-// its pad — and the playfield; wellPadGap (dp) the gap between a well and
-// the pad under it; wellGap (dp) the gap between a well and the playfield
-// when no pad flanks it.
+// padSideScale is the scale pads flanking the playfield keep while the board's
+// cell gives way to them, before they shrink further (fitBoardAndPad);
+// padTapScale is the next step down, a touch arm still past the 44 dp
+// tap-target floor.
+// wellGap (dp) is the gap between a side well and the playfield, wellPadGap
+// (dp) the gap between a well and the pad outside it, and padSideGap (dp) the
+// gap between a pad and the playfield when no well stands between them.
 const (
 	padMinScale  = 0.55
 	padMinScaleY = 0.4
+	padSideScale = 0.75
+	padTapScale  = 0.62
 	padSideGap   = 24
 	wellPadGap   = 12
 	wellGap      = 12
@@ -679,12 +684,9 @@ func (a *App) wellWidth(boardCell int) int {
 
 // sideWells is what flanks a player's playfield, for fitBoardAndPad's plan:
 // whether the HOLD box (off the playfield's left) and the NEXT well (off its
-// right) show, and each one's height at a given board cell — measured by
-// laying the well out (a label's font metrics are not worth guessing at),
-// so the pad placed under a well never runs past the playfield.
+// right) show.
 type sideWells struct {
-	hold, next   bool
-	holdH, nextH func(cell int) int
+	hold, next bool
 }
 
 func (w sideWells) count() int {
@@ -698,88 +700,93 @@ func (w sideWells) count() int {
 	return n
 }
 
-// flankGeom is the flanked layout's geometry: the playfield's left column
-// (the HOLD box over the D-pad), the playfield, its right column (the NEXT
-// well over the face buttons) — each column as wide as its wider member,
-// its well and pad centered on each other, a pad centered on the
-// playfield's height but never over its well — with a gap on either side
-// of the playfield and the strip under it. Its parts come from
-// fitBoardAndPad's plan; game.go's flanked layout realizes the same model
-// from the widgets' measured sizes.
+// flankGeom is the flanked layout's geometry, one row from left to right: the
+// D-pad, the HOLD box, the playfield, the NEXT well, the face buttons, with
+// the strip under the playfield. The wells stand next to the playfield and
+// the pads outside them, each centered on the playfield's height (midTop,
+// padTop). Its parts come from fitBoardAndPad's plan; game.go's flanked
+// layout realizes the same model from the widgets' measured sizes.
 type flankGeom struct {
 	dpadW, dpadH, faceW, faceH int // the pads
-	holdW, holdH, nextW, nextH int // the wells (zero when not shown)
+	holdW, nextW               int // the wells (zero when not shown)
 	boardW, boardH, stripW     int
-	gap, vgap                  int  // beside the playfield; between a well and its pad
-	lowPads                    bool // the pads hug the playfield's bottom edge (padsAtBottom)
+	gaps                       flankGaps
 }
 
-func (g flankGeom) leftW() int  { return max(g.dpadW, g.holdW) }
-func (g flankGeom) rightW() int { return max(g.faceW, g.nextW) }
-func (g flankGeom) boardX() int { return g.leftW() + g.gap }
-func (g flankGeom) stripX() int { return g.boardX() + g.boardW/2 - g.stripW/2 }
-func (g flankGeom) rowW() int   { return g.boardX() + g.boardW + g.gap + g.rightW() }
+// flankGaps are the flanked layout's gaps in px: between a pad and the well
+// inside it, between a well and the playfield, and between a pad and the
+// playfield where no well stands between them.
+type flankGaps struct{ padWell, well, pad int }
+
+func newFlankGaps(gtx C) flankGaps {
+	return flankGaps{padWell: gtx.Dp(wellPadGap), well: gtx.Dp(wellGap), pad: gtx.Dp(padSideGap)}
+}
+
+// side is the width of the playfield's one side, up to the playfield: the
+// pad, the well, and the gaps after them (either may be zero, not shown).
+func (f flankGaps) side(padW, wellW int) int {
+	switch {
+	case padW > 0 && wellW > 0:
+		return padW + f.padWell + wellW + f.well
+	case wellW > 0:
+		return wellW + f.well
+	case padW > 0:
+		return padW + f.pad
+	}
+	return 0
+}
+
+// evenSides widens the narrower of the playfield's two sides to the other's
+// width, as far as a row of maxW px has the room: with its sides even the
+// playfield is the middle of its row, whatever stands beside it, so showing or
+// hiding the pad — the D-pad narrower than the face buttons — does not move it.
+func evenSides(left, right, boardW, maxW int) (int, int) {
+	room := max(0, maxW-left-boardW-right)
+	if left < right {
+		return left + min(right-left, room), right
+	}
+	return left, right + min(left-right, room)
+}
+
+func (g flankGeom) leftW() int  { return g.gaps.side(g.dpadW, g.holdW) }
+func (g flankGeom) rightW() int { return g.gaps.side(g.faceW, g.nextW) }
+func (g flankGeom) stripX() int { return g.leftW() + g.boardW/2 - g.stripW/2 }
+func (g flankGeom) rowW() int   { return g.leftW() + g.boardW + g.rightW() }
 
 // width is the whole layout's, the strip's spill past the row on either
 // side included.
 func (g flankGeom) width() int { return max(g.rowW(), g.stripX()+g.stripW) - min(0, g.stripX()) }
 
-// padTop is a pad's top under its well (wellH zero without one): centered on
-// the playfield — or hard against its bottom edge where the screen is held in
-// two hands and the thumbs are at the foot of it, which is the compact screen
-// in portrait (padsAtBottom) — and pushed down under the well when the two
-// would overlap.
-func padTop(boardH, wellH, vgap, padH int, bottom bool) int {
-	y := max(0, (boardH-padH)/2)
+// midTop is the top of a part of height h beside the playfield, centered on the
+// playfield's height — the side wells always, whatever else is on screen —
+// and never over its top edge.
+func midTop(boardH, h int) int { return max(0, (boardH-h)/2) }
+
+// padTop is a flanking pad's top: centered on the playfield — or hard against
+// its bottom edge where the screen is held in two hands and the thumbs are at
+// the foot of it, which is the compact screen in portrait (padsAtBottom).
+func padTop(boardH, padH int, bottom bool) int {
 	if bottom {
-		y = max(0, boardH-padH)
+		return max(0, boardH-padH)
 	}
-	if wellH > 0 {
-		y = max(y, wellH+vgap)
-	}
-	return y
+	return midTop(boardH, padH)
 }
 
 // padsAtBottom reports whether flanking pads hug the playfield's bottom edge
 // rather than its middle: a phone or a tablet held upright in two hands.
 func (a *App) padsAtBottom() bool { return a.form.compact && a.form.portrait }
 
-// height is the columns' — the playfield's, or a pad's bottom past it.
-func (g flankGeom) height() int {
-	return max(g.boardH,
-		padTop(g.boardH, g.holdH, g.vgap, g.dpadH, g.lowPads)+g.dpadH,
-		padTop(g.boardH, g.nextH, g.vgap, g.faceH, g.lowPads)+g.faceH)
-}
+// height is the row's — the playfield's, or a pad's past it.
+func (g flankGeom) height() int { return max(g.boardH, g.dpadH, g.faceH) }
 
-// besideScale is the largest pad scale, floored at padMinScale, at which
-// the layout (its pads at their natural size in g) fits: the row within
-// availX — each column as wide as its wider member, so a well wider than
-// its pad leaves the pad's scale alone — and each pad within the
-// playfield's height under its well.
-func (g flankGeom) besideScale(availX int) float32 {
-	room := float32(availX - g.boardW - 2*g.gap)
-	dpadW, faceW, holdW, nextW := float32(g.dpadW), float32(g.faceW), float32(g.holdW), float32(g.nextW)
-	rowW := func(s float32) float32 { return max(dpadW*s, holdW) + max(faceW*s, nextW) }
-	s := float32(1)
-	if rowW(1) > room {
-		// rowW is piecewise linear and nondecreasing in the scale: the
-		// largest scale that fits is where one of its pieces meets room.
-		s = 0
-		for _, c := range []float32{room / (dpadW + faceW), (room - holdW) / faceW, (room - nextW) / dpadW} {
-			if c > s && rowW(c) <= room+0.5 {
-				s = c
-			}
-		}
-	}
-	for _, col := range [][2]int{{g.holdH, g.dpadH}, {g.nextH, g.faceH}} {
-		wellH, padH := col[0], col[1]
-		roomH := g.boardH - wellH
-		if wellH > 0 {
-			roomH -= g.vgap
-		}
-		s = min(s, float32(roomH)/float32(padH))
-	}
-	return min(1, max(padMinScale, s))
+// besideScale is the largest pad scale, floored, at which the layout (its
+// pads at their natural size in g) fits: the row within availX and each pad
+// within the playfield's height.
+func (g flankGeom) besideScale(availX int, floor float32) float32 {
+	padW := g.dpadW + g.faceW
+	s := min(float32(availX-(g.rowW()-padW))/float32(padW),
+		float32(g.boardH)/float32(max(g.dpadH, g.faceH)))
+	return min(1, max(floor, s))
 }
 
 // fitBoardAndPad picks the board cell size and the pad's placement for a
@@ -787,16 +794,18 @@ func (g flankGeom) besideScale(availX int) float32 {
 // visible cells, the side wells beside it, under it the move-buffer strip
 // (player), and while the game is playable (pad) the control pad. The pad
 // goes wherever the playfield ends up bigger: beside it, its whole height
-// left to the board — the D-pad under the HOLD box off the playfield's
-// left, the face buttons under the NEXT well off its right, the way a
+// left to the board — the D-pad outside the HOLD box off the playfield's
+// left, the face buttons outside the NEXT well off its right, the way a
 // handheld keeps its controls off the screen's sides, and the only fit for
 // a wide, short column — or under it in a tall, narrow (portrait) column.
-// Either way it scales down, floored at padMinScale, rather than clip:
-// beside the board the pads take the width left by the playfield and the
-// height left under their wells, the board's cell giving way to leave the
-// pads their room (and a column too narrow for even that keeps the pad
-// under the board); under it, the pad shrinks to the column's width and to
-// whatever height is left over a minimum-cell playfield.
+// Either way it scales down, floored, rather than clip. Beside the board the
+// pads and the playfield share the width the wells leave: the board's cell
+// gives way until the pads fit at padSideScale, or, where that does not fit or
+// makes the playfield smaller than with the pad under it, at padTapScale and
+// then padMinScale; the pads then grow into whatever is left over. A column
+// too narrow for even that keeps the pad under the board, where it shrinks to
+// the column's width and to whatever height is left over a minimum-cell
+// playfield.
 func (a *App) fitBoardAndPad(gtx C, cols, rows int, wells sideWells, player, pad, hold bool) padPlan {
 	m := padMouse
 	if a.touchUI {
@@ -846,52 +855,47 @@ func (a *App) fitBoardAndPad(gtx C, cols, rows int, wells sideWells, player, pad
 	under := padSizer{m: m, scale: min(scaleFloored(availX-shadow, naturalSz.X, padMinScale), scaleFloored(roomY, naturalSz.Y, padMinScaleY))}
 	underSz := under.padSize(gtx, hold)
 	cellUnder := fit(cols+wellCols, wellsX, reservedY+underSz.Y+shadow+gtx.Dp(10))
-	// Beside it: the board takes the column's height; the pads get the
-	// width left of the playfield and the height left under their wells
-	// (drawBoard's and holdWell/nextWell's frames counted).
+	// Beside it: the largest cell the column's height allows at which the row
+	// — the wells drawn at that cell — fits the column's width with the pads
+	// at the scale floor, the pads then growing into the width left.
+	gaps, stripW := newFlankGaps(gtx), a.stripWidth(gtx)
 	geom := func(cell int, p padSizer) flankGeom {
 		fw := max(cell/8, 2)
-		face := p.faceSize(gtx, hold)
-		g := flankGeom{dpadW: p.dpadSize(gtx), dpadH: p.dpadSize(gtx), faceW: face.X, faceH: face.Y,
-			boardW: cols*cell + 2*fw, boardH: rows*cell + 2*fw, stripW: a.stripWidth(gtx),
-			gap: gtx.Dp(padSideGap), vgap: gtx.Dp(wellPadGap), lowPads: a.padsAtBottom()}
-		wellW := a.wellWidth(cell)
+		dpad, face := p.dpadSize(gtx), p.faceSize(gtx, hold)
+		g := flankGeom{dpadW: dpad, dpadH: dpad, faceW: face.X, faceH: face.Y,
+			boardW: cols*cell + 2*fw, boardH: rows*cell + 2*fw, stripW: stripW, gaps: gaps}
 		if wells.hold {
-			g.holdW, g.holdH = wellW, wells.holdH(cell)
+			g.holdW = a.wellWidth(cell)
 		}
 		if wells.next {
-			g.nextW, g.nextH = wellW, wells.nextH(cell)
+			g.nextW = a.wellWidth(cell)
 		}
 		return g
 	}
-	// The pads' scale and the board's cell depend on each other — bigger
-	// pads leave the board less width, a smaller board leaves the pads less
-	// height under the wells — so plan from the board alone and settle over
-	// a few rounds; the exact geometry has the last word.
-	cell := fit(cols+wellCols, wellsX, reservedY)
-	beside := natural
-	var g flankGeom
-	for range 3 {
-		beside.scale = geom(cell, natural).besideScale(availX - shadow)
-		g = geom(cell, beside)
-		cell = fit(cols, g.leftW()+g.rightW()+2*g.gap+shadow, reservedY)
+	tallest, minCell := fit(cols+wellCols, wellsX, reservedY), gtx.Dp(floor)
+	for _, scaleFloor := range []float32{padSideScale, padTapScale, padMinScale} {
+		beside := padSizer{m: m, scale: scaleFloor}
+		cell := tallest
+		for cell > minCell && geom(cell, beside).width()+shadow > availX {
+			cell--
+		}
+		beside.scale = geom(cell, natural).besideScale(availX-shadow, scaleFloor)
+		g := geom(cell, beside)
+		for beside.scale > scaleFloor && (g.width()+shadow > availX || g.height() > g.boardH) {
+			// The buttons' px rounding ran the row past the room the scale
+			// was picked for.
+			beside.scale = max(scaleFloor, beside.scale-0.01)
+			g = geom(cell, beside)
+		}
+		// The row within the column's width, the pads within the playfield's
+		// height (a playfield at its cell floor may run past the column on
+		// its own; that is no reason to move the pad).
+		if cell >= cellUnder && g.width()+shadow <= availX && g.height() <= max(availY, g.boardH) {
+			plan.padSizer, plan.beside, plan.cell, plan.width = beside, true, cell, g.width()+shadow
+			return plan
+		}
 	}
-	g = geom(cell, beside)
-	if over := g.width() + shadow - availX; over > 0 && beside.scale > padMinScale {
-		// The pads' px rounding, or a cell at its floor: shave the scale by
-		// the overflow (and a little), once.
-		padW := g.dpadW + g.faceW
-		beside.scale = max(padMinScale, beside.scale*float32(padW-over-gtx.Dp(2))/float32(padW))
-		g = geom(cell, beside)
-	}
-	// The row within the column's width, the pads within the playfield's
-	// height (a playfield at its cell floor may run past the column on its
-	// own; that is no reason to move the pad).
-	if fits := g.width()+shadow <= availX && g.height() <= max(availY, g.boardH); fits && cell >= cellUnder {
-		plan.padSizer, plan.beside, plan.cell, plan.width = beside, true, cell, g.width()+shadow
-	} else {
-		plan.padSizer, plan.cell, plan.width = under, cellUnder, underSz.X+shadow
-	}
+	plan.padSizer, plan.cell, plan.width = under, cellUnder, underSz.X+shadow
 	return plan
 }
 

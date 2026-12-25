@@ -20,7 +20,6 @@ import (
 
 	"jetris/internal/config"
 	"jetris/internal/engine"
-	"jetris/internal/game"
 	"jetris/internal/lobby"
 	natspkg "jetris/internal/nats"
 	"jetris/internal/testutil"
@@ -166,12 +165,7 @@ func TestCompactWellsAndPadBuyTheBoardRoom(t *testing.T) {
 	a := newTestApp()
 	a.touchUI = true
 	a.form = screenForm{device: devicePhone, w: 390, h: 844, portrait: true, compact: true}
-	wells := sideWells{hold: true, next: true,
-		holdH: func(cell int) int { return a.holdWellBox(looseCtx(400, 400), game.PieceI, false, false, cell).Size.Y },
-		nextH: func(cell int) int {
-			return a.nextWell(looseCtx(400, 400), []game.PieceType{game.PieceT, game.PieceT, game.PieceT}, cell).Size.Y
-		},
-	}
+	wells := sideWells{hold: true, next: true}
 	// The board column a phone's compact screen hands the playfield.
 	col := looseCtx(382, 780)
 	full := a.fitBoardAndPad(col, cols, rows, wells, true, true, true)
@@ -221,7 +215,7 @@ func TestCompactBoardSpansThePhone(t *testing.T) {
 
 // TestCompactWellsFlankTheBoard: the HOLD box and the NEXT well sit beside
 // the playfield on a phone exactly as they do on the desktop — one either
-// side, hanging from its top edge — at a reduced cell, so they cost the board
+// side, centered on its height — at a reduced cell, so they cost the board
 // far less than a full-size pair would. And the HOLD box still holds when
 // tapped, though the gesture surface now runs underneath it.
 func TestCompactWellsFlankTheBoard(t *testing.T) {
@@ -235,8 +229,7 @@ func TestCompactWellsFlankTheBoard(t *testing.T) {
 	if wc := g.a.wellCell(cell); wc >= cell || wc < narrowWellMinCell {
 		t.Fatalf("well cell %d px against a %d px board cell: want it smaller but legible", wc, cell)
 	}
-	// Both wells are on screen, one either side of the playfield, level with
-	// its top edge.
+	// Both wells are on screen, one either side of the playfield.
 	board := g.boardPx()
 	field := g.field(t)
 	wellW := g.a.wellWidth(cell)
@@ -246,15 +239,30 @@ func TestCompactWellsFlankTheBoard(t *testing.T) {
 	if margin := bx0 - field.Min.X; margin < wellW {
 		t.Fatalf("only %d px left of the playfield for a %d px well", margin, wellW)
 	}
-	// A tap on the HOLD box holds — it hangs from the playfield's top edge,
-	// centred in that left column, over the gesture surface, and the box wins
+	// Each is centred on the playfield's height — the NEXT well to within the
+	// rows its I tiles are short of the height it is placed by.
+	hold, okH := semanticBounds(g.r, tutLabelPrefix+tutGameHold)
+	next, okN := semanticBounds(g.r, tutLabelPrefix+tutGameNext)
+	if !okH || !okN {
+		t.Fatalf("HOLD box on screen %v, NEXT well on screen %v: want both", okH, okN)
+	}
+	mid := field.Min.Y + board.Y/2
+	if off := mid - (hold.Min.Y+hold.Max.Y)/2; off < -2 || off > 2 {
+		t.Errorf("HOLD box %v centred %d px over the playfield's middle", hold, off)
+	}
+	slack := len(g.a.eng.NextPieces()) * g.a.wellCell(cell) / 2
+	if off := mid - (next.Min.Y+next.Max.Y)/2; off < -2 || off > slack+2 {
+		t.Errorf("NEXT well %v centred %d px over the playfield's middle", next, off)
+	}
+	// A tap on the HOLD box holds — it stands over the gesture surface,
+	// centred in that left column, and the box wins
 	// the press by being drawn after it. The engine really holds, so the
 	// check is on the held piece rather than on the move queue, which this
 	// live engine drains as it publishes.
 	if _, has := g.a.eng.HeldPiece(); has {
 		t.Fatal("a piece is held before anything was tapped")
 	}
-	g.tap(float32(bx0-wellW/2), float32(field.Min.Y+cell))
+	g.tap(float32(hold.Min.X+hold.Max.X)/2, float32(hold.Min.Y+hold.Max.Y)/2)
 	held := false
 	for range 40 {
 		if _, has := g.a.eng.HeldPiece(); has {
@@ -266,6 +274,46 @@ func TestCompactWellsFlankTheBoard(t *testing.T) {
 	}
 	if !held {
 		t.Fatal("tapping the HOLD box held nothing — the press did not reach it")
+	}
+}
+
+// TestPadToggleKeepsThePlayfieldStill: switching the on-screen pad on and off
+// leaves the playfield where it is, to the pixel, wherever the pad flanks it
+// and its cell stays the same — with the opponents' column and the
+// menu beside it and without, on a desktop window and on a tablet.
+func TestPadToggleKeepsThePlayfieldStill(t *testing.T) {
+	eng := liveEngine(t, "pad-still", config.ModeCompetitive)
+	for _, c := range []struct {
+		sz  image.Point
+		dev deviceKind
+	}{
+		{image.Pt(1280, 820), deviceDesktop}, {image.Pt(1281, 821), deviceDesktop},
+		{image.Pt(1440, 900), deviceDesktop}, {image.Pt(1920, 1080), deviceDesktop},
+		{image.Pt(2560, 1440), deviceDesktop}, {image.Pt(1180, 740), deviceTablet},
+	} {
+		for i := range 4 {
+			opps, menu := i&1 != 0, i&2 != 0
+			g := newScreenRig(t, c.sz, c.dev, eng)
+			g.a.hudShown, g.a.oppShown = menu, opps
+			at := func(pad bool) (image.Rectangle, int) {
+				g.a.padShown = pad
+				g.frame()
+				r, ok := semanticBounds(g.r, tutLabelPrefix+tutGameBoard)
+				if !ok {
+					t.Fatal("no playfield on screen")
+				}
+				return r, g.a.gest.cell
+			}
+			off, offCell := at(false)
+			on, onCell := at(true)
+			t.Logf("%v opponents=%v menu=%v: cell %d→%d, playfield %v→%v", c.sz, opps, menu, offCell, onCell, off, on)
+			if onCell == offCell && on != off {
+				t.Errorf("%v opponents=%v menu=%v: the pad moved the playfield from %v to %v", c.sz, opps, menu, off, on)
+			}
+			if d := (on.Min.X + on.Max.X) - (off.Min.X + off.Max.X); onCell != offCell && !opps && (d < -2 || d > 2) {
+				t.Errorf("%v: the pad moved the playfield's middle by %d half-pixels", c.sz, d)
+			}
+		}
 	}
 }
 

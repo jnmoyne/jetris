@@ -55,7 +55,7 @@ every mode and to **everyone in the game equally — humans and agents**:
   original Jetris behavior, and what games created before the attribute existed
   replay as).
 - **1-6** — while playing, a **NEXT well** sits in its own framed sub-division
-  hugging the playfield's top-left, classic arcade style: one mini tile per
+  off the playfield's right, always centered on its height: one mini tile per
   revealed piece, stacked top-down in play order, always your **own** queue
   (each seat advances its own `pieceIdx`, so "next" is per-seat; spectators get
   no well). The tiles use the same cell size as the playfield itself and scale
@@ -649,7 +649,7 @@ A team is **out when ALL its members have topped out** — or, in an open game, 
 ### Visual Indicators
 
 - HUD shows `Teams · TEAM A/B/…`, a live per-team scoreboard (one row per team, own team highlighted), and the team level; spectators instead see each team's score **and level** inline (`42 · lvl 3`) with no single SCORE/LEVEL stat; the legend lists each member's own points, muted, beside their name under their team's header, and a spectator's team boards carry the team's score beside the label
-- When the game reveals upcoming pieces (§1b), players also get the **NEXT well** beside their playfield with their own queue as mini piece tiles — and, in a game with the hold rule, the **HOLD box** off the playfield's other side (HOLD left of the playfield, NEXT right of it — and the on-screen pad's D-pad and buttons under them), showing the set-aside piece (dimmed once the hold is spent for the piece in play)
+- When the game reveals upcoming pieces (§1b), players also get the **NEXT well** beside their playfield with their own queue as mini piece tiles — and, in a game with the hold rule, the **HOLD box** off the playfield's other side (HOLD left of the playfield, NEXT right of it, each centered on the playfield's height — and the on-screen pad's D-pad and buttons outside them), showing the set-aside piece (dimmed once the hold is spent for the piece in play)
 - Legend groups players under TEAM A / TEAM B / … headers with their global player colors; eliminated players are marked `(out)`. In a `split_pieces` game each name carries the seat's **ration** under it — its piece letters, each in that piece's own color (`I O Z`) — for every seat on every team, so a player can see at a glance who on their board can supply the shape the stack is waiting for (and which opponent is holding it)
 - Every opposing team's board renders in the sidebar, each labeled with its own team ("TEAM B", "TEAM C", …)
 - Spectators see every team's board side by side, each under its team's name and live score and — under those — **the team's members**: every member's name in the colour their pieces wear on that board, with their own points, left to right in the order they spawn across it (their team slot), a member who has topped out muted and marked `(out)`. The line wraps onto more where the board is narrower than its roster, and the boards give it the room. (The menu's legend lists the same players under their team headers, but the menu is closed until asked for — a spectator of a competitive game reads a name over every board, and a team's board must say who is on it too.)

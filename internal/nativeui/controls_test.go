@@ -173,13 +173,8 @@ func TestControlPad(t *testing.T) {
 func TestFitBoardAndPad(t *testing.T) {
 	const cols, rows = 10, 20 // every board is 20 visible rows tall
 	a := newTestApp()
-	// The HOLD box and a three-piece NEXT well flank the playfield.
-	wells := sideWells{hold: true, next: true,
-		holdH: func(cell int) int { return a.holdWellBox(looseCtx(400, 400), game.PieceI, false, false, cell).Size.Y },
-		nextH: func(cell int) int {
-			return a.nextWell(looseCtx(400, 400), []game.PieceType{game.PieceT, game.PieceT, game.PieceT}, cell).Size.Y
-		},
-	}
+	// The HOLD box and the NEXT well flank the playfield.
+	wells := sideWells{hold: true, next: true}
 	landscape := a.fitBoardAndPad(looseCtx(1000, 560), cols, rows, wells, true, true, true)
 	if !landscape.beside {
 		t.Fatalf("landscape column: pad under the board, want beside it (%+v)", landscape)
@@ -229,16 +224,22 @@ func TestFitBoardAndPad(t *testing.T) {
 	// window's and a 4K window's, the menu column and the bar taken off —
 	// the playfield grows with the window: the cell strictly larger each
 	// time and past the 56 dp the design window used to cap it at, the pad
-	// flanking it at its natural size throughout.
+	// flanking it throughout: at its natural size where there is width to
+	// spare, and no smaller than padSideScale in the default window, whose
+	// row the wells and the pads share.
 	last := 0
-	for _, sz := range []image.Point{{X: 782, Y: 668}, {X: 1892, Y: 1288}, {X: 3172, Y: 2008}} {
+	for i, sz := range []image.Point{{X: 782, Y: 668}, {X: 1892, Y: 1288}, {X: 3172, Y: 2008}} {
 		gtx := looseCtx(sz.X, sz.Y)
 		plan := a.fitBoardAndPad(gtx, cols, rows, wells, true, true, true)
 		if plan.cell <= last {
 			t.Fatalf("%v column: cell %d px, want more than the %d px of the smaller column", sz, plan.cell, last)
 		}
-		if !plan.beside || plan.scale != 1 {
-			t.Fatalf("%v column: %+v, want the pad beside the board at its natural size", sz, plan)
+		minScale := float32(1)
+		if i == 0 {
+			minScale = padSideScale
+		}
+		if !plan.beside || plan.scale < minScale {
+			t.Fatalf("%v column: %+v, want the pad beside the board at %v of its natural size or more", sz, plan, minScale)
 		}
 		if plan.width > sz.X {
 			t.Fatalf("%v column: %+v is %d px wide", sz, plan, plan.width)
@@ -250,12 +251,9 @@ func TestFitBoardAndPad(t *testing.T) {
 	}
 	// Touch: an iPad's board column — landscape competitive games (20 rows,
 	// the opponent column beside them, the browser's toolbar over them: an
-	// 11" and a 10.2") and portrait — the arms stay at (about) their
-	// natural size and the row fits: under a three-piece NEXT well, the
-	// face cluster with its HOLD bar is a few percent short of the 10.2"
-	// column's 20-row playfield height at full size — the shortest of them
-	// asks the arms for a few percent, the board's cell having grown into
-	// the height the 20-row playfield leaves it.
+	// 11" and a 10.2") and portrait — the row fits, and the arms, which share
+	// its width with the wells beside the playfield, stay past the 44 dp
+	// tap-target floor.
 	a.touchUI = true
 	for _, c := range []struct {
 		sz   image.Point
@@ -263,8 +261,8 @@ func TestFitBoardAndPad(t *testing.T) {
 	}{{image.Pt(759, 516), rows}, {image.Pt(702, 460), rows}, {image.Pt(447, 906), rows}} {
 		gtx := looseCtx(c.sz.X, c.sz.Y)
 		plan := a.fitBoardAndPad(gtx, cols, c.rows, wells, true, true, true)
-		if plan.m != padTouch || plan.scale < 0.85 {
-			t.Fatalf("touch pad in a %v column: %+v, want the touch metrics at (about) their natural size", c.sz, plan)
+		if plan.m != padTouch || plan.px(gtx, plan.m.btn) < gtx.Dp(44) {
+			t.Fatalf("touch pad in a %v column: %+v, want the touch metrics, their arms 44 dp or more", c.sz, plan)
 		}
 		if plan.width > c.sz.X {
 			t.Fatalf("touch pad in a %v column: %+v is %d px wide", c.sz, plan, plan.width)
@@ -272,9 +270,43 @@ func TestFitBoardAndPad(t *testing.T) {
 	}
 }
 
+// TestFlankGeom pins the flanked row: the wells next to the playfield, the
+// pads outside them, a pad straight beside the playfield where its side has no
+// well; and the tops, centered on the playfield's height, a pad at its foot
+// where the thumbs are.
+func TestFlankGeom(t *testing.T) {
+	gaps := flankGaps{padWell: 12, well: 10, pad: 24}
+	for _, c := range []struct{ padW, wellW, want int }{
+		{144, 100, 266}, {0, 100, 110}, {144, 0, 168}, {0, 0, 0},
+	} {
+		if got := gaps.side(c.padW, c.wellW); got != c.want {
+			t.Errorf("side(pad %d, well %d) = %d, want %d", c.padW, c.wellW, got, c.want)
+		}
+	}
+	for _, c := range []struct{ left, right, maxW, wantL, wantR int }{
+		{266, 282, 900, 282, 282}, // the narrower side grows to the other's
+		{282, 266, 900, 282, 282},
+		{266, 282, 756, 274, 282}, // as far as there is room
+		{266, 282, 700, 266, 282}, // and not at all without any
+	} {
+		if l, r := evenSides(c.left, c.right, 200, c.maxW); l != c.wantL || r != c.wantR {
+			t.Errorf("evenSides(%d, %d) in %d px = %d, %d, want %d, %d", c.left, c.right, c.maxW, l, r, c.wantL, c.wantR)
+		}
+	}
+	for _, c := range []struct {
+		boardH, h int
+		bottom    bool
+		want      int
+	}{{600, 100, false, 250}, {600, 100, true, 500}, {300, 400, false, 0}, {300, 400, true, 0}} {
+		if got := padTop(c.boardH, c.h, c.bottom); got != c.want {
+			t.Errorf("padTop(%d, %d, %v) = %d, want %d", c.boardH, c.h, c.bottom, got, c.want)
+		}
+	}
+}
+
 // TestHoldWell renders the HOLD box in each of its states — empty, holding a
 // piece, and holding a spent (dimmed) piece — at the well's footprint: every
-// state keeps the same size, so the box never shifts the D-pad under it.
+// state keeps the same size, so the box never moves off the playfield's middle.
 func TestHoldWell(t *testing.T) {
 	a := newTestApp()
 	empty := a.holdWell(looseCtx(400, 400), game.PieceI, false, false, 24)

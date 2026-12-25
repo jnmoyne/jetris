@@ -1215,29 +1215,6 @@ func (a *App) ownBoardPlan(gtx C, eng *engine.Engine, view gameView, mode engine
 	hold := eng.HoldEnabled()
 	nextPieces := eng.NextPieces()
 	wells := sideWells{hold: player && hold, next: player && len(nextPieces) > 0}
-	// The wells' tiles use the board cell size; the plan measures a well
-	// at a candidate cell by laying it out — at its content's size, not
-	// the slot's — into a macro that is never played (the HOLD box
-	// without its Clickable: laid out twice a frame, that would eat its
-	// taps).
-	loose := gtx
-	loose.Constraints.Min = image.Point{}
-	measure := func(w func(gtx C, cell int) D) func(int) int {
-		return func(cell int) int {
-			m := op.Record(loose.Ops)
-			d := w(loose, cell)
-			m.Stop()
-			return d.Size.Y
-		}
-	}
-	if wells.hold {
-		wells.holdH = measure(func(gtx C, cell int) D {
-			return a.holdWellBox(gtx, game.PieceI, false, false, a.wellCell(cell))
-		})
-	}
-	if wells.next {
-		wells.nextH = measure(func(gtx C, cell int) D { return a.nextWell(gtx, nextPieces, a.wellCell(cell)) })
-	}
 	return a.fitBoardAndPad(gtx, snap.Width, boardRows(snap, eng.ShowHeadroom()), wells, player, showPad, hold)
 }
 
@@ -1419,9 +1396,9 @@ func (a *App) gameBoardArea(gtx C, eng *engine.Engine, view gameView, mode engin
 				}),
 			)
 		}
-		// The side wells, in their own sub-divisions hanging from the
-		// playfield's top edge: the HOLD box off its left, the NEXT well off
-		// its right, classic arcade style.
+		// The side wells, in their own sub-divisions at the playfield's
+		// mid-height: the HOLD box off its left, the NEXT well off its right,
+		// each centered on it.
 		holdBox := a.tutMarked(tutGameHold, func(gtx C) D {
 			held, has := eng.HeldPiece()
 			return a.holdWell(gtx, held, has, eng.HoldUsed(), a.wellCell(cell))
@@ -1438,20 +1415,20 @@ func (a *App) gameBoardArea(gtx C, eng *engine.Engine, view gameView, mode engin
 		// the centered content, which the gesture surface claims below.
 		slot := gtx.Constraints.Min
 		return layout.Center.Layout(gtx, func(gtx C) D {
-			// The playfield's columns: the HOLD box off its left, the NEXT
-			// well off its right, both hanging from its top edge — and, with
-			// the pad flanking it like a handheld's controls, the D-pad
-			// under the HOLD box and the face buttons under the NEXT well:
-			// each column as wide as its wider member, well and pad centered
-			// on each other, the pad centered on the playfield's height but
-			// never over its well. The strip hangs under the playfield,
-			// centered on it: wider than the playfield, it runs on under the
-			// columns, and under whatever in them reaches past the
-			// playfield's bottom. A pad that does not flank the playfield (a
-			// tall, narrow column) follows under the strip, centered on the
-			// playfield. flankGeom is the flanked layout's model; here every
-			// part is recorded first, the positions following from the
-			// sizes (a part not shown is a zero size and a no-op call).
+			// The playfield's sides: the HOLD box off its left, the NEXT well
+			// off its right, each always centered on the playfield's height —
+			// and, with the pad flanking it like a handheld's controls, the
+			// D-pad outside the HOLD box and the face buttons outside the
+			// NEXT well. The strip hangs under the playfield, centered on it:
+			// wider than the playfield, it runs on under the sides, and under
+			// whatever in them reaches past the playfield's bottom. A pad that
+			// does not flank the playfield (a tall, narrow column) follows
+			// under the strip, centered on the playfield. The playfield is the
+			// middle of it all (evenSides): switching the pad on and off
+			// leaves it where it stands. flankGeom is the flanked layout's
+			// model; here every part is recorded first, the positions
+			// following from the sizes (a part not shown is a zero size and a
+			// no-op call).
 			rec := func(show bool, w layout.Widget) (D, op.CallOp) {
 				if !show {
 					return D{}, op.CallOp{}
@@ -1468,50 +1445,61 @@ func (a *App) gameBoardArea(gtx C, eng *engine.Engine, view gameView, mode engin
 			faceD, faceCall := rec(flank, func(gtx C) D { return a.faceButtons(gtx, plan.padSizer, padEnabled, hold) })
 			padD, padCall := rec(showPad && !flank, func(gtx C) D { return a.controlPad(gtx, plan.padSizer, padEnabled, hold) })
 			stripD, stripCall := rec(player, strip)
-			gap, vgap := gtx.Dp(wellGap), gtx.Dp(wellPadGap)
-			if flank {
-				gap = gtx.Dp(padSideGap)
+			// The NEXT well is placed by the height it has with every tile two
+			// rows tall: an I is a row shorter, and centering the height of
+			// the moment would move the well at every spawn.
+			nextH := 0
+			if showNext {
+				tiles := make([]game.PieceType, len(nextPieces))
+				for i := range tiles {
+					tiles[i] = game.PieceT
+				}
+				d, _ := rec(true, func(gtx C) D { return a.nextWell(gtx, tiles, a.wellCell(cell)) })
+				nextH = d.Size.Y
 			}
-			leftW, rightW := max(holdD.Size.X, dpadD.Size.X), max(nextD.Size.X, faceD.Size.X)
-			leftX := 0
-			boardX := leftW
-			if leftW > 0 {
-				boardX += gap
-			}
-			rightX := boardX + boardD.Size.X
-			if rightW > 0 {
-				rightX += gap
-			}
+			gaps := newFlankGaps(gtx)
+			leftW, rightW := gaps.side(dpadD.Size.X, holdD.Size.X), gaps.side(faceD.Size.X, nextD.Size.X)
+			// What hangs under the playfield, centered on it, may spill past
+			// either side.
+			spill := max(0, (max(stripD.Size.X, padD.Size.X)-boardD.Size.X+1)/2)
+			boardX, right := evenSides(max(leftW, spill), max(rightW, spill), boardD.Size.X, gtx.Constraints.Max.X)
+			width := boardX + boardD.Size.X + right
+			dpadX, faceX := boardX-leftW, boardX+boardD.Size.X+rightW-faceD.Size.X
 			// A handheld's controls belong at the screen's own edges, where
 			// the hands holding it are — not huddled against a playfield
 			// that, in a phone's landscape, is a fifth of its width. On the
-			// compact screen the flanking columns take the slot's far edges
-			// and the playfield sits dead centre between them; the room that
-			// opens up on either side of it is all swipe surface.
+			// compact screen the pads take the slot's far edges and the
+			// playfield, its wells beside it, sits dead centre between them;
+			// the room that opens up on either side is all swipe surface.
 			if flank && a.form.compact {
-				if room := slot.X - gtx.Dp(4); room > rightX+rightW {
-					if bx := (room - boardD.Size.X) / 2; bx-gap >= leftW && room-bx-boardD.Size.X-gap >= rightW {
-						boardX, rightX = bx, room-rightW
-					}
+				room := slot.X - gtx.Dp(4)
+				room -= (room - boardD.Size.X) & 1 // the same margin either side, to the pixel
+				if bx := (room - boardD.Size.X) / 2; room > width && bx >= max(leftW, rightW, spill) {
+					boardX, width = bx, room
+					dpadX, faceX = 0, room-faceD.Size.X
 				}
 			}
+			holdX, nextX := boardX-gaps.well-holdD.Size.X, boardX+boardD.Size.X+gaps.well
 			low := a.padsAtBottom()
-			dpadY := padTop(boardD.Size.Y, holdD.Size.Y, vgap, dpadD.Size.Y, low)
-			faceY := padTop(boardD.Size.Y, nextD.Size.Y, vgap, faceD.Size.Y, low)
-			leftBottom, rightBottom := holdD.Size.Y, nextD.Size.Y
-			if flank {
-				leftBottom, rightBottom = max(leftBottom, dpadY+dpadD.Size.Y), max(rightBottom, faceY+faceD.Size.Y)
-			}
+			holdY, nextY := midTop(boardD.Size.Y, holdD.Size.Y), midTop(boardD.Size.Y, nextH)
+			dpadY, faceY := padTop(boardD.Size.Y, dpadD.Size.Y, low), padTop(boardD.Size.Y, faceD.Size.Y, low)
 			stripX := boardX + boardD.Size.X/2 - stripD.Size.X/2
-			stripBase := boardD.Size.Y
-			if stripX < leftX+leftW {
-				stripBase = max(stripBase, leftBottom)
-			}
-			if stripX+stripD.Size.X > rightX {
-				stripBase = max(stripBase, rightBottom)
+			stripBase, bottom := boardD.Size.Y, boardD.Size.Y
+			for _, p := range []struct{ x, y, w, h int }{
+				{dpadX, dpadY, dpadD.Size.X, dpadD.Size.Y},
+				{holdX, holdY, holdD.Size.X, holdD.Size.Y},
+				{nextX, nextY, nextD.Size.X, nextH},
+				{faceX, faceY, faceD.Size.X, faceD.Size.Y},
+			} {
+				if p.w == 0 {
+					continue
+				}
+				bottom = max(bottom, p.y+p.h)
+				if stripX < p.x+p.w && p.x < stripX+stripD.Size.X {
+					stripBase = max(stripBase, p.y+p.h)
+				}
 			}
 			stripY := stripBase + gtx.Dp(10)
-			bottom := max(boardD.Size.Y, leftBottom, rightBottom)
 			if player {
 				bottom = max(bottom, stripY+stripD.Size.Y)
 			}
@@ -1519,18 +1507,17 @@ func (a *App) gameBoardArea(gtx C, eng *engine.Engine, view gameView, mode engin
 			if padD.Size.Y > 0 {
 				bottom = padY + padD.Size.Y
 			}
-			shift := max(0, -stripX, -padX)
-			size := image.Pt(max(rightX+rightW, stripX+stripD.Size.X, padX+padD.Size.X)+shift, bottom)
+			size := image.Pt(width, bottom)
 			place := func(x, y int, c op.CallOp) {
-				defer op.Offset(image.Pt(x+shift, y)).Push(gtx.Ops).Pop()
+				defer op.Offset(image.Pt(x, y)).Push(gtx.Ops).Pop()
 				c.Add(gtx.Ops)
 			}
 			// The touch-gesture surface, registered FIRST so everything
 			// placed after it — the pad's buttons, the HOLD box — is over it
 			// and wins its own presses. It runs the whole width the board
-			// column was given, right across the ground the side columns
-			// stand on: the wells only occupy the top of those columns, and
-			// what is under and between them is room a thumb can use. The
+			// column was given, right across the ground the wells and the pads
+			// stand on: they only occupy the middle of it, and what is over,
+			// under and between them is room a thumb can use. The
 			// widgets there keep their own taps by being drawn after (the
 			// HOLD box holds when tapped, every pad button fires); the dead
 			// space around them drives the piece. The room is taken
@@ -1538,7 +1525,7 @@ func (a *App) gameBoardArea(gtx C, eng *engine.Engine, view gameView, mode engin
 			// rotates by which half of the surface it lands in, and that
 			// split has to fall down the playfield's middle. On a phone this
 			// roughly triples what a thumb can swipe on.
-			bx0, bx1 := shift+boardX, shift+boardX+boardD.Size.X
+			bx0, bx1 := boardX, boardX+boardD.Size.X
 			lo, hi := 0, size.X
 			if slack := (slot.X - size.X) / 2; slack > 0 {
 				lo, hi = -slack, hi+slack
@@ -1549,11 +1536,11 @@ func (a *App) gameBoardArea(gtx C, eng *engine.Engine, view gameView, mode engin
 				fieldBot = padY // never over the pad under the board
 			}
 			a.gestureSurface(gtx, image.Rect(bx0-ext, 0, bx1+ext, max(fieldBot, boardD.Size.Y)), cell)
-			place(leftX+(leftW-holdD.Size.X)/2, 0, holdCall)
-			place(leftX+(leftW-dpadD.Size.X)/2, dpadY, dpadCall)
+			place(holdX, holdY, holdCall)
+			place(dpadX, dpadY, dpadCall)
 			place(boardX, 0, boardCall)
-			place(rightX+(rightW-nextD.Size.X)/2, 0, nextCall)
-			place(rightX+(rightW-faceD.Size.X)/2, faceY, faceCall)
+			place(nextX, nextY, nextCall)
+			place(faceX, faceY, faceCall)
 			place(stripX, stripY, stripCall)
 			place(padX, padY, padCall)
 			return D{Size: size}

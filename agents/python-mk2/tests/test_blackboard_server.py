@@ -1,5 +1,4 @@
-"""Two agents on one stream and one blackboard, against a live JetStream
-server."""
+"""Two agents on one stream and one blackboard, on a live server."""
 
 import asyncio
 import time
@@ -14,8 +13,8 @@ pytestmark = needs_server
 
 
 async def test_claims_are_seen_in_revision_order():
-    """Two agents' claims reach both in the bucket's revision order, each
-    agent's own echo included; a claim's TTL takes it off both."""
+    """Both see both claims in revision order, their own echo included, until a claim's
+    TTL takes it off."""
     async with ServerEnv() as env:
         g = await env.shared_test_game(MODE_COOPERATIVE, 0, 2)
         h = env.shared_test_peer(g, 1)
@@ -31,7 +30,6 @@ async def test_claims_are_seen_in_revision_order():
                 a, b = x.claims[0], x.claims[1]
             assert (a.rev, b.rev, a.col, b.col, a.agent, b.agent) == (rev_a, rev_b, 3, 8, "me", "peer1")
             assert a.seat == 0 and b.seat == 1 and a.eta_ms == 100 and a.phase == "planned"
-        # A claim with a short TTL vanishes from both within a few seconds.
         await jsx.kv_put_ttl(env.nc, bucket, h.coord.key, test_claim(h, 9).to_bytes(), 1)
         deadline = time.monotonic() + 10.0
         while True:
@@ -43,6 +41,6 @@ async def test_claims_are_seen_in_revision_order():
                 break
             assert time.monotonic() < deadline, "the expired claim never left the board"
             await asyncio.sleep(0.2)
-        # The other seat's claim (TTL not yet run out) is still there.
+        # The other seat's has not run out.
         async with g.mu:
             assert 0 in g.claims

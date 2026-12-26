@@ -8,7 +8,7 @@ import (
 // coordTestGame is a crew's board of two seats, coordinated, with no server.
 func coordTestGame() *Game {
 	g := pathTestGame()
-	g.coord = &coordinator{board: "crew", key: "g.crew.0", watch: "g.crew.*"}
+	g.coord = &coordinator{key: "g.crew.0", watch: "g.crew.*"}
 	return g
 }
 
@@ -28,15 +28,11 @@ func planned(seat, piece, typ, rot, col int, rev uint64) claim {
 	return claim{V: claimVersion, Seat: seat, Piece: piece, Type: typ, Rot: rot, Col: col, Phase: phasePlanned, ETAms: 150, rev: rev}
 }
 
-// The projection: a planned claim lands where its column and orientation
-// drop on the board as it stands, a locked claim's cells count once the
-// board lacks them, an older piece's claim is nothing, and a silent
-// teammate's piece is dropped straight down with a second's penalty.
+// What the teammates' claims and pieces put on the projection.
 func TestBuildProjection(t *testing.T) {
 	g := coordTestGame()
 	fillRow(g, 23, 5, 6, 7, 8)
-	// Seat 1 claims an I flat in the gap: its own cells say row 20 (a
-	// collapse ago); the projection re-drops it to row 23.
+	// Seat 1 claims an I flat in the gap, its cells a collapse old.
 	c := planned(1, 4, 0, 0, 5, 10)
 	c.Cells = [4][2]int{{20, 5}, {20, 6}, {20, 7}, {20, 8}}
 	g.claims[1] = c
@@ -56,13 +52,12 @@ func TestBuildProjection(t *testing.T) {
 	if gr.at(23, 5) != 0 || len(proj.claimed) != 0 {
 		t.Errorf("an older piece's claim was projected: %v", proj.claimed)
 	}
-	// …and with no claim for it, the T at (2,7) is a silent teammate's:
-	// its straight drop is a soft nudge — on the map, not in the grid.
+	// With no claim for it, a teammate's piece is a soft nudge, not in the
+	// grid.
 	delete(g.claims, 1)
 	stack := g.toGridProjected()
 	gr, proj = g.buildProjection()
-	ghost := pieceCells(2, 0, stack.dropRow(2, 0, 2, 7), 7)
-	for _, x := range ghost {
+	for _, x := range stack.drop(active{2, 0, 2, 7}).cells() {
 		if gr.at(x.r, x.c) != 0 || proj.soft[x] != 1 {
 			t.Errorf("ghost cell %v: grid %d, soft for %d", x, gr.at(x.r, x.c), proj.soft[x])
 		}
@@ -70,11 +65,7 @@ func TestBuildProjection(t *testing.T) {
 	if len(proj.claimed) != 0 || len(proj.soft) != 4 {
 		t.Errorf("ghost: claimed %v, soft %v", proj.claimed, proj.soft)
 	}
-	// A locked claim adds nothing — its cells reach the board off the game
-	// stream — and marks the seat heard from: no ghost for its piece, and
-	// nothing "rests on a claim" by resting where it locked (a claimed
-	// stamp with no owner once read as seat 0's, and seat 0 waited on
-	// itself).
+	// A locked claim adds nothing, and marks the seat heard from.
 	lc := planned(1, 4, 0, 0, 5, 11)
 	lc.Phase = phaseLocked
 	lc.Cells = [4][2]int{{23, 5}, {23, 6}, {23, 7}, {23, 8}}
@@ -95,26 +86,22 @@ func TestBuildProjection(t *testing.T) {
 	if deps := g.mergeDeps(placement{waitOn: []int{0, 1}}, proj, nil); len(deps) != 1 || deps[0].seat != 1 {
 		t.Errorf("deps %+v: our own seat must never be one", deps)
 	}
-	for col := 5; col <= 8; col++ {
-		g.locked[cell{23, col}] = wireCell{O: true, T: 0, Pi: 1}
-	}
-	gr, _ = g.buildProjection()
 	if gr.at(23, 5) != 1 {
 		t.Errorf("landed locked claim re-stamped: %d", gr.at(23, 5))
 	}
 }
 
-// classify: an earlier landing meeting ours is an overlap; one that holds
-// ours up, or that ours would displace, is a dependency; a claim made
-// after ours, a locked one, and an old one are none.
+// An earlier landing meeting ours is an overlap; one that holds ours up, or
+// that ours would displace, a dependency; a later, a locked and an old claim
+// are none.
 func TestClassify(t *testing.T) {
 	g := coordTestGame()
 	fillRow(g, 23, 5, 6, 7, 8)
 	me := active{0, 0, spawnRow, g.spawnC}
 	stack := g.toGridProjected()
 	landing := func(orient, col int) placement {
-		dr := stack.dropRow(0, orient, spawnRow, col)
-		return placement{orient: orient, col: col, dropRow: dr, dest: pieceCells(0, orient, dr, col)}
+		p := stack.drop(active{0, orient, spawnRow, col})
+		return placement{orient: orient, col: col, dropRow: p.row, dest: p.cells()}
 	}
 	gap := landing(0, 5)
 	onTop := gap
@@ -133,17 +120,16 @@ func TestClassify(t *testing.T) {
 	if kind, deps, _ := g.classify(me, aside, 20); kind != noConflict || len(deps) != 0 {
 		t.Errorf("beside their landing: %v %+v, want no conflict", kind, deps)
 	}
-	// Interference: our landing would change where theirs lands — a T
-	// pointing down, resting on column 4 with an arm over column 5 above
-	// the gap, would stop their flat I short of it.
+	// A T on column 4 with an arm over column 5 would stop their flat I short
+	// of the gap.
 	meT := active{2, 0, spawnRow, g.spawnC}
-	dr := stack.dropRow(2, 2, spawnRow, 3)
-	overhang := placement{orient: 2, col: 3, dropRow: dr, dest: pieceCells(2, 2, dr, 3)}
+	arm := stack.drop(active{2, 2, spawnRow, 3})
+	overhang := placement{orient: 2, col: 3, dropRow: arm.row, dest: arm.cells()}
 	if kind, deps, _ := g.classify(meT, overhang, 20); kind != conflictDependency || len(deps) != 1 {
 		t.Errorf("displacing their landing: %v %+v (dest %v), want a dependency", kind, deps, overhang.dest)
 	}
-	// A claim made after ours yields to us; a locked one is a board fact;
-	// an old one (their board shows another type) is nothing.
+	// A later claim yields to us; a locked one is a board fact; an old one
+	// nothing.
 	if kind, _, _ := g.classify(me, gap, 5); kind != noConflict {
 		t.Errorf("a later claim: %v, want no conflict", kind)
 	}
@@ -159,9 +145,7 @@ func TestClassify(t *testing.T) {
 	if kind, _, _ := g.classify(me, gap, 20); kind != noConflict {
 		t.Errorf("an old claim: %v, want no conflict", kind)
 	}
-	// A LOCKED claim is no claim here, whatever its revision: its cells
-	// reach the board off the game stream, and checkPlan finds a landing
-	// they have taken.
+	// Whatever its revision: planStale finds a landing a lock has taken.
 	delete(g.othersPiece, 1)
 	late := locked
 	late.rev = 25
@@ -178,37 +162,34 @@ func TestClassify(t *testing.T) {
 	}
 }
 
-// The plan on the live board: stale once the stack has taken a landing
-// cell or nothing holds the landing up (a collapse), a wait while an
-// earlier claim will.
-func TestCheckPlanAfterACollapse(t *testing.T) {
+// Stale once the stack has taken the landing or nothing holds it up, a wait
+// while an earlier claim will.
+func TestPlanStaleAfterACollapse(t *testing.T) {
 	g := coordTestGame()
 	fillRow(g, 23)
 	pl := placement{orient: 0, col: 5, dropRow: 21, dest: pieceCells(0, 0, 21, 5)} // an I flat on the bottom row
-	if st := g.checkPlan(pl); st != planOK {
-		t.Fatalf("resting on the stack: %v, want ok", st)
+	if g.planStale(pl) {
+		t.Fatal("stale while it rests on the stack")
 	}
 	for c := 0; c < g.w; c++ {
 		delete(g.locked, cell{22, c})
 		delete(g.locked, cell{23, c})
 	}
-	if st := g.checkPlan(pl); st != planStale {
-		t.Errorf("the rows under it gone: %v, want stale", st)
+	if !g.planStale(pl) {
+		t.Error("not stale with the rows under it gone")
 	}
 	g.deps = []depWait{{seat: 1, piece: 3, rev: 10, cells: cellsOf(pieceCells(0, 0, 22, 5))}}
 	g.claims[1] = planned(1, 3, 0, 0, 5, 10)
-	if st := g.checkPlan(pl); st != planWaitDep {
-		t.Errorf("an earlier claim will hold it up: %v, want a wait", st)
+	if g.planStale(pl) {
+		t.Error("stale though an earlier claim will hold it up")
 	}
 	g.locked[cell{22, 5}] = wireCell{O: true, T: 1}
-	if st := g.checkPlan(pl); st != planStale {
-		t.Errorf("a landing cell taken: %v, want stale", st)
+	if !g.planStale(pl) {
+		t.Error("not stale with a landing cell taken")
 	}
 }
 
-// A wait ends on a newer claim of the seat's (their lock or re-plan), on
-// no claim at all, on the landing settling — a silent teammate's once
-// their piece has left the spot it was dropped from.
+// What ends a wait on a teammate's claim, and its timeout.
 func TestDepResolved(t *testing.T) {
 	g := coordTestGame()
 	fillRow(g, 23, 5, 6, 7, 8)
@@ -217,8 +198,8 @@ func TestDepResolved(t *testing.T) {
 	if g.depResolved(&d) {
 		t.Error("resolved while their claim stands")
 	}
-	// A newer claim of theirs for the SAME landing keeps the wait, under
-	// the new revision; one for another landing ends it.
+	// A newer claim for the SAME landing keeps the wait; one for another ends
+	// it.
 	g.claims[1] = planned(1, 3, 0, 0, 5, 12)
 	if g.depResolved(&d) || d.rev != 12 {
 		t.Errorf("a re-plan to the same landing ended the wait (rev now %d)", d.rev)
@@ -243,9 +224,8 @@ func TestDepResolved(t *testing.T) {
 	if g.depsPending() {
 		t.Error("deps pending with their claim gone")
 	}
-	// The wait's account: it times out after twice the claim's estimate
-	// (within depWaitMin and depWaitTimeout), and the claim waited on is
-	// then ignored by the re-plan.
+	// The wait times out after twice the claim's estimate, and the re-plan
+	// ignores that claim.
 	g.claims[1] = claim{V: claimVersion, Seat: 1, Piece: 3, Type: 0, Rot: 0, Col: 5, Phase: phasePlanned, ETAms: 400, rev: 20}
 	g.deps = []depWait{{seat: 1, piece: 3, rev: 20, cells: cellsOf(pieceCells(0, 0, 22, 5))}}
 	for _, x := range g.deps[0].cells {
@@ -272,9 +252,8 @@ func TestDepResolved(t *testing.T) {
 	}
 }
 
-// The placement penalties: a wait in proportion to the claim's time, the
-// walk per column, every imminent spawn box crossed; and the seats a
-// placement rests on or completes a row with.
+// The placement penalties, and the seats a placement rests on or completes a
+// row with.
 func TestPenaltyAndSupportSeats(t *testing.T) {
 	g := coordTestGame()
 	fillRow(g, 23, 5, 6, 7, 8)
@@ -324,8 +303,7 @@ func abs(x int) int {
 	return x
 }
 
-// The teammates' spawn boxes among the seats present, on a crew's board of
-// two and of three, at the default step (shoulder to shoulder).
+// The spawn boxes of the seats present, shoulder to shoulder.
 func TestTeammateBoxes(t *testing.T) {
 	g := coordTestGame()
 	boxes := g.teammateBoxes()
@@ -351,10 +329,8 @@ func TestTeammateBoxes(t *testing.T) {
 // cellsOf is a piece's cells as a slice.
 func cellsOf(cs [4]cell) []cell { return cs[:] }
 
-// A piece waiting on a claim keeps out of the columns that claim's landing
-// falls through: it steps aside to the nearest clear spot, and stays put
-// when it is clear already. The projection never stamps a claim over the
-// piece's own cells.
+// A piece waiting on a claim steps out of its landing's columns, and the
+// projection never stamps a claim over the piece's own cells.
 func TestDepAsideAndOwnCellsStayClear(t *testing.T) {
 	g := coordTestGame()
 	fillRow(g, 23, 5, 6, 7, 8)
@@ -383,7 +359,6 @@ func TestDepAsideAndOwnCellsStayClear(t *testing.T) {
 	if _, moved := g.depAside(*g.piece); moved {
 		t.Error("moved a piece already clear of the columns")
 	}
-	// Our own cells: a claim landing where we stand leaves the grid empty there.
 	g.piece = &active{0, 0, 22, 5} // sitting in the gap ourselves
 	gr, proj := g.buildProjection()
 	for _, c := range pieceCells(0, 0, 22, 5) {

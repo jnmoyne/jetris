@@ -9,7 +9,6 @@ import (
 	"jetris/internal/game"
 )
 
-// stripBoards builds n empty boards of the given shape for the strip.
 func stripBoards(n, rows, cols int) []labeledBoard {
 	out := make([]labeledBoard, n)
 	for i := range out {
@@ -22,12 +21,8 @@ func stripBoards(n, rows, cols int) []labeledBoard {
 	return out
 }
 
-// The replay screen and the archive viewer draw their boards through
-// boardsStrip, and the boards they are handed are whatever height the game
-// was PLAYED at — 20 rows today, more for a game archived before every board
-// became config.VisibleRows tall. Whichever it is, the strip has to fit the
-// room it is given rather than stand at a fixed cell size and run off the
-// bottom of the screen.
+// Boards of any height fit the room they are given: an old archive's are taller
+// than config.VisibleRows.
 func TestBoardsStripFitsItsBoards(t *testing.T) {
 	a := newTestApp()
 	for _, rows := range []int{20, 26, 30} {
@@ -43,10 +38,7 @@ func TestBoardsStripFitsItsBoards(t *testing.T) {
 	}
 }
 
-// A shorter board is drawn bigger than a taller one in the same window: the
-// cell answers to the rows in hand, which is what "fits" means here. The
-// window is short enough that the height, not the cell's own maximum, is what
-// settles it.
+// A shorter board gets the bigger cell where the height settles it.
 func TestBoardsStripCellFollowsTheRows(t *testing.T) {
 	a := newTestApp()
 	gtx := looseCtx(1000, 400)
@@ -57,10 +49,7 @@ func TestBoardsStripCellFollowsTheRows(t *testing.T) {
 	}
 }
 
-// The strip's boards take the room a bigger window opens up, the way the
-// game screen's playfield does (boardCellMaxDp is the one cap): a replay or
-// an archived board watched on a 2560×1440 or a 4K window is drawn larger
-// than on the default one, past the 16 dp cell the strip used to stop at.
+// A bigger window draws the boards bigger, up to boardCellMaxDp.
 func TestBoardsStripGrowsWithTheWindow(t *testing.T) {
 	a := newTestApp()
 	last := 0
@@ -75,8 +64,8 @@ func TestBoardsStripGrowsWithTheWindow(t *testing.T) {
 		}
 		last = d.Size.Y
 	}
-	// Two 10-wide boards at the old 16 dp cap are 2×(16×82/8 + 16) px
-	// across; a 2560×1440 window draws them well past that.
+	// A 10-wide board at a 16 dp cell is 16×82/8 px across, with 16 px of
+	// margin.
 	gtx := looseCtx(2560, 1440)
 	d := a.boardsStrip(gtx, new(widget.List), stripBoards(2, 20, 10))
 	if old := 2 * (16*82/8 + 16); d.Size.X <= old {

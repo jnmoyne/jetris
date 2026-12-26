@@ -7,13 +7,11 @@ import (
 	"time"
 )
 
-// A crewmate's piece idle for idlePieceVacateAfter is vacated — one CAS
-// batch at its cells' last-seen sequences — and gone from the board and
-// from our view.
+// A crewmate's idle piece is vacated from the board and from our view.
 func TestSweepVacatesIdlePeerPiece(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	g := sharedTestGame(t, ctx, modeCooperative, 0, 2)
+	g := sharedTestGame(t, ctx, modeCooperative)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	theirs := active{4, 1, 10, 8}
@@ -33,7 +31,7 @@ func TestSweepVacatesIdlePeerPiece(t *testing.T) {
 		t.Fatal("the vacate did not land")
 	}
 	snap := streamCells(t, ctx, g)
-	for _, c := range pieceCells(theirs.pt, theirs.orient, theirs.row, theirs.col) {
+	for _, c := range theirs.cells() {
 		if m := snap[c]; m.wc.A || m.wc.O {
 			t.Errorf("cell %v still on the stream: %+v", c, m.wc)
 		}
@@ -43,12 +41,11 @@ func TestSweepVacatesIdlePeerPiece(t *testing.T) {
 	}
 }
 
-// A piece whose owner moved it since we grouped it fails the vacate's CAS:
-// nothing is vacated, and the loss resyncs our view to the stream's.
+// A piece whose owner moved it since we grouped it fails the vacate's CAS.
 func TestSweepSkipsAPieceThatMoved(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	g := sharedTestGame(t, ctx, modeCooperative, 0, 2)
+	g := sharedTestGame(t, ctx, modeCooperative)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	theirs := active{4, 1, 10, 8}
@@ -58,8 +55,8 @@ func TestSweepSkipsAPieceThatMoved(t *testing.T) {
 		g.peerCells[at] = pc
 	}
 	group := g.staleGroups(time.Now())[0]
-	cs := pieceCells(theirs.pt, theirs.orient, theirs.row, theirs.col)
-	moved := active{theirs.pt, theirs.orient, theirs.row + 1, theirs.col}
+	cs := theirs.cells()
+	moved := theirs.at(theirs.row + 1)
 	newSeq := publishCell(t, ctx, g, cs[0], &wireCell{T: moved.pt, A: true, R: moved.orient, Ar: moved.row, Ac: moved.col, Pi: 1})
 	if g.vacateForeignCells(ctx, group.cells) {
 		t.Fatal("vacated a piece that moved")
@@ -75,12 +72,11 @@ func TestSweepSkipsAPieceThatMoved(t *testing.T) {
 	}
 }
 
-// A piece parked on our spawn box, unmoved at the same sequences for
-// spawnBlockedVacateAfter, is vacated whole, and the spawn goes through.
+// A piece parked on our spawn box is vacated whole, and the spawn goes through.
 func TestSpawnBlockerVacatedAfterThreeSeconds(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	g := sharedTestGame(t, ctx, modeCooperative, 0, 2)
+	g := sharedTestGame(t, ctx, modeCooperative)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	cs := g.spawnCells()
@@ -114,12 +110,11 @@ func TestSpawnBlockerVacatedAfterThreeSeconds(t *testing.T) {
 	assertConverged(t, ctx, g)
 }
 
-// On a team's board the vacate takes the txn gate, so a racing transform
-// can never resurrect the piece from a stale snapshot.
+// On a team's board the vacate takes the txn gate.
 func TestTeamVacateIsGated(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	g := sharedTestGame(t, ctx, modeTeams, 0, 2)
+	g := sharedTestGame(t, ctx, modeTeams)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	theirs := active{4, 1, 10, 8}
@@ -142,7 +137,7 @@ func TestTeamVacateIsGated(t *testing.T) {
 		t.Errorf("txn register: %+v at %d (local %d)", reg, raw.Sequence, g.txnSeq)
 	}
 	snap := streamCells(t, ctx, g)
-	for _, c := range pieceCells(theirs.pt, theirs.orient, theirs.row, theirs.col) {
+	for _, c := range theirs.cells() {
 		if m := snap[c]; m.wc.A || m.wc.O {
 			t.Errorf("cell %v still on the stream: %+v", c, m.wc)
 		}

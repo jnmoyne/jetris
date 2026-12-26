@@ -14,38 +14,21 @@ import (
 	"jetris/internal/engine"
 	"jetris/internal/lobby"
 	natspkg "jetris/internal/nats"
-	"jetris/internal/testutil"
 )
 
-// ArchiveAndCleanup against a real server: the history record goes out
-// within moments of the finish — with the rival's final score recovered from
-// its game_over event (the drain completes on the first delivery that reports
-// nothing pending) — while the game stream and listing survive until the
-// streamDeleteGrace has passed, and the replay marker follows the record.
+// The record goes out right away, with the rival's results drained from their
+// game over; the replay follows, and the stream and listing outlive the
+// finish by streamDeleteGrace.
 func TestArchiveAndCleanupRecordFirstThenGrace(t *testing.T) {
-	url, _ := testutil.StartServer(t)
-	nc, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := setupJS(t)
 	ctx := context.Background()
-	if err := natspkg.EnsureArchiveStream(ctx, js); err != nil {
-		t.Fatal(err)
-	}
 	kv, err := natspkg.EnsureLobbyKV(ctx, js)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// A finished two-player competitive game: meta, the rival's game_over on
-	// its per-kind subject, and a couple of cells for the board picture.
 	const gameID = "archive-flow"
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := natspkg.CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
@@ -67,10 +50,9 @@ func TestArchiveAndCleanupRecordFirstThenGrace(t *testing.T) {
 	}
 	eng := engine.New(js, gameID, "me", "rival", config.ModeCompetitive, engine.ModePlayer, 0, 0, 0)
 
-	// Timestamp the record's arrival the way a lobby would see it.
 	recordAt := make(chan time.Time, 1)
 	var record config.ArchiveRecord
-	sub, err := nc.Subscribe(config.ArchiveSubject, func(m *nats.Msg) {
+	sub, err := js.Conn().Subscribe(config.ArchiveSubject, func(m *nats.Msg) {
 		_ = json.Unmarshal(m.Data, &record)
 		select {
 		case recordAt <- time.Now():
@@ -98,9 +80,8 @@ func TestArchiveAndCleanupRecordFirstThenGrace(t *testing.T) {
 	if d := at.Sub(start); d > 2*time.Second {
 		t.Errorf("record took %v — it must not wait for the grace period", d)
 	}
-	// The record carries the rival's drained result. (Verdicts come from the
-	// archiving engine's live elimination record, which this never-started
-	// engine never built — so only the drained figures are asserted here.)
+	// The verdict is not checked: this engine never started, so it saw
+	// nothing.
 	scores := map[string]config.PlayerResult{}
 	for _, p := range record.Players {
 		scores[p.PlayerID] = p
@@ -111,11 +92,8 @@ func TestArchiveAndCleanupRecordFirstThenGrace(t *testing.T) {
 	if _, ok := scores["me"]; !ok {
 		t.Error("the archiver itself must be in the record")
 	}
-	// The record carries every player's stats tally (version 4): the rival
-	// played from the start to their game_over as the stream stamped it —
-	// about the minute the meta says the game had run — the archiver to the
-	// finish; this never-started engine folded no clears, so the tallies
-	// are otherwise empty.
+	// The rival played until their game over, the archiver until the
+	// finish.
 	if record.Version != config.ArchiveRecordVersion || !record.HasStats() {
 		t.Errorf("record version = %d, want %d with stats", record.Version, config.ArchiveRecordVersion)
 	}
@@ -135,15 +113,13 @@ func TestArchiveAndCleanupRecordFirstThenGrace(t *testing.T) {
 	if len(record.Boards) != 2 {
 		t.Errorf("record has %d boards, want 2 (one per competitive player)", len(record.Boards))
 	}
-	// The record says how tall the boards were — a competitive board is the
-	// standard one — and carries the game's length and scoring (absent here).
+	// The board height is recorded; settings the meta never had are not.
 	if record.BoardRows != config.StandardHeight || record.BoardHeight() != config.StandardHeight {
 		t.Errorf("record board_rows = %d, want %d", record.BoardRows, config.StandardHeight)
 	}
 	if record.ExtraRows != 0 || record.LineGoal != 0 || record.Scoring != config.ScoringShared {
 		t.Errorf("record carries settings the meta never had: %+v", record)
 	}
-	// At record time the game is still fully there for every other peer.
 	if _, err := js.Stream(ctx, config.GameStream(gameID)); err != nil {
 		t.Errorf("game stream already gone when the record was published: %v", err)
 	}
@@ -151,22 +127,14 @@ func TestArchiveAndCleanupRecordFirstThenGrace(t *testing.T) {
 		t.Errorf("lobby listing already gone when the record was published: %v", err)
 	}
 
-	// The replay copy follows the record (every finished game is "recent").
 	deadline := time.Now().Add(3 * time.Second)
-	for {
-		if _, _, err := natspkg.GetReplayMarker(ctx, js, gameID); err == nil {
-			break
-		} else if !errors.Is(err, jetstream.ErrMsgNotFound) && !errors.Is(err, jetstream.ErrStreamNotFound) {
-			t.Fatal(err)
-		}
+	for !hasReplay(t, js, gameID) {
 		if time.Now().After(deadline) {
 			t.Fatal("replay marker never appeared")
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	// Teardown only after the grace: the stream and listing vanish no sooner
-	// than streamDeleteGrace after the finish.
 	select {
 	case <-done:
 	case <-time.After(streamDeleteGrace + 5*time.Second):
@@ -183,34 +151,18 @@ func TestArchiveAndCleanupRecordFirstThenGrace(t *testing.T) {
 	}
 }
 
-// A board scored per seat archives its verdict: the top scorer wins, every
-// seat carries its own totals — a survivor's from the line_clear events the
-// archiving engine folded — and the record carries the scoring and no
-// shared total, so it ranks in its own bucket.
+// A board scored per seat archives a winner and each seat's own totals, and
+// no shared total.
 func TestArchiveIndividualWinner(t *testing.T) {
-	url, _ := testutil.StartServer(t)
-	nc, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	js := setupJS(t)
 	ctx := context.Background()
-	if err := natspkg.EnsureArchiveStream(ctx, js); err != nil {
-		t.Fatal(err)
-	}
 	kv, err := natspkg.EnsureLobbyKV(ctx, js)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// A two-seat board scored per seat, in progress: the rival announced
-	// 500 points, then topped out with them; we never announced a thing.
 	const gameID = "archive-individual"
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := natspkg.CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
@@ -233,8 +185,7 @@ func TestArchiveIndividualWinner(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Our engine lives through it: it folds the rival's events and decides
-	// the verdict from them.
+	// This engine sees the rival's events and decides the game from them.
 	eng := engine.New(js, gameID, "me", "", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
 	if err := eng.Start(); err != nil {
 		t.Fatal(err)
@@ -253,7 +204,7 @@ func TestArchiveIndividualWinner(t *testing.T) {
 
 	var record config.ArchiveRecord
 	got := make(chan struct{}, 1)
-	sub, err := nc.Subscribe(config.ArchiveSubject, func(m *nats.Msg) {
+	sub, err := js.Conn().Subscribe(config.ArchiveSubject, func(m *nats.Msg) {
 		_ = json.Unmarshal(m.Data, &record)
 		select {
 		case got <- struct{}{}:
@@ -264,7 +215,6 @@ func TestArchiveIndividualWinner(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = sub.Unsubscribe() }()
-	// The finish the topper would have made.
 	meta.Status, meta.FinishedAt = config.GameStatusFinished, now
 	metaData, _ = json.Marshal(meta)
 	if _, err := js.Publish(ctx, config.MetaSubject(gameID), metaData); err != nil {

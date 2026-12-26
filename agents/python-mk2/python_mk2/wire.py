@@ -1,27 +1,26 @@
 """Wire types and helpers (jetris-agent-guide.md §4).
 
-Everything on the wire is JSON. The lobby listing and the game meta are
-read-modify-written as plain dicts, so unknown fields survive a CAS rewrite
-untouched (and Python ints keep the 64-bit seed's exact digits).
+The lobby listing and the game meta are read-modify-written as plain dicts, so
+unknown fields survive a CAS rewrite.
 """
 
 import json
 import logging
-import re
 import secrets
 from datetime import datetime, timezone
 from typing import NamedTuple
+
+from .scoring import SPIN_FULL, SPIN_MINI, SPIN_NONE, ClearInfo
 
 log = logging.getLogger("python-mk2")
 
 
 def dumps(v):
-    """Compact JSON bytes, as every other peer writes it."""
     return json.dumps(v, separators=(",", ":"), ensure_ascii=False).encode()
 
 
 def to_obj(b):
-    """Decode a JSON object; anything else (empty, malformed) is {}."""
+    """Decode a JSON object; anything else is {}."""
     if not b:
         return {}
     try:
@@ -47,100 +46,85 @@ def o_bool(o, k):
     return o.get(k) is True
 
 
+def int_field(o, k):
+    """An integer field, 0 when absent or null; anything else raises TypeError."""
+    v = o.get(k)
+    if v is None:
+        return 0
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise TypeError(f"{k}: not an integer")
+    return v
+
+
 def now_rfc():
-    """The current time as every peer stamps it: RFC 3339, UTC."""
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def parse_rfc(s):
-    """Parse an RFC 3339 timestamp (the fraction may be 9 digits). None when
-    it does not parse."""
-    if not isinstance(s, str) or not s:
-        return None
-    s = re.sub(r"(\.\d{6})\d+", r"\1", s)
-    if s.endswith(("Z", "z")):
-        s = s[:-1] + "+00:00"
+    """Parse an RFC 3339 timestamp, or None."""
     try:
         t = datetime.fromisoformat(s)
-    except ValueError:
+    except (TypeError, ValueError):
         return None
-    if t.tzinfo is None:
-        t = t.replace(tzinfo=timezone.utc)
-    return t
-
-
-# ---- roster seats -----------------------------------------------------------
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
 
 def player_summary(player_id, name, seat=0, team=0, team_slot=0, ready=False, agent=False):
-    """One roster seat in a KV game listing / roster announcement."""
+    """One roster seat, as listings and roster announcements carry it."""
     return {"player_id": player_id, "name": name, "ready": ready, "seat": seat,
             "team": team, "team_slot": team_slot, "agent": agent}
 
 
 def _summary(p):
     """A decoded roster seat with every field present and typed."""
-    if not isinstance(p, dict):
-        p = {}
-    out = dict(p)
-    out["player_id"] = o_str(p, "player_id")
-    out["name"] = o_str(p, "name")
-    out["ready"] = o_bool(p, "ready")
-    out["seat"] = o_int(p, "seat")
-    out["team"] = o_int(p, "team")
-    out["team_slot"] = o_int(p, "team_slot")
-    out["agent"] = o_bool(p, "agent")
-    return out
+    p = p if isinstance(p, dict) else {}
+    return {**p, "player_id": o_str(p, "player_id"), "name": o_str(p, "name"), "ready": o_bool(p, "ready"),
+            "seat": o_int(p, "seat"), "team": o_int(p, "team"), "team_slot": o_int(p, "team_slot"),
+            "agent": o_bool(p, "agent")}
 
 
 def normalize_seats(ps):
-    """Fill every seat in: the recorded seats when they are unique (every
-    listing written since the field), the roster positions otherwise (the
-    assignment every game used before the field)."""
-    out = [dict(p) for p in ps]
-    seen = set()
-    for p in out:
-        if p["seat"] in seen:
-            for i, q in enumerate(out):
-                q["seat"] = i
-            return out
-        seen.add(p["seat"])
-    return out
+    """Fill every seat in: the roster positions for a listing written before the
+    field, whose seats are all 0."""
+    if len({p["seat"] for p in ps}) == len(ps):
+        return ps
+    return [{**p, "seat": i} for i, p in enumerate(ps)]
 
 
 def players_of(o):
-    """A listing's players array, decoded and seat-normalized."""
     raw = o.get("players")
     if not isinstance(raw, list):
         return []
     return normalize_seats([_summary(p) for p in raw])
 
 
-# ---- playfield cells --------------------------------------------------------
-
-
 class WireCell(NamedTuple):
-    """One playfield cell payload. A zero-valued field is dropped on the wire,
-    so an empty cell marshals to "{}" (the vacate payload)."""
+    """One playfield cell. Zero-valued fields are dropped on the wire, so an
+    empty cell is "{}" (the vacate payload)."""
 
-    t: int = 0       # piece type (0 = I, dropped)
-    o: bool = False  # occupied/locked
-    a: bool = False  # active (falling)
+    t: int = 0       # piece type
+    o: bool = False  # settled
+    a: bool = False  # falling
     r: int = 0       # orientation
-    ar: int = 0      # active anchor row
-    ac: int = 0      # active anchor col
-    pi: int = 0      # owning player index
-    g: bool = False  # adversarial garbage (a solid garbage row is permanent; one raised with holes clears once they are filled)
+    ar: int = 0      # anchor row
+    ac: int = 0      # anchor col
+    pi: int = 0      # owning seat
+    g: bool = False  # garbage
 
     def to_bytes(self):
-        return dumps({k: v for k, v in zip(self._fields, self) if v})
+        return dumps({k: v for k, v in zip(self._fields, self, strict=True) if v})
 
 
 EMPTY_CELL = WireCell()
 
 
+def active_cell(p, pi):
+    """A cell of seat pi's falling piece p (a path.Active)."""
+    return WireCell(t=p.pt, a=True, r=p.orient, ar=p.row, ac=p.col, pi=pi)
+
+
 def parse_cell(b):
-    """Decode a cell payload; None when it is not a cell at all."""
+    """Decode a cell payload; None when it is not a cell."""
     if not b:
         return EMPTY_CELL
     try:
@@ -150,28 +134,15 @@ def parse_cell(b):
     if not isinstance(o, dict):
         return None
     try:
-        return WireCell(
-            t=_i(o.get("t")), o=o.get("o") is True, a=o.get("a") is True, r=_i(o.get("r")),
-            ar=_i(o.get("ar")), ac=_i(o.get("ac")), pi=_i(o.get("pi")), g=o.get("g") is True)
+        return WireCell(t=int_field(o, "t"), o=o_bool(o, "o"), a=o_bool(o, "a"), r=int_field(o, "r"),
+                        ar=int_field(o, "ar"), ac=int_field(o, "ac"), pi=int_field(o, "pi"), g=o_bool(o, "g"))
     except TypeError:
         return None
 
 
-def _i(v):
-    if v is None:
-        return 0
-    if isinstance(v, bool) or not isinstance(v, int):
-        raise TypeError("not an int")
-    return v
-
-
-# ---- events -----------------------------------------------------------------
-
-
 def parse_event(b):
-    """A per-player game event (game_over, line_clear) with every field
-    present and typed: the sender's CUMULATIVE totals, folded as deltas by
-    receivers, and the clear's names."""
+    """A game event (game_over, line_clear) with every field present and typed.
+    Its totals are the sender's CUMULATIVE ones; receivers fold the deltas."""
     o = to_obj(b)
     rows = o.get("cleared_rows")
     return {
@@ -185,34 +156,32 @@ def parse_event(b):
 
 
 def event_clear(ev):
-    """The event's clear as the scoring tables value it (a 180 spin scores as
-    a full T-spin, so it is one to the tables)."""
-    from .scoring import SPIN_FULL, SPIN_MINI, SPIN_NONE, ClearInfo
-
+    """The event's clear as the scoring tables value it: a 180 spin (3) scores as
+    a full T-spin."""
     spin = {1: SPIN_MINI, 2: SPIN_FULL, 3: SPIN_FULL}.get(ev["t_spin"], SPIN_NONE)
     return ClearInfo(lines=ev["lines_cleared"], spin=spin, back_to_back=ev["back_to_back"],
                      combo=ev["combo"], perfect=ev["perfect"])
 
 
-# ---- batches ----------------------------------------------------------------
-
-
 class CASError(Exception):
-    """A rejected CAS/gated write (wrong expected sequence): the caller
-    flashes and resynchronizes rather than treating it as a hard error."""
+    """A write refused for a wrong expected sequence: the caller resyncs."""
 
 
 class CellUpd(NamedTuple):
-    """One cell write of a batch: c None vacates; guard makes a gated batch
-    carry this cell's CAS expectation anyway (the teammate-piece guard);
-    for_txn makes the message assert the board's txn register, at the
-    sequence we hold for it, instead of its own subject (a gated lock's
-    footing, lock_piece)."""
+    """One cell write of a batch: c None vacates; for_txn asserts the board's txn
+    register instead of the cell's own sequence (a gated lock's footing)."""
 
     at: tuple
     c: object = None
-    guard: bool = False
     for_txn: bool = False
+
+
+def moved_cells(p, to, pi, stack):
+    """The updates that take seat pi's piece from p to `to` (None: off the board),
+    leaving alone what the stack takes."""
+    new = to.cells() if to is not None else ()
+    return ([CellUpd(c, active_cell(to, pi)) for c in new] +
+            [CellUpd(c) for c in p.cells() if c not in new and c not in stack])
 
 
 def category(c):
@@ -224,40 +193,20 @@ def category(c):
 
 
 def order_cells(cells):
-    """Order a batch active → locked → empty (then by row and column), in
-    place: a relocating piece never transiently vanishes on ordered
-    consumers."""
+    """Order a batch in place, active then locked then empty, so that a moving
+    piece never vanishes for ordered consumers."""
     cells.sort(key=lambda u: (category(u.c), u.at[0], u.at[1]))
 
 
 def merge_cells(cells):
-    """The batch with one update a cell: where it holds several for the same
-    cell, a cell written beats a cell vacated (of two written, the later),
-    and the guard of any of them is kept. A transform's batch is the settled
-    cells' diff followed by the falling pieces it moves with the stack, and
-    a piece moves INTO cells the batch also empties: a collapse shifts one
-    that hung just over the stack into cells the stack held, a raise lifts
-    one into the cells the piece right above it leaves. Two writes to one
-    subject in an atomic batch carry the same expected sequence, and the
-    second can never match: the batch was rejected as a CAS conflict every
-    time it was tried, by every seat that tried it, and the rows stood full
-    until the crew topped out (a single row needs a piece resting on the
-    stack for that, four rows at once only one within four rows of it).
-    Where neither write is guarded the batch commits, and the empty one,
-    ordered last, wins: a piece on the wire short of a cell."""
-    at = {}
-    out = []
+    """The batch with one update a cell, since the second write to a subject in an
+    atomic batch never meets its expected sequence: a write beats a vacate, and the
+    later write the earlier."""
+    out = {}
     for u in cells:
-        i = at.get(u.at)
-        if i is None:
-            at[u.at] = len(out)
-            out.append(u)
-            continue
-        guard = u.guard or out[i].guard
-        if u.c is not None or out[i].c is None:
-            out[i] = u
-        out[i] = out[i]._replace(guard=guard)
-    return out
+        if u.c is not None or u.at not in out:
+            out[u.at] = u
+    return list(out.values())
 
 
 def payload_bytes(c):
@@ -269,7 +218,7 @@ def garbage_payload(causer):
 
 
 def txn_payload(applied, op="", by=0, topped=None, full=False):
-    """The per-board transaction register that gates bulk transforms."""
+    """The board's txn register, which gates bulk transforms."""
     t = {"applied": applied}
     if op:
         t["op"] = op
@@ -283,8 +232,8 @@ def txn_payload(applied, op="", by=0, topped=None, full=False):
 
 
 def garbage_reg(total, by, raises=0):
-    """A board's garbage register: the rows owed in all, who caused the last
-    of them, and (survival) how many times the floor has risen."""
+    """A board's garbage register: the rows owed in all, who caused the last, and
+    (survival) how many times the floor has risen."""
     reg = {"total": total, "by": by}
     if raises:
         reg["raises"] = raises
@@ -292,5 +241,4 @@ def garbage_reg(total, by, raises=0):
 
 
 def rand_id(n):
-    """n random hex chars (batch ids)."""
     return secrets.token_hex((n + 1) // 2)[:n]

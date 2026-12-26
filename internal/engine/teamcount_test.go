@@ -7,10 +7,7 @@ import (
 	"jetris/internal/config"
 )
 
-// The garbage rotation (ledger.go). A duel has only one answer — every attack
-// lands on the other team — and past two teams consecutive attacks rotate
-// through the opponents, never hitting our own team and never piling every
-// raise onto one victim.
+// Past two teams the attacks take turns through the opponents, never our own team.
 func TestNextGarbageTargetRotates(t *testing.T) {
 	for _, tc := range []struct {
 		teams, me int
@@ -33,10 +30,7 @@ func TestNextGarbageTargetRotates(t *testing.T) {
 	}
 }
 
-// The endgame past two teams: a team falling decides nothing while more than
-// one is still standing — only the last team left wins, and every team out
-// together is a draw. A spectator engine takes the same decision path as a
-// player's without any of its transitions.
+// The last team standing wins, and all out together is a draw.
 func TestTeamEndgamePastTwoTeams(t *testing.T) {
 	newSpectator := func(teams, teamSize int) *Engine {
 		e := New(nil, "g", "watcher", "", config.ModeTeams, ModeSpectator, 0, 0, 0)
@@ -52,7 +46,7 @@ func TestTeamEndgamePastTwoTeams(t *testing.T) {
 		return e.teamOutcomeDone
 	}
 
-	// Three teams of one: A falls, then C — B is the last standing.
+	// Three teams of one: A falls, then C.
 	e := newSpectator(3, 1)
 	out(e, "a", 0)
 	if decided(e) {
@@ -63,7 +57,7 @@ func TestTeamEndgamePastTwoTeams(t *testing.T) {
 		t.Fatal("three teams: the game was not decided with only team B left")
 	}
 
-	// Three teams of two: a team is out only once BOTH its members are.
+	// Three teams of two: a team is out once both its members are.
 	e = newSpectator(3, 2)
 	for _, p := range []struct {
 		id   string
@@ -79,7 +73,7 @@ func TestTeamEndgamePastTwoTeams(t *testing.T) {
 		t.Fatal("three teams of two: not decided with only team B left")
 	}
 
-	// Every team out: a draw, decided exactly once.
+	// Every team out: a draw.
 	e = newSpectator(3, 1)
 	out(e, "a", 0)
 	out(e, "b", 1)

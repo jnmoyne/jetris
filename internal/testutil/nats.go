@@ -10,8 +10,8 @@ import (
 	natsserver "github.com/nats-io/nats-server/v2/server"
 )
 
-// StartServer starts an embedded NATS server with JetStream enabled.
-// Returns the server URL and a context file path.
+// StartServer runs a NATS server with JetStream until the end of the test.
+// contextFile is a NATS CLI context for it.
 func StartServer(t *testing.T) (serverURL string, contextFile string) {
 	t.Helper()
 	opts := &natsserver.Options{
@@ -31,7 +31,6 @@ func StartServer(t *testing.T) (serverURL string, contextFile string) {
 
 	url := s.ClientURL()
 
-	// Write a minimal NATS context file
 	dir := t.TempDir()
 	ctxFile := filepath.Join(dir, "test.json")
 	data, _ := json.Marshal(map[string]string{"url": url})

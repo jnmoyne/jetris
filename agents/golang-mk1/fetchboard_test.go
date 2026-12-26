@@ -12,13 +12,8 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// TestResyncSharedMultiGet runs resyncShared against a live JetStream server
-// (JETRIS_NATS_URL; skipped otherwise). A 2v2 teams board is 600 cells, so the
-// fetch takes the multi-chunk path — two multi-subject direct gets bound to one
-// stream sequence — and must come back as exactly the committed state: settled
-// cells, our own piece, a teammate's piece, a vacated cell, the LAST sequence
-// of a cell written twice, nothing from the other team's board, and none of
-// the stale local state it replaces.
+// More than fetchChunk cells (two direct gets) come back as exactly the
+// committed state, and replace whatever was held locally.
 func TestResyncSharedMultiGet(t *testing.T) {
 	url := os.Getenv("JETRIS_NATS_URL")
 	if url == "" {
@@ -48,7 +43,7 @@ func TestResyncSharedMultiGet(t *testing.T) {
 	a := &Agent{nc: nc, js: js, name: "me"}
 	g := newGame(a, id, 1)
 	g.mode, g.team, g.playerCount, g.w, g.stream = modeTeams, 0, 4, 20, s
-	g.h = sharedHeight(2, 6) // a team board of two seats with six extra rows each: 30 × 20 = 600 cells, past one chunk
+	g.h = sharedHeight(2, 6) // two seats with six extra rows each: 30 × 20 = 600 cells
 	if n := g.height() * g.w; n <= fetchChunk {
 		t.Fatalf("board has %d cells; this test wants the multi-chunk path (> %d)", n, fetchChunk)
 	}
@@ -64,20 +59,19 @@ func TestResyncSharedMultiGet(t *testing.T) {
 		}
 		return ack.Sequence
 	}
-	// A settled cell rewritten once: the second write must win.
+	// A settled cell rewritten: the second write wins.
 	pub(cell{29, 0}, wireCell{O: true, T: 3})
 	lockedSeq := pub(cell{29, 0}, wireCell{O: true, T: 5})
-	// A vacated cell: written, then emptied.
 	pub(cell{20, 7}, wireCell{O: true, T: 1})
 	emptySeq := pub(cell{20, 7}, nil)
 	// Our own piece (idx 1) at its spawn.
 	mine := active{pt: 2, orient: 0, row: 2, col: 3}
-	for _, c := range pieceCells(mine.pt, mine.orient, mine.row, mine.col) {
+	for _, c := range mine.cells() {
 		pub(c, wireCell{A: true, T: mine.pt, R: mine.orient, Ar: mine.row, Ac: mine.col, Pi: 1})
 	}
 	// A teammate's piece (idx 0) mid-fall in the other section.
 	theirs := active{pt: 4, orient: 1, row: 10, col: 13}
-	for _, c := range pieceCells(theirs.pt, theirs.orient, theirs.row, theirs.col) {
+	for _, c := range theirs.cells() {
 		pub(c, wireCell{A: true, T: theirs.pt, R: theirs.orient, Ar: theirs.row, Ac: theirs.col, Pi: 0})
 	}
 	// The other team's board shares the stream but must not leak in.
@@ -91,7 +85,7 @@ func TestResyncSharedMultiGet(t *testing.T) {
 	g.othersAct[cell{6, 6}] = 3
 	g.othersPiece[3] = active{pt: 1}
 
-	g.resyncShared(ctx)
+	g.resync(ctx)
 
 	if g.piece == nil || *g.piece != mine {
 		t.Fatalf("own piece: got %+v, want %+v", g.piece, mine)

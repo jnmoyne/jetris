@@ -30,14 +30,13 @@ func setupJS(t *testing.T) jetstream.JetStream {
 	return js
 }
 
-func TestEnsureGameStream(t *testing.T) {
+func TestCreateGameStream(t *testing.T) {
 	js := setupJS(t)
 	ctx := context.Background()
 	gameID := "test-game-1"
-	if err := EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
-	// Verify stream exists
 	s, err := js.Stream(ctx, config.GameStream(gameID))
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +73,6 @@ func TestEnsureLobbyKV(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Put and verify expiry
 	_, err = kv.Put(ctx, "test-key", []byte("value"))
 	if err != nil {
 		t.Fatal(err)
@@ -88,9 +86,6 @@ func TestEnsureLobbyKV(t *testing.T) {
 	}
 }
 
-// TestLobbyPresenceTTL verifies the lobby bucket has per-key TTL enabled and
-// that a presence-style write with a per-message TTL actually self-expires
-// (server-side removal), while a plain Put keeps its value.
 func TestLobbyPresenceTTL(t *testing.T) {
 	js := setupJS(t)
 	ctx := context.Background()
@@ -99,7 +94,6 @@ func TestLobbyPresenceTTL(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Per-key TTL / delete markers must be enabled on the bucket.
 	st, err := kv.Status(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -108,14 +102,10 @@ func TestLobbyPresenceTTL(t *testing.T) {
 		t.Errorf("LimitMarkerTTL = %v, want %v", st.LimitMarkerTTL(), config.PresenceTTL)
 	}
 
-	// A plain (game/invite-style) key has no TTL and must persist.
 	if _, err := kv.Put(ctx, "games.persist", []byte("{}")); err != nil {
 		t.Fatal(err)
 	}
 
-	// Write a presence key straight to its KV subject with a short TTL (the
-	// same mechanism PutLobbyPresence uses, just a testable duration) and
-	// confirm it expires while the plain key survives.
 	subj := lobbyKVSubject("players.ttltest")
 	if _, err := js.Publish(ctx, subj, []byte("{}"), jetstream.WithMsgTTL(time.Second)); err != nil {
 		t.Fatal(err)
@@ -124,7 +114,7 @@ func TestLobbyPresenceTTL(t *testing.T) {
 		t.Fatalf("presence key should exist right after write: %v", err)
 	}
 
-	time.Sleep(2 * time.Second) // TTL (1s) + margin for the expiry sweep
+	time.Sleep(2 * time.Second) // the TTL and a margin for the expiry
 	if _, err := kv.Get(ctx, "players.ttltest"); !errors.Is(err, jetstream.ErrKeyNotFound) {
 		t.Errorf("presence key should have expired, got err=%v", err)
 	}
@@ -133,8 +123,6 @@ func TestLobbyPresenceTTL(t *testing.T) {
 	}
 }
 
-// TestPutLobbyPresence writes a presence value with the production TTL and
-// confirms it reads back through the KV layer as a normal value.
 func TestPutLobbyPresence(t *testing.T) {
 	js := setupJS(t)
 	ctx := context.Background()
@@ -158,19 +146,17 @@ func TestPublishMetaCAS(t *testing.T) {
 	js := setupJS(t)
 	ctx := context.Background()
 	gameID := "test-meta-cas"
-	if err := EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 
 	meta := config.GameMeta{GameID: gameID, Status: config.GameStatusCreated}
 	data, _ := json.Marshal(meta)
 
-	// First publish with seq 0
 	if err := PublishMeta(ctx, js, gameID, data, 0); err != nil {
 		t.Fatal(err)
 	}
 
-	// Second publish with wrong seq should fail
 	if err := PublishMeta(ctx, js, gameID, data, 0); !errors.Is(err, ErrCASFailure) {
 		t.Errorf("expected ErrCASFailure, got %v", err)
 	}
@@ -180,7 +166,7 @@ func TestFetchGameMeta(t *testing.T) {
 	js := setupJS(t)
 	ctx := context.Background()
 	gameID := "test-fetch-meta"
-	if err := EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -207,11 +193,10 @@ func TestPublishAndFetchCells(t *testing.T) {
 	ctx := context.Background()
 	gameID := "test-cells"
 	playerID := "test-player"
-	if err := EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 
-	// Publish a few cells individually
 	for i := 0; i < 3; i++ {
 		data, _ := game.Cell{Occupied: true, PieceType: game.PieceT}.Marshal()
 		_, err := PublishCellsAtomicallyNoCAS(ctx, js, []CellUpdate{{
@@ -223,8 +208,7 @@ func TestPublishAndFetchCells(t *testing.T) {
 		}
 	}
 
-	// Fetch playfield state — include a never-written subject, which should
-	// simply be absent from the result.
+	// A subject never written is absent from the result.
 	subjects := []string{
 		config.CompetitiveCellSubject(gameID, playerID, 0, 4),
 		config.CompetitiveCellSubject(gameID, playerID, 1, 4),
@@ -252,12 +236,11 @@ func TestFetchPlayfieldStateChunked(t *testing.T) {
 	js := setupJS(t)
 	ctx := context.Background()
 	gameID := "test-chunked"
-	if err := EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 
-	// A 20x30 board = 600 subjects, above fetchChunkSize, so the fetch is
-	// split into bounded chunks. Write one cell in each chunk's range.
+	// More subjects than fetchChunkSize, with a cell in each chunk.
 	const width, height = 20, 30
 	occupied := map[[2]int]bool{{0, 0}: true, {15, 5}: true, {29, 19}: true}
 	for pos := range occupied {
@@ -310,11 +293,10 @@ func TestOrderedConsumer(t *testing.T) {
 	defer cancel()
 
 	gameID := "test-consumer"
-	if err := EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 
-	// Start consumer
 	ch, consCancel, err := NewOrderedConsumer(ctx, js, OrderedConsumerConfig{
 		Stream:        config.GameStream(gameID),
 		FilterSubject: config.GameSubjectFilter(gameID),
@@ -324,14 +306,12 @@ func TestOrderedConsumer(t *testing.T) {
 	}
 	defer consCancel()
 
-	// Publish a message
 	data, _ := game.Cell{Occupied: true, PieceType: game.PieceT}.Marshal()
 	_, err = js.Publish(ctx, config.CompetitiveCellSubject(gameID, "test-player", 0, 0), data)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Read from consumer
 	select {
 	case msg := <-ch:
 		if msg == nil {
@@ -349,11 +329,10 @@ func TestSealGameStream(t *testing.T) {
 	js := setupJS(t)
 	ctx := context.Background()
 	gameID := "test-seal"
-	if err := EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 
-	// Publish one message first
 	_, err := js.Publish(ctx, config.MetaSubject(gameID), []byte("{}"))
 	if err != nil {
 		t.Fatal(err)
@@ -363,7 +342,6 @@ func TestSealGameStream(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Further publishes should fail
 	_, err = js.Publish(ctx, config.MetaSubject(gameID), []byte("{}"))
 	if err == nil {
 		t.Error("expected publish to sealed stream to fail")
@@ -374,10 +352,8 @@ func TestListGameStreams(t *testing.T) {
 	js := setupJS(t)
 	ctx := context.Background()
 
-	// Create a couple game streams
-	EnsureGameStream(ctx, js, "game-a")
-	EnsureGameStream(ctx, js, "game-b")
-	// Also create the lobby chat stream (should not appear)
+	CreateGameStream(ctx, js, "game-a")
+	CreateGameStream(ctx, js, "game-b")
 	EnsureChatStream(ctx, js)
 
 	names, err := ListGameStreams(ctx, js)
@@ -389,11 +365,7 @@ func TestListGameStreams(t *testing.T) {
 	}
 }
 
-// A replay's boards are as tall as the tallest cell row the game ever wrote:
-// ReplayBoardHeight reads that off a subjects-filtered stream info over the
-// game's replay subspace — whatever the mode, and however many played. The
-// registers under the playfield prefix are not cells, another game's cells are
-// another game's, and a replay with no cells at all measures nothing.
+// The registers, the marker and other games do not count.
 func TestReplayBoardHeight(t *testing.T) {
 	js := setupJS(t)
 	ctx := context.Background()
@@ -407,21 +379,20 @@ func TestReplayBoardHeight(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A two-player competitive game played on a 33-row board: rows written on
-	// both boards, the tallest on p2's — plus a garbage register, which is no
-	// cell at all.
 	pub("tall", config.CompetitiveCellSubject("tall", "p1", 30, 4), cell)
 	pub("tall", config.CompetitiveCellSubject("tall", "p1", 5, 0), cell)
 	pub("tall", config.CompetitiveCellSubject("tall", "p2", 32, 9), cell)
 	pub("tall", config.CompetitiveGarbageSubject("tall", "p1"), []byte(`{"rows":2}`))
-	// A cooperative game on today's board, and a teams game beside it.
 	pub("coop", config.CoopCellSubject("coop", config.TotalRows-1, 2), cell)
 	pub("teams", config.TeamCellSubject("teams", 1, 27, 6), cell)
-	// A game whose copy holds nothing but its marker.
 	if _, err := js.Publish(ctx, config.ReplayMarkerSubject("empty"), []byte(`{"msgs":0}`)); err != nil {
 		t.Fatal(err)
 	}
 
+	s, err := js.Stream(ctx, config.ReplayStream)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		gameID string
 		want   int
@@ -432,12 +403,12 @@ func TestReplayBoardHeight(t *testing.T) {
 		{"empty", 0},
 		{"never-archived", 0},
 	} {
-		got, err := ReplayBoardHeight(ctx, js, tc.gameID)
+		got, err := ReplayBoardHeightOn(ctx, s, tc.gameID)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.gameID, err)
 		}
 		if got != tc.want {
-			t.Errorf("%s: ReplayBoardHeight = %d, want %d", tc.gameID, got, tc.want)
+			t.Errorf("%s: ReplayBoardHeightOn = %d, want %d", tc.gameID, got, tc.want)
 		}
 	}
 }

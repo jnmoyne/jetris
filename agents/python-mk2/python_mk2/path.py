@@ -1,37 +1,21 @@
-"""The path a piece takes to its planned column and orientation (execute).
+"""The path a piece takes to its planned column and orientation.
 
-A search over the moves the game allows (a shift left or right, a row down, a
-quarter turn in place: the move set the planner's enumeration assumes, no
-kicks) on the local board, where the stack and the other players' falling
-pieces are both obstacles (can_move) but only the stack is for good. The
-search is Dijkstra's over the states (row, col, orient); a move costs 1, and
-one that puts the piece in a teammate's spawn box while they are about to
-spawn costs PATH_BOX_COST more, so the path keeps out of the box where it can
-(below it, most often). Only the diff from where the piece stands to where
-the path ends goes on the wire: the contract lets a batch carry a whole
-validated path (guide §4.3), so a walk of any length is one round trip, and
-the lock that follows can ride the same batch (execute). When the goal is out
-of reach (a crewmate's piece across the way) the search still says where to
-wait: the reached state nearest the goal outside every teammate's spawn box
-(waiting_spot), so a deferred spawn of theirs is never ours to cause.
-
-The search is a flood (Search): with a goal it stops at the first state that
-meets it; without one it reaches everything there is to reach, which is what
-prices the walk to every placement at once (coord.route_costs). The other
-players' pieces are given to it as cells by seat (the live ones, or a
-forecast of them), so it can say whose piece stood in the way.
+Dijkstra's search over the moves the planner assumes (a shift, a row down, a
+quarter turn in place), with the stack and the other players' falling pieces in
+the way, the latter only in passing. The whole path goes out as one batch (guide
+§4.3). When the goal is out of reach, the search says where to wait and for whom.
 """
 
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass
 from typing import NamedTuple
 
 from .pieces import SPAWN_ROW, piece_cells
 
 MOVE_LEFT, MOVE_RIGHT, MOVE_DOWN, MOVE_CW = range(4)
 
-# What a move into a teammate's imminent spawn box costs on top of the move
-# itself: two rows down and back across is cheaper than a step through the
-# box.
+# The extra cost of a move into a teammate's imminent spawn box: more than ducking
+# under it.
 PATH_BOX_COST = 6
 
 
@@ -49,9 +33,8 @@ class Active(NamedTuple):
 
 @dataclass
 class SpawnBox:
-    """A teammate's spawn box: the columns their next piece appears in, on
-    the spawn rows, and whether that spawn is imminent (they hold no piece on
-    the board, or their claim says the one they held has locked)."""
+    """The columns a teammate's next piece appears in, and whether it is
+    imminent: they have no piece, or their claim says it has locked."""
 
     seat: int = 0
     c0: int = 0
@@ -59,32 +42,24 @@ class SpawnBox:
     imminent: bool = False
 
     def covers(self, cells):
-        """Whether any of the cells is inside the box."""
-        for r, c in cells:
-            if SPAWN_ROW <= r <= SPAWN_ROW + 1 and self.c0 <= c <= self.c1:
-                return True
-        return False
+        return any(SPAWN_ROW <= r <= SPAWN_ROW + 1 and self.c0 <= c <= self.c1 for r, c in cells)
 
 
 @dataclass
 class PathResult:
-    """What the search found: where the path ends (the goal, or the waiting
-    spot), whether that is the goal, the moves that get there, how many of
-    them were rows soft-dropped, and whether a crewmate's falling piece was
-    what stood between the piece and any state it could not reach, and whose
-    (blockers, the seats, sorted)."""
+    """Where the path ends (the goal, or a waiting spot), the moves that get
+    there, how many of them are rows down, and the seats whose falling pieces
+    stood in the way."""
 
     end: Active
-    reached: bool = False
-    moves: list = field(default_factory=list)
-    downs: int = 0
-    blocked_by_transient: bool = False
-    blockers: list = field(default_factory=list)
+    reached: bool
+    moves: list
+    downs: int
+    blockers: list
 
 
-# The search's queue: a binary heap ordered by cost alone, sifted exactly as
-# golang-mk2's is, so that among paths of equal cost the two agents take the
-# same one.
+# A binary heap ordered by cost alone, sifted exactly as golang-mk2's is, so that
+# both agents pick the same path among equals.
 
 
 def _push(h, x):
@@ -120,15 +95,12 @@ def rot_dist(frm, to):
 
 
 class Search:
-    """One Dijkstra flood from where a piece stands: every state it reached,
-    at what cost and by which move, and the seats whose falling pieces
-    stopped it somewhere (blockers): the crewmates in its way."""
-
-    __slots__ = ("pt", "start", "dist", "prev", "via", "closed", "blockers", "found")
+    """One flood from where a piece stands: the (row, col, orient) states reached,
+    their costs and moves, and the seats whose falling pieces stopped it."""
 
     def __init__(self, pt, start):
         self.pt, self.start = pt, start
-        self.dist = {start: 0.0}
+        self.dist = {start: 0}
         self.prev = {}
         self.via = {}
         self.closed = set()
@@ -136,51 +108,36 @@ class Search:
         self.found = None
 
     def reach(self):
-        """The cost of the cheapest way to every (orientation, column) the
-        flood reached, at whatever row: what a placement's walk costs."""
+        """The cheapest cost of every (orientation, column) reached, at any row."""
         out = {}
-        dist = self.dist
         for st in self.closed:
-            k = (st[2], st[1])
-            d = dist[st]
-            if k not in out or d < out[k]:
-                out[k] = d
+            k, d = (st[2], st[1]), self.dist[st]
+            out[k] = min(d, out.get(k, d))
         return out
 
-    def blocker_seats(self):
-        """The seats whose pieces stopped the flood, sorted."""
-        return sorted(self.blockers)
-
     def result(self, end, reached):
-        """The path to end (a state the flood reached), as moves."""
+        """The path to a state the flood reached."""
         moves = []
-        downs = 0
         st = end
         while st != self.start:
-            m = self.via[st]
-            moves.append(m)
-            if m == MOVE_DOWN:
-                downs += 1
+            moves.append(self.via[st])
             st = self.prev[st]
         moves.reverse()
-        return PathResult(end=Active(self.pt, end[2], end[0], end[1]), reached=reached, moves=moves, downs=downs,
-                          blocked_by_transient=bool(self.blockers), blockers=self.blocker_seats())
+        row, col, orient = end
+        return PathResult(Active(self.pt, orient, row, col), reached, moves, moves.count(MOVE_DOWN),
+                          sorted(self.blockers))
 
 
 def flood(can_place, p, boxes, others, goal=None):
-    """Search from p over the moves the game allows, the stack an obstacle
-    for good (can_place(cells) is true where only a falling piece, not the
-    stack or the walls, could be in the way) and `others` (cells held by
-    other players' falling pieces, by seat: the live ones, or a forecast of
-    them, coord.py) obstacles in passing. With a goal, goal(state) on (row,
-    col, orient), it stops at the first state that meets it (found); without
-    one it reaches everything there is to reach."""
+    """Search from p over every legal move. can_place says what the stack and the
+    walls allow, and others is the cells other players' falling pieces hold, by
+    seat (live or forecast). Stops at the first state meeting goal, if given."""
     pt = p.pt
     start = (p.row, p.col, p.orient)
     live = [b for b in boxes if b.imminent]
     s = Search(pt, start)
-    dist, prev, via, closed, blockers = s.dist, s.prev, s.via, s.closed, s.blockers
-    heap = [(0.0, start)]
+    dist, prev, via, closed = s.dist, s.prev, s.via, s.closed
+    heap = [(0, start)]
     while heap:
         cost, st = _pop(heap)
         if st in closed or cost > dist[st]:
@@ -195,21 +152,13 @@ def flood(can_place, p, boxes, others, goal=None):
             cs = piece_cells(pt, nxt[2], nxt[0], nxt[1])
             if not can_place(cs):
                 continue
-            hit = False
-            for c in cs:
-                seat = others.get(c)
-                if seat is not None:
-                    blockers.add(seat)  # only a falling piece stands there
-                    hit = True
-            if hit:
+            if not others.keys().isdisjoint(cs):
+                s.blockers.update(others[c] for c in cs if c in others)
                 continue
             ncost = cost + 1
-            for b in live:
-                if b.covers(cs):
-                    ncost += PATH_BOX_COST
-                    break
-            d = dist.get(nxt)
-            if d is not None and d <= ncost:
+            if live and any(b.covers(cs) for b in live):
+                ncost += PATH_BOX_COST
+            if dist.get(nxt, math.inf) <= ncost:
                 continue
             dist[nxt] = ncost
             prev[nxt] = st
@@ -218,40 +167,23 @@ def flood(can_place, p, boxes, others, goal=None):
     return s
 
 
-def find_path(can_place, others, p, goal_col, goal_orient, boxes, keep=None):
-    """Search from p to the plan's orientation and column, at whatever row
-    the search reaches them: gravity and the hard drop are the caller's, and
-    the planner's placements are straight drops from above. keep is cells a
-    wait must stay out of where it can (the drop shafts of the claims with
-    right of way over ours, coord.keep_out): a path may cross them, a waiting
-    spot is chosen outside them."""
+def find_path(can_place, others, p, goal_col, goal_orient, boxes, keep=()):
+    """Search from p to the plan's orientation and column, at whatever row: the
+    plan is a straight drop from there. A waiting spot is chosen outside the cells
+    of keep where possible."""
     s = flood(can_place, p, boxes, others, lambda st: st[1] == goal_col and st[2] == goal_orient)
     if s.found is not None:
         return s.result(s.found, True)
-    spot = waiting_spot(s.closed, s.dist, s.start, goal_col, goal_orient, boxes, keep, p.pt)
-    return s.result(s.start if spot is None else spot, False)
+    return s.result(waiting_spot(s.closed, s.dist, goal_col, goal_orient, boxes, keep, p.pt), False)
 
 
-def waiting_spot(closed, dist, start, goal_col, goal_orient, boxes, keep, pt):
-    """Where to wait when the goal is out of reach: among the states the
-    search reached, the one nearest the goal (columns and quarter turns to
-    go) outside every imminent teammate spawn box when any such state exists,
-    and outside the cells to keep out of (keep) when any of those does, the
-    cheaper path breaking ties (and, between equals, the state's own order:
-    row, column, orientation). None when the start is the best."""
-    keep = keep or ()
-    best = None
-    best_key = None
-    for s in sorted(closed):
+def waiting_spot(closed, dist, goal_col, goal_orient, boxes, keep, pt):
+    """Where to wait when the goal is out of reach: the reached state nearest the
+    goal, preferably outside every imminent spawn box, then outside the cells of
+    keep; ties go to the cheaper path."""
+    def rank(s):
         cs = piece_cells(pt, s[2], s[0], s[1])
-        # Trouble ranks a spot: in a spawn box is worse than in a shaft, and
-        # either is worse than neither.
-        trouble = 2 if any(b.imminent and b.covers(cs) for b in boxes) else 0
-        if keep and any(c in keep for c in cs):
-            trouble += 1
-        key = (trouble, abs(s[1] - goal_col) + rot_dist(s[2], goal_orient), dist[s])
-        if best_key is None or key < best_key:
-            best, best_key = s, key
-    if best is None or best == start:
-        return None
-    return best
+        return (any(b.imminent and b.covers(cs) for b in boxes), any(c in keep for c in cs),
+                abs(s[1] - goal_col) + rot_dist(s[2], goal_orient), dist[s], s)
+
+    return min(closed, key=rank)

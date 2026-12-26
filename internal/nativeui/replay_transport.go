@@ -2,7 +2,7 @@ package nativeui
 
 import (
 	"image"
-	"math"
+	"slices"
 	"time"
 
 	"gioui.org/gesture"
@@ -19,39 +19,29 @@ import (
 	"jetris/internal/render"
 )
 
-// The replay's transport: the deck of a tape machine for a recorded game.
-// Every control here does exactly one thing — move the playhead, or change
-// how fast it moves — because the recording is already in memory
-// (replay_timeline.go) and the picture on screen is nothing but the boards
-// seeked to wherever the playhead stands.
+// The replay's transport, a tape machine's deck: every control moves the
+// playhead or changes how fast it moves.
 
 const (
-	replayTicksH   = 22 // dp: the band of clear markers above the slider
-	replaySliderH  = 16 // dp: the scrub slider under them
-	replayTrackPad = 7  // dp: track inset, so the thumb never hangs off either end
-	replayThumbW   = 8  // dp
-	replayTickW    = 3  // dp
-	// replayScrubLabel is the scrubber's semantic label — how a screen reader
-	// (and the tests) find the track on screen.
-	replayScrubLabel = "replay timeline"
-	// replayScrubMaxW caps the scrubber's width: past this the track stops
-	// growing and stays centered under the boards.
+	// In dp.
+	replayTicksH    = 22 // the band of clear markers
+	replaySliderH   = 16 // the scrub slider under it
+	replayTrackPad  = 7  // the track's inset, which keeps the thumb inside
+	replayThumbW    = 8
+	replayTickW     = 3
 	replayScrubMaxW = 1000
+
+	replayScrubLabel = "replay timeline" // the scrubber's semantic label
+	replayMsgsLabel  = "NATS MSGS"
+	replayMsgsKey    = key.Name("N") // toggles the NATS messages panel
 )
 
-// replayTransportEvents drains the transport's input before the frame is laid
-// out, so the boards this frame paints are already at the playhead the click
-// or the drag just asked for. The drag is measured against the track as it was
-// laid out LAST frame (replayScrubber records it) — the same one-frame-old
-// geometry every drag in the app works from.
+// replayTransportEvents drains the deck's input, before the boards are painted. A
+// drag is measured against the track as laid out last frame.
 func (a *App) replayTransportEvents(gtx C, rv *replayView) {
 	dur := rv.tl.dur
 	if a.replayPlayBtn.Clicked(gtx) {
-		if rv.head >= dur {
-			rv.head = 0 // play again, from the top
-		}
-		rv.playing = !rv.playing
-		rv.anchor = gtx.Now
+		rv.toggle(gtx.Now)
 	}
 	if a.replayStartBtn.Clicked(gtx) {
 		rv.cue(0, gtx.Now)
@@ -66,7 +56,7 @@ func (a *App) replayTransportEvents(gtx C, rv *replayView) {
 		rv.cue(dur, gtx.Now)
 	}
 	for i := range a.replaySpeedBtns {
-		if i < len(replaySpeeds) && a.replaySpeedBtns[i].Clicked(gtx) {
+		if a.replaySpeedBtns[i].Clicked(gtx) {
 			rv.speed = replaySpeeds[i]
 			rv.anchor = gtx.Now
 		}
@@ -75,36 +65,22 @@ func (a *App) replayTransportEvents(gtx C, rv *replayView) {
 		a.replayMsgsShown = !a.replayMsgsShown
 	}
 	if rv.trackW <= 0 {
-		return // not laid out yet: nothing to measure a drag against
+		return // not laid out yet
 	}
 	for {
 		ev, ok := a.replayScrub.Update(gtx.Metric, gtx.Source, gesture.Horizontal)
 		if !ok {
 			break
 		}
-		switch ev.Kind {
-		case pointer.Press, pointer.Drag:
-			// Cueing does not stop playback: grab the slider mid-play and the
-			// replay carries on from wherever it is dropped.
+		if ev.Kind == pointer.Press || ev.Kind == pointer.Drag {
 			f := clampF(float64(ev.Position.X-float32(rv.trackX0))/float64(rv.trackW), 0, 1)
 			rv.cue(time.Duration(f*float64(dur)), gtx.Now)
 		}
 	}
 }
 
-// replayKeys are the transport's keyboard, the shortcuts a tape deck has
-// always had: the space bar plays and pauses, the arrows move the playhead —
-// left and right by a skip, up and down through the speeds — HOME and END run
-// it to either end, N shows and hides the NATS messages, and ESC leaves. They
-// are the same actions the keys of the deck take, and they are drained in the
-// same place, so a replay can be driven entirely from either.
-//
-// The leading key.FocusFilter is REQUIRED: a tag only becomes a focusable key
-// target when one is registered for it that frame (the same rule the board's
-// filters carry, boardKeyFilters). Nothing else on this screen wants the keys,
-// so the tag simply takes them back whenever a click on a button has borrowed
-// them — otherwise the space bar would press the button it left focused
-// instead of pausing the replay.
+// replayKeyFilters are the replay screen's shortcuts. The key.FocusFilter is what
+// makes the tag focusable.
 func replayKeyFilters(tag event.Tag) []event.Filter {
 	fs := []event.Filter{key.FocusFilter{Target: tag}}
 	for _, n := range []key.Name{
@@ -117,40 +93,30 @@ func replayKeyFilters(tag event.Tag) []event.Filter {
 	return fs
 }
 
-// replayKeys drains the replay screen's keyboard and reports whether it asked
-// to leave (ESC), which the caller does OUTSIDE the lock this takes — closing
-// the replay locks it too.
+// replayKeys drains the replay screen's keyboard and reports whether it asked to
+// leave (ESC), for the caller to do outside a.mu. It takes the focus back every
+// frame: a button left with it would take the space bar.
 func (a *App) replayKeys(gtx C, rv *replayView) (leave bool) {
 	tag := &a.replayTag
 	if !gtx.Source.Focused(tag) {
 		gtx.Source.Execute(key.FocusCmd{Tag: tag})
 	}
-	filters := replayKeyFilters(tag)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for {
-		ev, ok := gtx.Source.Event(filters...)
-		if !ok {
-			return leave
-		}
-		e, ok := ev.(key.Event)
-		if !ok || e.State != key.Press {
-			continue // releases and focus changes drive nothing here
+	for e := range drain[key.Event](gtx, replayKeyFilters(tag)...) {
+		if e.State != key.Press {
+			continue
 		}
 		if e.Name == key.NameEscape {
 			leave = true
 			continue
 		}
 		if rv.tl == nil || a.shareOpen {
-			continue // still loading (no playhead to move yet), or the share modal has the keys
+			continue // still loading, or under the share modal
 		}
 		switch e.Name {
 		case key.NameSpace:
-			if rv.head >= rv.tl.dur {
-				rv.head = 0 // play again, from the top
-			}
-			rv.playing = !rv.playing
-			rv.anchor = gtx.Now
+			rv.toggle(gtx.Now)
 		case key.NameLeftArrow:
 			rv.cue(rv.head-replaySkip, gtx.Now)
 		case key.NameRightArrow:
@@ -169,33 +135,20 @@ func (a *App) replayKeys(gtx C, rv *replayView) (leave bool) {
 			a.replayMsgsShown = !a.replayMsgsShown
 		}
 	}
+	return leave
 }
 
-// replayMsgsKey is the key that shows and hides the replay's NATS messages
-// panel — N, for NATS, and for NOW, which is what the panel is about.
-const replayMsgsKey = key.Name("N")
-
-// replayStepSpeed moves one step along replaySpeeds from the rate nearest sp,
-// stopping at either end.
+// replayStepSpeed is the playback rate step places along replaySpeeds from sp.
 func replayStepSpeed(sp float64, step int) float64 {
-	at := 0
-	for i, s := range replaySpeeds {
-		if math.Abs(s-sp) < math.Abs(replaySpeeds[at]-sp) {
-			at = i
-		}
-	}
-	return replaySpeeds[min(max(at+step, 0), len(replaySpeeds)-1)]
+	i := slices.Index(replaySpeeds[:], sp) + step
+	return replaySpeeds[min(max(i, 0), len(replaySpeeds)-1)]
 }
 
-// replayKeyHint is the one-line legend under the deck — the shortcuts spelled
-// out, so the keyboard is discoverable without a manual. A touch screen has no
-// keyboard to spell out and gets the keys of the deck instead.
 func (a *App) replayKeyHint(gtx C) D {
 	return a.keyHintLine(gtx, "SPACE PLAY/PAUSE · ← → SKIP 10s · ↑ ↓ SPEED · HOME END · N NATS MSGS · ESC LOBBY")
 }
 
-// keyHintLine centers one line of shortcut legend under whatever it belongs
-// to — nothing at all on a touch screen, which has no keyboard to spell out.
+// keyHintLine centers a line of shortcuts; none on a touch screen.
 func (a *App) keyHintLine(gtx C, txt string) D {
 	if a.touchUI {
 		return D{}
@@ -206,12 +159,8 @@ func (a *App) keyHintLine(gtx C, txt string) D {
 	})
 }
 
-// replayTransport is the whole deck: the scrubber (clear timeline over scrub
-// slider), then the buttons — the five transport keys, the speed selector,
-// the NATS MSGS switch (lit while the transactions panel is up, natstxn.go),
-// Pin (Unpin while the replay is pinned — pinned says which; share.go),
-// Share, and the way back to the lobby. On a compact screen the row splits
-// in three rather than shrinking the keys.
+// replayTransport is the deck: the scrubber, then the buttons, in three rows on a
+// compact screen.
 func (a *App) replayTransport(gtx C, rv *replayView, pinned bool) D {
 	keys := func(gtx C) D {
 		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
@@ -238,10 +187,6 @@ func (a *App) replayTransport(gtx C, rv *replayView, pinned bool) D {
 			layout.Rigid(hSpacer(8)),
 		}
 		for i, sp := range replaySpeeds {
-			if i >= len(a.replaySpeedBtns) {
-				break
-			}
-			i, sp := i, sp
 			kids = append(kids,
 				layout.Rigid(func(gtx C) D {
 					return a.transportButton(gtx, &a.replaySpeedBtns[i], speedLabel(sp), sp == rv.speed)
@@ -261,8 +206,6 @@ func (a *App) replayTransport(gtx C, rv *replayView, pinned bool) D {
 	}
 	share := func(gtx C) D { return a.secondaryButton(gtx, &a.replayShareBtn, "Share") }
 	msgs := func(gtx C) D { return a.transportButton(gtx, &a.replayMsgsBtn, replayMsgsLabel, a.replayMsgsShown) }
-	// The actions that are about the recording rather than the playhead,
-	// kept together at the end of the deck.
 	actions := func(gtx C) D {
 		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 			layout.Rigid(msgs),
@@ -277,9 +220,6 @@ func (a *App) replayTransport(gtx C, rv *replayView, pinned bool) D {
 
 	return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
 		layout.Rigid(func(gtx C) D {
-			// Wide enough that a second of a long game is still a pixel or
-			// two of track, capped so it does not run off across a big
-			// screen away from the boards it belongs to.
 			gtx.Constraints.Max.X = min(gtx.Constraints.Max.X, gtx.Dp(replayScrubMaxW))
 			return a.replayScrubber(gtx, rv)
 		}),
@@ -307,15 +247,9 @@ func (a *App) replayTransport(gtx C, rv *replayView, pinned bool) D {
 	)
 }
 
-// replayScrubber draws the timeline and the slider that cues it, and takes the
-// drag that does the cueing.
-//
-// The upper band is the game's shape: one marker per line clear, standing on
-// the timeline at the moment it happened, in the color of the board (and so
-// the player) that cleared — the taller the marker, the more lines went at
-// once, so a Jetris reads across the room. The lower band is the slider: a
-// groove with the pre-game countdown dimmed at its head, the played part
-// filled, and a chunky square thumb on the playhead.
+// replayScrubber draws the timeline over the slider: one marker per line clear, in
+// the color of who cleared and taller for more lines, then the groove with the
+// countdown dimmed at its head and the played part filled.
 func (a *App) replayScrubber(gtx C, rv *replayView) D {
 	w := gtx.Constraints.Max.X
 	pad := gtx.Dp(replayTrackPad)
@@ -330,7 +264,6 @@ func (a *App) replayScrubber(gtx C, rv *replayView) D {
 		return pad + int(clampF(float64(off)/float64(dur), 0, 1)*float64(track))
 	}
 
-	// The timeline itself: the rule the markers stand on.
 	baseY := ticksH - gtx.Dp(2)
 	fillRect(gtx.Ops, image.Rect(pad, baseY, pad+track, baseY+gtx.Dp(2)), colBorder)
 
@@ -345,7 +278,6 @@ func (a *App) replayScrubber(gtx C, rv *replayView) D {
 		fillRect(gtx.Ops, image.Rect(x-tickW/2, baseY-mh, x-tickW/2+tickW, baseY), col)
 	}
 
-	// The slider: groove, the pre-game head dimmed, the played part filled.
 	gy := ticksH + gap + sliderH/2
 	gh := gtx.Dp(4)
 	groove := image.Rect(pad, gy-gh/2, pad+track, gy+gh/2)
@@ -358,8 +290,6 @@ func (a *App) replayScrubber(gtx C, rv *replayView) D {
 		fillRect(gtx.Ops, image.Rect(pad, groove.Min.Y, head, groove.Max.Y), colAccent)
 	}
 
-	// The playhead: a hairline up through the markers, and the thumb on the
-	// slider — gold while it is being dragged, so the grab is unmistakable.
 	fillRect(gtx.Ops, image.Rect(head, 0, head+max(gtx.Dp(1), 1), baseY), withAlpha(colFg, 0.35))
 	thumbCol := colAccent
 	if a.replayScrub.Pressed() {
@@ -368,19 +298,13 @@ func (a *App) replayScrubber(gtx C, rv *replayView) D {
 	tw := gtx.Dp(replayThumbW)
 	fillRect(gtx.Ops, image.Rect(head-tw/2, ticksH+gap, head-tw/2+tw, ticksH+gap+sliderH), thumbCol)
 
-	// The whole bar takes the drag, so a press anywhere on it cues.
 	defer clip.Rect(image.Rect(0, 0, w, h)).Push(gtx.Ops).Pop()
 	a.replayScrub.Add(gtx.Ops)
 	semantic.LabelOp(replayScrubLabel).Add(gtx.Ops)
 	return D{Size: image.Pt(w, h)}
 }
 
-// replayMsgsLabel is the NATS MSGS switch's label — how the tests find it.
-const replayMsgsLabel = "NATS MSGS"
-
-// transportButton is a compact pixel key of the deck: accent-bordered like
-// secondaryButton, but tight enough to sit five in a row. on fills it — the
-// PLAY/PAUSE key and the chosen speed.
+// transportButton is one of the deck's keys; on fills it.
 func (a *App) transportButton(gtx C, btn *widget.Clickable, label string, on bool) D {
 	b := pixelize(material.Button(a.th, btn, label))
 	b.TextSize = unit.Sp(9)
@@ -391,7 +315,7 @@ func (a *App) transportButton(gtx C, btn *widget.Clickable, label string, on boo
 	return widget.Border{Color: colAccent, Width: unit.Dp(2)}.Layout(gtx, b.Layout)
 }
 
-// replayProgressBar is the load's progress: a bordered groove filled to frac.
+// replayProgressBar is a bordered groove filled to frac.
 func (a *App) replayProgressBar(gtx C, frac float64) D {
 	w := max(gtx.Constraints.Min.X, gtx.Dp(120))
 	h := gtx.Dp(14)

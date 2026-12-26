@@ -2,7 +2,7 @@ package nativeui
 
 import (
 	"image"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -10,22 +10,17 @@ import (
 	"gioui.org/io/input"
 	"gioui.org/io/key"
 
-	"jetris/internal/config"
 	"jetris/internal/engine"
-	"jetris/internal/game"
-	"jetris/internal/lobby"
 	"jetris/internal/prefs"
 )
 
-// TestKeyLines pins the legend's shape to the constants the dialog is sized
-// by: keyLineCount lines, the hold line at keyHoldLine, every action on
-// exactly one line, no line over keyLineActionsMax actions and no action's
-// defaults over keySlotsMax keys.
+// The constants the dialog is sized by match keyLines, and every action is on
+// exactly one line.
 func TestKeyLines(t *testing.T) {
 	if len(keyLines) != keyLineCount {
 		t.Fatalf("keyLines has %d lines, keyLineCount is %d", len(keyLines), keyLineCount)
 	}
-	if got := keyLines[keyHoldLine].actions; !reflect.DeepEqual(got, []prefs.KeyAction{prefs.KeyHold}) {
+	if got := keyLines[keyHoldLine].actions; !slices.Equal(got, []prefs.KeyAction{prefs.KeyHold}) {
 		t.Fatalf("keyLines[keyHoldLine] is %v, want the hold line", got)
 	}
 	seen := map[prefs.KeyAction]int{}
@@ -48,10 +43,8 @@ func TestKeyLines(t *testing.T) {
 	}
 }
 
-// The legend prints the scheme in play: the defaults as they always read,
-// the keys of a move together — and a rebound key in its place. The
-// lobby's KEYS rows are buttons under a note that says so; the game's are
-// plain, and carry the hold line only for a game with the hold queue.
+// The legend prints the scheme in play. Only the lobby's rows are buttons, and
+// only a game with the hold queue lists the hold line.
 func TestLegendFollowsTheScheme(t *testing.T) {
 	a := newTestApp()
 	want := []string{"← → A D", "↓ S", "↑ W", "X CTRL", "Z", "SPACE", "C SHIFT"}
@@ -82,7 +75,7 @@ func TestLegendFollowsTheScheme(t *testing.T) {
 		}
 		return ms
 	}
-	if got := moves(lobbyKeys.rows); !reflect.DeepEqual(got, []string{"move · hold slides", "soft drop · hold falls", "rotate CW", "rotate CCW", "rotate 180", "hard drop", "chat / board"}) {
+	if got := moves(lobbyKeys.rows); !slices.Equal(got, []string{"move · hold slides", "soft drop · hold falls", "rotate CW", "rotate CCW", "rotate 180", "hard drop", "chat / board"}) {
 		t.Errorf("the lobby's KEYS rows: %v (no hold line, Tab last)", got)
 	}
 	for _, r := range lobbyKeys.rows {
@@ -104,12 +97,8 @@ func TestLegendFollowsTheScheme(t *testing.T) {
 	}
 }
 
-// TestKeysDialogRebinds drives the lobby through a Gio router: a press on
-// the legend's move line opens the dialog on it; a press on its A button
-// arms that slot, and the next key goes into it — saved, and in the legend
-// at once; a key another move has is refused with its name and leaves the
-// slot armed, as is a reserved one; Escape disarms, then closes; Defaults
-// puts the line's keys back.
+// The dialog, through a real router: arm a slot, bind a key, refusals, Escape
+// and Defaults.
 func TestKeysDialogRebinds(t *testing.T) {
 	g := newLobbyRig(t, image.Pt(1280, 820), deviceDesktop)
 	a := g.a
@@ -145,13 +134,13 @@ func TestKeysDialogRebinds(t *testing.T) {
 		t.Fatalf("after the A button: keysSlot = %d, want 1 (move left's second key)", a.keysSlot)
 	}
 	press("Q")
-	if got := a.keys.km[prefs.KeyMoveLeft]; !reflect.DeepEqual(got, []string{"←", "Q"}) {
+	if got := a.keys.km[prefs.KeyMoveLeft]; !slices.Equal(got, []string{"←", "Q"}) {
 		t.Fatalf("after Q: move left = %v, want [← Q]", got)
 	}
 	if a.keysSlot != -1 || a.keysErr != "" {
 		t.Errorf("after a good key: slot %d, err %q; want disarmed and clear", a.keysSlot, a.keysErr)
 	}
-	if saved == nil || !reflect.DeepEqual(saved[prefs.KeyMoveLeft], []string{"←", "Q"}) {
+	if saved == nil || !slices.Equal(saved[prefs.KeyMoveLeft], []string{"←", "Q"}) {
 		t.Errorf("the change was not saved: %v", saved)
 	}
 	if got := a.keys.lineKeys(0); got != "← → Q D" {
@@ -164,8 +153,7 @@ func TestKeysDialogRebinds(t *testing.T) {
 		t.Error("A still makes a move after being replaced")
 	}
 
-	// D, move right's: Q is refused as move left's, Tab as reserved, and
-	// the slot stays armed through both.
+	// Q is move left's and Tab is reserved: the slot stays armed through both.
 	tapButton("D")
 	if a.keysSlot != keySlotsMax+1 {
 		t.Fatalf("after the D button: keysSlot = %d, want %d", a.keysSlot, keySlotsMax+1)
@@ -178,7 +166,7 @@ func TestKeysDialogRebinds(t *testing.T) {
 	if a.keysErr != "TAB is reserved" || a.keysSlot != keySlotsMax+1 {
 		t.Errorf("Tab on move right: err %q, slot %d; want the refusal with the slot armed", a.keysErr, a.keysSlot)
 	}
-	if got := a.keys.km[prefs.KeyMoveRight]; !reflect.DeepEqual(got, []string{"→", "D"}) {
+	if got := a.keys.km[prefs.KeyMoveRight]; !slices.Equal(got, []string{"→", "D"}) {
 		t.Errorf("move right changed under a refused key: %v", got)
 	}
 	press(key.NameEscape)
@@ -186,9 +174,8 @@ func TestKeysDialogRebinds(t *testing.T) {
 		t.Errorf("Escape on an armed slot: slot %d, line %d; want disarmed, dialog up", a.keysSlot, a.keysLine)
 	}
 
-	// Defaults: A comes back.
 	tapButton("Defaults")
-	if got := a.keys.km[prefs.KeyMoveLeft]; !reflect.DeepEqual(got, []string{"←", "A"}) {
+	if got := a.keys.km[prefs.KeyMoveLeft]; !slices.Equal(got, []string{"←", "A"}) {
 		t.Errorf("after Defaults: move left = %v, want [← A]", got)
 	}
 	press(key.NameEscape)
@@ -200,40 +187,30 @@ func TestKeysDialogRebinds(t *testing.T) {
 	}
 }
 
-// A default key another move has is left to it when a line's defaults come
-// back: the reset is the line's, not the scheme's.
+// A line's defaults do not take a key another move has.
 func TestResetLineKeysLeavesOthersKeys(t *testing.T) {
 	a := newTestApp()
 	km := prefs.DefaultKeymap()
 	km[prefs.KeyMoveLeft] = []string{"J", "K"}
-	km[prefs.KeyRotateCW] = []string{"A", "W"} // rotate CW took move left's A
+	km[prefs.KeyRotateCW] = []string{"A", "W"} // move left's A
 	a.SetKeymap(km)
 	a.resetLineKeys(0)
-	if got := a.keys.km[prefs.KeyMoveLeft]; !reflect.DeepEqual(got, []string{"←", "K"}) {
+	if got := a.keys.km[prefs.KeyMoveLeft]; !slices.Equal(got, []string{"←", "K"}) {
 		t.Errorf("after the move line's reset: move left = %v, want [← K] (A is rotate CW's)", got)
 	}
-	if got := a.keys.km[prefs.KeyRotateCW]; !reflect.DeepEqual(got, []string{"A", "W"}) {
+	if got := a.keys.km[prefs.KeyRotateCW]; !slices.Equal(got, []string{"A", "W"}) {
 		t.Errorf("the move line's reset touched rotate CW: %v", got)
 	}
 }
 
-// A rebound key drives the piece through the same router the defaults go
-// through: Q as rotate CW rotates, and A, no longer a key, does nothing.
-// (Move left keeps two keys: the scheme holds every action to its default
-// number of slots, a slot left empty coming back as its default.)
+// (Move left keeps two keys: a slot left empty comes back as its default.)
 func TestReboundKeyDrivesThePiece(t *testing.T) {
-	a := newTestApp()
+	a := pieceApp()
 	a.SetHandling(60, 0, defaultSDF, defaultDropGuardMs)
 	km := prefs.DefaultKeymap()
 	km[prefs.KeyRotateCW] = []string{"↑", "Q"}
 	km[prefs.KeyMoveLeft] = []string{"←", "J"}
 	a.SetKeymap(km)
-	a.eng = engine.New(nil, "g1", "alice", "bob", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
-	a.eng.SeedActivePiece(game.Piece{Type: game.PieceT, Row: 8, Col: 4})
-	a.gamePlayers = []lobby.PlayerSummary{{PlayerID: "alice", Name: "alice", Ready: true}}
-	a.readyPlayers = a.gamePlayers
-	a.screen = screenGame
-	a.gameStatus = string(config.GameStatusInProgress)
 	var r input.Router
 	at := time.Unix(4000, 0)
 	gameFrameAt(a, &r, at)
@@ -249,7 +226,7 @@ func TestReboundKeyDrivesThePiece(t *testing.T) {
 		gameFrameAt(a, &r, at)
 	}
 	want := []engine.MoveType{engine.RotateCW, engine.MoveRight}
-	if got := a.eng.BufferedMoves(); !reflect.DeepEqual(got, want) {
+	if got := a.eng.BufferedMoves(); !slices.Equal(got, want) {
 		t.Fatalf("after tapping Q A D: BufferedMoves = %v, want %v", got, want)
 	}
 	if strings.Contains(a.keys.lineKeys(0), "A") {

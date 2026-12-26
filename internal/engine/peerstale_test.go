@@ -8,20 +8,12 @@ import (
 	"jetris/internal/game"
 )
 
-// TestStaleGhostVacatedWhileLivePieceMoves: seat 1 has cells at two
-// anchors on the crew's board — its live piece, rewritten every 300 ms,
-// and a copy of a piece nobody plays. The idle clock runs per cell: the
-// copy, unwritten for the threshold, is vacated while the live piece —
-// which kept the seat's single clock restarting forever under the old
-// rule — stays. Left standing (its player gone), the live piece goes a
-// threshold later, as ever.
+// The idle clock runs per cell: a copy nobody plays is vacated while its seat's live piece keeps
+// moving and stays.
 func TestStaleGhostVacatedWhileLivePieceMoves(t *testing.T) {
 	a, js, gameID := setupEngineSeats(t, 2)
 	a.idleVacateAfter = 400 * time.Millisecond
-	if err := a.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer a.Stop()
+	start(t, a)
 	waitUntil(t, 3*time.Second, func() bool { return a.HasActivePiece() }, "a's first piece")
 
 	ghost := game.Piece{Type: game.PieceT, Row: 19, Col: 10}
@@ -50,7 +42,7 @@ func TestStaleGhostVacatedWhileLivePieceMoves(t *testing.T) {
 		t.Fatalf("seat 1's live piece on the stream: %v, want a whole piece", anchorsOf(on))
 	}
 
-	// The live piece left standing goes a threshold later.
+	// Left standing, the live piece goes too.
 	cancel()
 	waitUntil(t, 5*time.Second, func() bool { return a.Playfield().ActivePieceForPlayer(1) == nil }, "the abandoned live piece to be vacated")
 	if a.Playfield().ActivePieceForPlayer(0) == nil {

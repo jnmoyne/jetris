@@ -7,9 +7,7 @@ import (
 	"jetris/internal/testutil"
 )
 
-// TestLinkOptionsApplied: every app connection carries the flaky-link
-// tuning — quick, unlimited reconnects and a short ping so a dead socket is
-// noticed in seconds — with the caller's own options still winning.
+// The app's options are applied, and the caller's win.
 func TestLinkOptionsApplied(t *testing.T) {
 	url, _ := testutil.StartServer(t)
 	nc, _, err := ConnectURL(url, "", "")

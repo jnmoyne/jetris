@@ -15,14 +15,12 @@ func seedWithFirstPiece(pt int) uint64 {
 	}
 }
 
-// Two coordinating agents with one obvious spot — a four-wide gap in the
-// bottom row and an I each: the first to plan claims the gap, the second
-// plans on that claim and goes elsewhere; the first's lock ends what the
-// second waited on.
+// One four-wide gap and an I each: the second to plan goes elsewhere, and the
+// first's lock ends its wait.
 func TestSecondPlannerPlansAroundTheFirstsClaim(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	g := sharedTestGame(t, ctx, modeCooperative, 0, 2)
+	g := sharedTestGame(t, ctx, modeCooperative)
 	h := sharedTestPeer(t, ctx, g, 1)
 	withBlackboard(t, ctx, g, h)
 	seed := seedWithFirstPiece(0)
@@ -49,8 +47,8 @@ func TestSecondPlannerPlansAroundTheFirstsClaim(t *testing.T) {
 	// Each sees the other's spawn as the board consumer would deliver it.
 	for _, pair := range [][2]*Game{{g, h}, {h, g}} {
 		me, other := pair[0], pair[1]
-		for _, c := range pieceCells(other.piece.pt, other.piece.orient, other.piece.row, other.piece.col) {
-			me.foldCell(c, *other.activePayload(*other.piece), other.seqs[c])
+		for _, c := range other.piece.cells() {
+			me.foldCell(c, *pieceCell(*other.piece, other.idx), other.seqs[c])
 		}
 	}
 	gp, hp := *g.piece, *h.piece
@@ -77,8 +75,7 @@ func TestSecondPlannerPlansAroundTheFirstsClaim(t *testing.T) {
 	if _, ok := h.claims[0]; !ok || h.claims[0].Col != 5 || h.st.claimsYielded != 0 {
 		t.Errorf("the second's view of the first's claim: %+v (yielded %d)", h.claims[0], h.st.claimsYielded)
 	}
-	// Whatever the second chose, make it wait on the first, then let the
-	// first lock: the lock's claim ends the wait.
+	// Whatever the second chose, make it wait on the first.
 	h.deps = []depWait{{seat: 0, piece: 0, rev: h.claims[0].rev, cells: first.dest[:]}}
 	if !h.depsPending() {
 		t.Fatal("no wait pending")

@@ -2,8 +2,7 @@ package game
 
 import "testing"
 
-// The Guideline scoring table (tetris.wiki/Scoring, "Recent guideline
-// compatible games"), row by row, at level 1 and at level 3.
+// tetris.wiki/Scoring, "Recent guideline compatible games".
 func TestClearPointsTable(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -23,7 +22,8 @@ func TestClearPointsTable(t *testing.T) {
 		{"t-spin double", Clear{Lines: 2, Spin: TSpinFull}, 1200},
 		{"t-spin triple", Clear{Lines: 3, Spin: TSpinFull}, 1600},
 		{"a three-line mini is a t-spin triple", Clear{Lines: 3, Spin: TSpinMini}, 1600},
-		// Back-to-Back: the action's points × 1.5, difficult clears only.
+		{"a four-line mini is a quad", Clear{Lines: 4, Spin: TSpinMini}, 800},
+		// Back-to-Back: × 1.5, difficult clears only.
 		{"b2b jetris", Clear{Lines: 4, BackToBack: true}, 1200},
 		{"b2b t-spin single", Clear{Lines: 1, Spin: TSpinFull, BackToBack: true}, 1200},
 		{"b2b t-spin double", Clear{Lines: 2, Spin: TSpinFull, BackToBack: true}, 1800},
@@ -32,12 +32,12 @@ func TestClearPointsTable(t *testing.T) {
 		{"b2b mini t-spin double", Clear{Lines: 2, Spin: TSpinMini, BackToBack: true}, 600},
 		{"a single is never b2b", Clear{Lines: 1, BackToBack: true}, 100},
 		{"a t-spin with no lines is never b2b", Clear{Spin: TSpinFull, BackToBack: true}, 400},
-		// Combo: 50 × combo count, from the second clear of a run.
+		// Combo: 50 each, from the second clear of a run.
 		{"first clear of a run", Clear{Lines: 1, Combo: 0}, 100},
 		{"second clear of a run", Clear{Lines: 1, Combo: 1}, 150},
 		{"fifth clear of a run", Clear{Lines: 2, Combo: 4}, 500},
 		{"combo needs lines", Clear{Spin: TSpinFull, Combo: 3}, 400},
-		// Perfect clears add to the clear they came with.
+		// A perfect clear adds to the clear it came with.
 		{"single perfect clear", Clear{Lines: 1, Perfect: true}, 900},
 		{"double perfect clear", Clear{Lines: 2, Perfect: true}, 1500},
 		{"triple perfect clear", Clear{Lines: 3, Perfect: true}, 2300},
@@ -77,8 +77,8 @@ func TestClearDifficult(t *testing.T) {
 	}
 }
 
-// The Guideline garbage table (tetris.wiki/Garbage, "General Garbage System
-// in Guideline Games"), and the legacy one-row-per-line rule beside it.
+// tetris.wiki/Garbage, "General Garbage System in Guideline Games", and the
+// plain rule of one row per line.
 func TestClearAttackRows(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -96,7 +96,7 @@ func TestClearAttackRows(t *testing.T) {
 		{"t-spin double", Clear{Lines: 2, Spin: TSpinFull}, 4},
 		{"t-spin triple", Clear{Lines: 3, Spin: TSpinFull}, 6},
 		{"t-spin no lines", Clear{Spin: TSpinFull}, 0},
-		// Back-to-Back bonus: +1 MTSS/MTSD/TSS, +2 TSD/quad, +3 TST.
+		// Back-to-Back bonus.
 		{"b2b mini t-spin single", Clear{Lines: 1, Spin: TSpinMini, BackToBack: true}, 1},
 		{"b2b mini t-spin double", Clear{Lines: 2, Spin: TSpinMini, BackToBack: true}, 2},
 		{"b2b t-spin single", Clear{Lines: 1, Spin: TSpinFull, BackToBack: true}, 3},
@@ -104,11 +104,12 @@ func TestClearAttackRows(t *testing.T) {
 		{"b2b t-spin triple", Clear{Lines: 3, Spin: TSpinFull, BackToBack: true}, 9},
 		{"b2b jetris", Clear{Lines: 4, BackToBack: true}, 6},
 		{"a double is never b2b", Clear{Lines: 2, BackToBack: true}, 1},
-		// Perfect clear: 10 on top of the clear.
+		// Perfect clear: 10 more.
 		{"single perfect clear", Clear{Lines: 1, Perfect: true}, 10},
 		{"jetris perfect clear", Clear{Lines: 4, Perfect: true}, 14},
 		{"b2b jetris perfect clear", Clear{Lines: 4, BackToBack: true, Perfect: true}, 16},
 		{"combos send nothing extra", Clear{Lines: 2, Combo: 5}, 1},
+		{"negative lines", Clear{Lines: -1}, 0},
 	}
 	for _, tc := range cases {
 		if got := tc.clear.AttackRows(true); got != tc.want {
@@ -133,6 +134,7 @@ func TestClearName(t *testing.T) {
 		{Clear{Lines: 2, Spin: TSpinFull}, "T-SPIN DOUBLE"},
 		{Clear{Lines: 1, Spin: TSpinMini}, "MINI T-SPIN SINGLE"},
 		{Clear{Lines: 3, Spin: TSpinMini}, "T-SPIN TRIPLE"},
+		{Clear{Lines: 4, Spin: TSpinMini}, "QUAD"},
 	} {
 		if got := tc.clear.Name(); got != tc.want {
 			t.Errorf("%+v: Name = %q, want %q", tc.clear, got, tc.want)
@@ -168,8 +170,7 @@ func TestIsPerfectClear(t *testing.T) {
 	}
 }
 
-// tBoard is a 6-wide, 5-high board drawn as rows of '.' (empty), '#' (locked)
-// and 'a' (another player's active cell).
+// tBoard draws a board: '#' is locked, 'a' another player's falling cell.
 func tBoard(t *testing.T, rows ...string) *Playfield {
 	t.Helper()
 	pf := NewPlayfieldWithHeight(len(rows[0]), len(rows))
@@ -188,9 +189,7 @@ func tBoard(t *testing.T, rows ...string) *Playfield {
 
 func TestDetectTSpin(t *testing.T) {
 	rotated := SpinState{Rotated: true}
-	// A T-slot: the T points down into it (orientation 2, anchor row 1 col
-	// 1), its two bottom corners the slot's floor, one top corner the
-	// overhang — the T-spin double.
+	// A T-spin double slot, the T pointing down into it.
 	slot := tBoard(t,
 		"......",
 		".#....",
@@ -205,7 +204,6 @@ func TestDetectTSpin(t *testing.T) {
 	if got := DetectTSpin(down, slot, SpinState{}); got != TSpinNone {
 		t.Errorf("the same T shifted into place: %v, want none", got)
 	}
-	// Two corners only: no T-spin.
 	open := tBoard(t,
 		"......",
 		"......",
@@ -216,7 +214,6 @@ func TestDetectTSpin(t *testing.T) {
 	if got := DetectTSpin(down, open, rotated); got != TSpinNone {
 		t.Errorf("two corners: %v, want none", got)
 	}
-	// Another player's falling piece is not a corner.
 	transient := tBoard(t,
 		"......",
 		".a....",
@@ -227,9 +224,7 @@ func TestDetectTSpin(t *testing.T) {
 	if got := DetectTSpin(down, transient, rotated); got != TSpinNone {
 		t.Errorf("a falling piece as the third corner: %v, want none", got)
 	}
-	// The Mini: the T points up (orientation 0), its flat side on the floor
-	// (both bottom corners filled) under an overhang covering ONE top corner
-	// — a front corner is open.
+	// The T points up, flat on the floor, with one front corner open.
 	mini := tBoard(t,
 		"......",
 		"......",
@@ -241,21 +236,18 @@ func TestDetectTSpin(t *testing.T) {
 	if got := DetectTSpin(up, mini, rotated); got != TSpinMini {
 		t.Errorf("T pointing up under a one-corner overhang: %v, want mini", got)
 	}
-	// …unless it got there by the last kick (the T-spin triple's).
 	if got := DetectTSpin(up, mini, SpinState{Rotated: true, Kick: LastKick}); got != TSpinFull {
 		t.Errorf("the same Mini via the last kick: %v, want full", got)
 	}
-	// A half turn is a rotation for the corner rule…
+	// A half turn is a rotation too, but its table has no T-spin-triple
+	// kick.
 	if got := DetectTSpin(down, slot, SpinState{Rotated: true, Half: true}); got != TSpinFull {
 		t.Errorf("T half-turned into the slot: %v, want full", got)
 	}
-	// …but its table has no triple kick: the Mini stays a Mini whatever the
-	// kick's index.
 	if got := DetectTSpin(up, mini, SpinState{Rotated: true, Kick: LastKick, Half: true}); got != TSpinMini {
 		t.Errorf("the Mini via a half turn's kick %d: %v, want mini", LastKick, got)
 	}
-	// A T pointing left (orientation 3): its front corners are the left
-	// pair.
+	// Its front corners are the left pair.
 	left := Piece{Type: PieceT, Orientation: 3, Row: 2, Col: 0}
 	walled := tBoard(t,
 
@@ -268,8 +260,8 @@ func TestDetectTSpin(t *testing.T) {
 	if got := DetectTSpin(left, walled, rotated); got != TSpinFull {
 		t.Errorf("T pointing left with both left corners filled: %v, want full", got)
 	}
-	// The floor as a corner: a T pointing down whose box hangs below the
-	// board's last row.
+	// The box's bottom row is below the floor: both front corners are
+	// filled.
 	floor := tBoard(t,
 		"......",
 		"......",
@@ -277,13 +269,9 @@ func TestDetectTSpin(t *testing.T) {
 		"#.#...",
 		"......",
 	)
-	// anchor row 3: box rows 3..5, row 5 is below the floor → both bottom
-	// corners "filled"; (3,0) and (3,2) locked → four corners, front pair
-	// (bottom) filled → full.
 	if got := DetectTSpin(Piece{Type: PieceT, Orientation: 2, Row: 3, Col: 0}, floor, rotated); got != TSpinFull {
 		t.Errorf("the floor as the front corners: %v, want full", got)
 	}
-	// Not a T: never a T-spin.
 	if got := DetectTSpin(Piece{Type: PieceL, Orientation: 2, Row: 1, Col: 1}, slot, rotated); got != TSpinNone {
 		t.Errorf("an L: %v, want none", got)
 	}
@@ -295,8 +283,7 @@ func TestRotateKickReportsTheKick(t *testing.T) {
 	if _, kick, ok := RotateKick(p, TurnCW, pf); !ok || kick != 0 {
 		t.Fatalf("free rotation: kick %d ok %v, want kick 0 ok true", kick, ok)
 	}
-	// Against the left wall a vertical T rotating CCW (1 → 0) needs kick 1
-	// (0, +1) — the in-place rotation would put its bar cell at col -1.
+	// In place, its bar would stick out at column -1.
 	wall := Piece{Type: PieceT, Orientation: 1, Row: 1, Col: -1}
 	if _, kick, ok := RotateKick(wall, TurnCCW, pf); !ok || kick != 1 {
 		t.Fatalf("wall kick: kick %d ok %v, want kick 1 ok true", kick, ok)
@@ -306,9 +293,8 @@ func TestRotateKickReportsTheKick(t *testing.T) {
 	}
 }
 
-// A 180 spin is scored, named and valued for garbage as a full T-spin, and
-// is as difficult for the Back-to-Back chain; four lines are a quad
-// whatever turned the piece.
+// A 180 spin counts as a full T-spin; four lines are a quad whatever turned
+// the piece.
 func TestClear180Spin(t *testing.T) {
 	for _, c := range []struct {
 		clear  Clear
@@ -338,14 +324,11 @@ func TestClear180Spin(t *testing.T) {
 	}
 }
 
-// DetectSpin: after a half turn any piece that cannot shift left, right or
-// up is a 180 spin — an S wedged in a slot, or a T the corner rule would
-// call full even where it could still shift; a half-turned piece with room
-// beside it is no spin, and after a quarter turn the T rules stand alone.
+// After a half turn, any piece that cannot shift left, right or up is a 180
+// spin; after a quarter turn only a T spins.
 func TestDetectSpin(t *testing.T) {
 	half := SpinState{Rotated: true, Half: true}
-	// An S lying in a slot shaped for it: nothing to the left of its lower
-	// bar, nothing to the right of the upper one, an overhang over the left.
+	// Nothing to the S's left or right, and an overhang above.
 	wedged := tBoard(t,
 		"......",
 		"##....",
@@ -366,7 +349,6 @@ func TestDetectSpin(t *testing.T) {
 	if got := DetectSpin(s, wedged, SpinState{}); got != TSpinNone {
 		t.Errorf("the same S shifted into place: %v, want none", got)
 	}
-	// Room beside it: no spin.
 	open := tBoard(t,
 		"......",
 		"......",
@@ -377,8 +359,7 @@ func TestDetectSpin(t *testing.T) {
 	if got := DetectSpin(s, open, half); got != TSpinNone {
 		t.Errorf("S with room beside it after a half turn: %v, want none", got)
 	}
-	// A T pointing down into its slot, three corners filled: a T-spin by the
-	// corner rule after a quarter turn, a 180 spin after a half turn.
+	// Three corners filled.
 	slot := tBoard(t,
 		"......",
 		".#....",

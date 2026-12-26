@@ -1,19 +1,9 @@
 package voice
 
-// IMA ADPCM (the Interactive Multimedia Association's, the codec of the
-// WAV format's "DVI" flavour): each sample is coded as a four-bit multiple
-// of an adaptive step, the step growing on large codes and shrinking on
-// small ones. Four bits at 16 kHz is exactly 64 kbit/s, and the whole thing
-// is a hundred lines of integer arithmetic that runs the same on every
-// platform — which is what made it the choice over Opus, which would have
-// wanted a native library on the desktop and a different one in the
-// browser. Wideband speech at this rate is the "HD voice" of desk phones:
-// good enough for a game's chatter.
+// The codec is IMA ADPCM: a four-bit multiple of an adaptive step per sample.
 
-// CodecState is the encoder's (or decoder's) memory between samples: the
-// last reconstructed sample and the index into the step table. The encoder
-// updates its own copy from the very same reconstruction the decoder makes,
-// so the two stay in lockstep.
+// CodecState is the codec's memory between samples: the last one
+// reconstructed, by the encoder as by the decoder, and an index into stepTable.
 type CodecState struct {
 	Predictor int16
 	StepIndex uint8
@@ -35,9 +25,8 @@ var stepTable = [maxStepIndex + 1]int32{
 
 var indexTable = [16]int8{-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8}
 
-// EncodeFrame codes FrameSamples samples of pcm into dst[:FrameBytes],
-// advancing st. Callers that packetise the frame copy st into the header
-// BEFORE calling, since the header carries the state the frame starts from.
+// EncodeFrame codes a frame of pcm into dst, advancing st: a packet's header
+// takes st from before the call.
 func EncodeFrame(st *CodecState, pcm []int16, dst []byte) {
 	for i := 0; i+1 < len(pcm) && i/2 < len(dst); i += 2 {
 		lo := encodeSample(st, pcm[i])
@@ -46,9 +35,7 @@ func EncodeFrame(st *CodecState, pcm []int16, dst []byte) {
 	}
 }
 
-// DecodeFrame decodes data (FrameBytes of nibbles) into out
-// (FrameSamples samples) from the state st, which is the frame's own and is
-// not carried past it.
+// DecodeFrame decodes a frame into out from its header's state.
 func DecodeFrame(st CodecState, data []byte, out []int16) {
 	for i, b := range data {
 		if 2*i+1 >= len(out) {
@@ -104,8 +91,7 @@ func decodeSample(st *CodecState, nib uint8) int16 {
 	return st.Predictor
 }
 
-// apply is the reconstruction both sides share: the predictor moved by the
-// decoded delta, clamped to a sample, and the step index moved by the code.
+// apply is the reconstruction both sides share.
 func (st *CodecState) apply(nib uint8, delta int32) {
 	pred := int32(st.Predictor)
 	if nib&8 != 0 {

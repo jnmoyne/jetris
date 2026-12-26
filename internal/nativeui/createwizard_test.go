@@ -2,15 +2,14 @@ package nativeui
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 
 	"jetris/internal/config"
 )
 
-// TestWizardRulesPreset pins the wizard's rules radio: "modern" yields the
-// Modern preset whatever the custom editors hold, "custom" reads them —
-// the hold checkbox included — and a cooperative game drops the garbage
-// rules either way.
+// "modern" gives the Modern preset whatever the custom editors hold, "custom"
+// reads them, and a cooperative game drops the garbage rules either way.
 func TestWizardRulesPreset(t *testing.T) {
 	a := newTestApp()
 	a.nextCountEd.SetText("2")
@@ -41,8 +40,8 @@ func TestWizardRulesPreset(t *testing.T) {
 	if got := a.wizardSpec(); got.Mode != config.ModeCompetitive || got.Rules != custom.Normalized(config.ModeCompetitive, config.SurvivalNone) {
 		t.Fatalf("the custom radio produced %+v, want the editors' %+v", got.Rules, custom)
 	}
-	// The custom read-out with the preset's own values IS the preset — the
-	// lobby row then tags it "modern" like a preset-created game.
+	// Custom rules equal to the preset's are the preset, and the lobby tags
+	// them "modern".
 	a.nextCountEd.SetText("6")
 	a.holesEd.SetText("1")
 	if !a.customRules().IsModern(config.ModeCompetitive, config.SurvivalNone) {
@@ -54,9 +53,8 @@ func TestWizardRulesPreset(t *testing.T) {
 	}
 }
 
-// TestModernSummaryPerShape: the read-only preset list shows the garbage
-// rules only where several playfields raise garbage at each other, and the
-// board and the deal only where a playfield has company.
+// The preset list shows the garbage rules only with several playfields, and the
+// board and the deal only where a playfield is shared.
 func TestModernSummaryPerShape(t *testing.T) {
 	solo := modernSummary(config.GameSpec{Mode: config.ModeCooperative, PlayerCount: 1}.Normalized())
 	crew := modernSummary(config.GameSpec{Mode: config.ModeCooperative, PlayerCount: 3}.Normalized())
@@ -86,10 +84,8 @@ func TestModernSummaryPerShape(t *testing.T) {
 	}
 }
 
-// TestWizardSpecMapping pins how step 1's game types map onto the modes: a
-// single playfield is a cooperative-mode board, scored together or per seat;
-// several playfields with one player each are competitive, with more a
-// teams game; and the seat count is per playfield when there are several.
+// Step 1's game types onto the modes. The seat count is per playfield when
+// there are several.
 func TestWizardSpecMapping(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -121,10 +117,8 @@ func TestWizardSpecMapping(t *testing.T) {
 	}
 }
 
-// TestWizardTeamNames pins step 3's team names: the piece colours by
-// default, an edited name kept (trimmed, capped), a blank one the colour,
-// and only a teams game carries any — a board each, or a single playfield,
-// has no teams to name.
+// Team names default to the piece colours. An edited one is trimmed and capped,
+// a blank one gets its colour back, and only a teams game has any.
 func TestWizardTeamNames(t *testing.T) {
 	a := newTestApp()
 	a.boardsEnum.Value = "multiple"
@@ -149,7 +143,6 @@ func TestWizardTeamNames(t *testing.T) {
 	if got := a.wizardSpec().TeamNames; got != nil {
 		t.Errorf("a single playfield carries team names %v", got)
 	}
-	// Step 3 lays out with the editors for a teams game.
 	a.boardsEnum.Value = "multiple"
 	a.countEd.SetText("2")
 	a.createWizStep = wizStepPlayers
@@ -160,10 +153,8 @@ func TestWizardTeamNames(t *testing.T) {
 	}
 }
 
-// TestWizardCountFloor pins step 1's seat editor's floor: one, always — a
-// solo game on a single playfield, a board of their own per playfield.
-// Blank or junk reads as one too. The co-op/competitive choice is a board
-// with company's: alone, the kind radio means nothing.
+// The seat count is at least one, blank and junk included. A player alone is
+// never scored per seat.
 func TestWizardCountFloor(t *testing.T) {
 	a := newTestApp()
 	for _, tc := range []struct {
@@ -192,10 +183,8 @@ func TestWizardCountFloor(t *testing.T) {
 	}
 }
 
-// TestWizardPlayfieldCount pins step 1's playfield-count knob: it defaults
-// to the usual two, clamps to the legal range, reads back only for a
-// multi-playfield game, and its slider position round-trips through every
-// detent so a dragged slider always rests on a whole number of playfields.
+// The playfield count defaults to two, is clamped, reads as one for a single
+// playfield, and its slider rests on whole numbers.
 func TestWizardPlayfieldCount(t *testing.T) {
 	a := newTestApp()
 	if got := a.wizardPlayfieldCount(); got != 1 {
@@ -224,11 +213,8 @@ func TestWizardPlayfieldCount(t *testing.T) {
 	}
 }
 
-// TestWizardSplitPieces pins the distribute-the-pieces box: off by default,
-// honoured once checked on every playfield with company — a crew of two, a
-// team of two — and ignored where nobody shares a playfield, so no solo or
-// board-each game is ever created advertising a split that cannot happen.
-// The Modern preset never deals the pieces out, whatever the box says.
+// Split pieces is off by default, honoured only where a playfield is shared,
+// and never part of the Modern preset.
 func TestWizardSplitPieces(t *testing.T) {
 	a := newTestApp()
 	if a.splitPiecesCb.Value {
@@ -266,9 +252,8 @@ func TestWizardSplitPieces(t *testing.T) {
 	}
 }
 
-// TestWizardLineGoal pins step 2's game length: until top out is no goal,
-// a number of lines the editor's number — blank or junk the classic forty,
-// clamped to the cap.
+// "topout" has no line goal. "lines" has the editor's number, capped, or the
+// default when blank or junk.
 func TestWizardLineGoal(t *testing.T) {
 	a := newTestApp()
 	if a.lengthEnum.Value != "topout" || a.wizardLineGoal() != 0 || a.wizardSpec().LineGoal != 0 {
@@ -293,12 +278,9 @@ func TestWizardLineGoal(t *testing.T) {
 	}
 }
 
-// TestWizardSurvival pins step 2's rising floor: none by default and none
-// on several playfields whatever the radio says (the step falls the radio
-// back to the classic length there), the Normal tier when chosen with a
-// stale tier radio, the chosen tier otherwise, no line goal with it, the
-// holes editor honoured under custom rules — floored at one — and the
-// Modern preset's one hole kept.
+// Survival is off by default and on several playfields, where drawing the step
+// resets the radio. A stale tier reads as Normal, there is no line goal, and
+// custom holes are at least one.
 func TestWizardSurvival(t *testing.T) {
 	a := newTestApp()
 	if a.survivalEnum.Value != string(config.SurvivalNormal) {
@@ -335,8 +317,7 @@ func TestWizardSurvival(t *testing.T) {
 	if spec := a.wizardSpec(); spec.Rules.GarbageHoles != 3 || !spec.Rules.RandomGarbageHoles {
 		t.Errorf("custom holes lost: %+v", spec.Rules)
 	}
-	// Several playfields have no floor: the read-out ignores the radio, and
-	// the step falls it back when drawn.
+	// Several playfields.
 	a.boardsEnum.Value = "multiple"
 	a.countEd.SetText("1")
 	if spec := a.wizardSpec(); spec.Survival != config.SurvivalNone || spec.Mode != config.ModeCompetitive {
@@ -349,7 +330,7 @@ func TestWizardSurvival(t *testing.T) {
 	if a.lengthEnum.Value != "topout" {
 		t.Errorf("the length radio reads %q on several playfields, want topout", a.lengthEnum.Value)
 	}
-	// Back to one playfield: the survival step lays out with its tiers.
+	// Back to one playfield, with the tiers shown.
 	a.boardsEnum.Value = "single"
 	a.countEd.SetText("2")
 	a.lengthEnum.Value = "survival"
@@ -359,28 +340,23 @@ func TestWizardSurvival(t *testing.T) {
 			t.Fatalf("the survival rules step (%s) laid out empty", rules)
 		}
 	}
-	if got := survivalTierLabel(config.SurvivalNormal); got != "Normal — 1 to 4 rows every 3 s at level 1, every 1.5 s by level 15" {
-		t.Errorf("tier label = %q", got)
-	}
-	if got := survivalTierLabel(config.SurvivalEasy); got != "Easy — one row every 2.5 s at level 1, every 1 s by level 15" {
-		t.Errorf("tier label = %q", got)
-	}
-	if got := survivalTierLabel(config.SurvivalHard); got != "Hard — 4 rows every 5 s at level 1, every 1 s by level 15" {
-		t.Errorf("tier label = %q", got)
-	}
-	if got := survivalTierLabel(config.SurvivalTooEasy); got != "Too easy — one row every 20 s at level 1, every 8 s by level 15" {
-		t.Errorf("tier label = %q", got)
+	for tier, want := range map[config.Survival]string{
+		config.SurvivalTooEasy: "Too easy — one row every 20 s at level 1, every 8 s by level 15",
+		config.SurvivalEasy:    "Easy — one row every 2.5 s at level 1, every 1 s by level 15",
+		config.SurvivalNormal:  "Normal — 1 to 4 rows every 3 s at level 1, every 1.5 s by level 15",
+		config.SurvivalHard:    "Hard — 4 rows every 5 s at level 1, every 1 s by level 15",
+	} {
+		if got := survivalTierLabel(tier); got != want {
+			t.Errorf("tier label = %q, want %q", got, want)
+		}
 	}
 	if rows := modernSummary(config.GameSpec{Mode: config.ModeCooperative, PlayerCount: 1, Survival: config.SurvivalEasy}); rows[len(rows)-1][0] != "Garbage" {
 		t.Errorf("the preset summary of a survival game ends with %v, want a Garbage line", rows[len(rows)-1])
 	}
 }
 
-// TestWizardExtraRows pins step 2's extra-rows knob: zero by default (the
-// Guideline playfield whatever the crew), clamped to the legal range, its
-// slider resting on whole rows, honoured on a shared playfield with company
-// under custom rules and dropped for a board each; the Modern preset
-// keeps the default.
+// Extra rows are clamped, the slider rests on whole rows, and custom rules
+// carry them only to a shared playfield. The Modern preset keeps the default.
 func TestWizardExtraRows(t *testing.T) {
 	a := newTestApp()
 	if a.extraRows != config.DefaultExtraRows {
@@ -417,10 +393,8 @@ func TestWizardExtraRows(t *testing.T) {
 	}
 }
 
-// TestWizardAgentsPolicy pins step 3's agent policy: only an open game has
-// one, unchecked means none, the count is clamped to the seats — the
-// players per team in a teams game, where it is per team — blank or junk
-// reads as one; and the pause-when-alone rule rides with it.
+// Only an open game has an agent policy. The number is clamped to the seats,
+// per team in a teams game, and blank reads as one.
 func TestWizardAgentsPolicy(t *testing.T) {
 	a := newTestApp()
 	a.countEd.SetText("3")
@@ -441,8 +415,7 @@ func TestWizardAgentsPolicy(t *testing.T) {
 	if spec := a.wizardSpec(); spec.MaxAgents != 0 {
 		t.Errorf("an unchecked box let %d agents in", spec.MaxAgents)
 	}
-	// The pause-when-alone rule rides with the policy: only where agents
-	// may join, and only in an open game.
+	// Agents pause when alone only in an open game they may join.
 	a.pauseAgentsCb.Value = true
 	if spec := a.wizardSpec(); spec.AgentsPauseAlone {
 		t.Error("agents pause when alone in a game they may not join")
@@ -455,8 +428,6 @@ func TestWizardAgentsPolicy(t *testing.T) {
 	if spec := a.wizardSpec(); spec.AgentsPauseAlone {
 		t.Error("an invite-only game carries the pause-when-alone rule")
 	}
-	// In a teams game the count is per team: clamped to the players per
-	// team, not to the game's seats.
 	a.createJoinEnum.Value = "open"
 	a.boardsEnum.Value = "multiple"
 	a.countEd.SetText("2")
@@ -466,10 +437,7 @@ func TestWizardAgentsPolicy(t *testing.T) {
 	}
 }
 
-// The create wizard's step 1 draws for a multi-playfield game at every
-// legal playfield count — the radios, the slider (whose hint names every
-// team), the per-playfield seat editor — in one modal that must lay out in
-// the narrowest window Jetris runs in; and for a solo game on a single one.
+// Step 1 lays out at every playfield count, down to the narrowest window.
 func TestWizardTypeStepRenders(t *testing.T) {
 	for n := config.MinTeamCount; n <= config.MaxTeamCount; n++ {
 		a := newTestApp()
@@ -496,10 +464,7 @@ func TestWizardTypeStepRenders(t *testing.T) {
 	}
 }
 
-// TestWizardCustomDefaults: the custom rules open at the Modern preset —
-// a fresh wizard's custom read-out IS the preset in every mode, so a creator
-// who switches the radio to custom starts from the Guideline and changes
-// only what they mean to.
+// The custom rules open at the Modern preset, in every mode.
 func TestWizardCustomDefaults(t *testing.T) {
 	a := newTestApp()
 	for _, mode := range []config.GameMode{config.ModeCooperative, config.ModeCompetitive, config.ModeTeams} {
@@ -517,7 +482,7 @@ func TestWizardCustomDefaults(t *testing.T) {
 	if r := a.customRules(); r.NextCount != config.MaxNextCount || r.GarbageHoles != 1 {
 		t.Errorf("blank editors read as next %d, holes %d; want the preset's 6 and 1", r.NextCount, r.GarbageHoles)
 	}
-	// setCustomRules round-trips every rule, the bag radio included.
+	// setCustomRules round-trips every rule.
 	want := config.GameRules{NextCount: 2, Ghost: false, Hold: false, Bag: config.BagNone, ShowHeadroom: true, GarbageHoles: 3, RandomGarbageHoles: true}
 	a.setCustomRules(want)
 	if got := a.customRules(); got != want {
@@ -525,10 +490,13 @@ func TestWizardCustomDefaults(t *testing.T) {
 	}
 }
 
-// TestWizardBag pins step 2's piece-bag radio: "single" — the default — is
-// the 7-bag, "double" and "none" the other two kinds, junk the 7-bag; the
-// custom read-out carries it, the Modern preset's read-only list names
-// the 7-bag, and every kind explains itself in its own words.
+// modernNames reports whether the Modern preset's list has a line for rule.
+func modernNames(rule string) bool {
+	rows := modernSummary(config.GameSpec{Mode: config.ModeCooperative, PlayerCount: 1})
+	return slices.ContainsFunc(rows, func(row [2]string) bool { return row[0] == rule })
+}
+
+// The piece-bag radio: junk reads as the 7-bag, and each kind has its own hint.
 func TestWizardBag(t *testing.T) {
 	a := newTestApp()
 	if got := a.wizardBag(); got != config.BagSingle {
@@ -540,13 +508,7 @@ func TestWizardBag(t *testing.T) {
 			t.Errorf("radio %q: custom rules deal %q, want %q", value, got, want)
 		}
 	}
-	found := false
-	for _, row := range modernSummary(config.GameSpec{Mode: config.ModeCooperative, PlayerCount: 1}) {
-		if row[0] == "Piece bag" {
-			found = true
-		}
-	}
-	if !found {
+	if !modernNames("Piece bag") {
 		t.Error("the Modern preset's list does not name its bag")
 	}
 	hints := map[string]bool{}
@@ -558,10 +520,7 @@ func TestWizardBag(t *testing.T) {
 	}
 }
 
-// TestWizardHiddenRows pins step 2's "Show hidden rows" checkbox: off in a
-// fresh wizard, its value reaches the custom rules, the Modern preset
-// never shows the rows whatever the box says, and the preset's read-only
-// list says so.
+// Hidden rows are off by default and never part of the Modern preset.
 func TestWizardHiddenRows(t *testing.T) {
 	a := newTestApp()
 	if a.headroomCb.Value || a.customRules().ShowHeadroom {
@@ -574,20 +533,12 @@ func TestWizardHiddenRows(t *testing.T) {
 	if config.ModernRules().ShowHeadroom {
 		t.Error("the Modern preset shows the hidden rows")
 	}
-	found := false
-	for _, row := range modernSummary(config.GameSpec{Mode: config.ModeCooperative, PlayerCount: 1}) {
-		if row[0] == "Hidden rows" {
-			found = true
-		}
-	}
-	if !found {
+	if !modernNames("Hidden rows") {
 		t.Error("the Modern preset's list does not name the hidden rows")
 	}
 }
 
-// TestWizardStepsAndLabels pins the wizard's shape: three steps, Next on
-// the first two, "Choose players…" or "Create game" on the last by the
-// join choice, Back everywhere but the first.
+// All three steps lay out, for both join choices.
 func TestWizardStepsAndLabels(t *testing.T) {
 	if wizStepCount != 3 || wizStepType != 1 || wizStepRules != 2 || wizStepPlayers != 3 {
 		t.Fatalf("the wizard has %d steps (%d/%d/%d), want three", wizStepCount, wizStepType, wizStepRules, wizStepPlayers)
@@ -604,9 +555,8 @@ func TestWizardStepsAndLabels(t *testing.T) {
 	}
 }
 
-// The wizard's name editor names the GAME — and so its ID: what the creator
-// types is cut to what a game ID can be (config.GameName) on the way into the
-// spec, and a blank editor leaves the game to be dealt a generated one.
+// The game's name, cut to what a game ID can be. A blank one leaves the game to
+// a generated ID.
 func TestWizardGameName(t *testing.T) {
 	a := newTestApp()
 	if got := a.wizardSpec().Name; got != "" {
@@ -619,8 +569,7 @@ func TestWizardGameName(t *testing.T) {
 	if got := a.wizardName(); got != "Friday-night" {
 		t.Errorf("wizardName() = %q, want Friday-night", got)
 	}
-	// Nothing a game ID can be made of: the game goes by a generated ID, and
-	// the step says so rather than refusing the name.
+	// Nothing usable in it: a generated ID, and no complaint.
 	a.gameNameEd.SetText("!!!")
 	if got := a.wizardSpec().Name; got != "" {
 		t.Errorf("spec name = %q, want empty", got)
@@ -630,9 +579,8 @@ func TestWizardGameName(t *testing.T) {
 	}
 }
 
-// A name the game cannot have holds the wizard on step 1 with the reason
-// under the editor. Without a lobby only the reserved name can be judged —
-// the create is the arbiter for the rest.
+// A name the game cannot have is refused. Without a lobby only the reserved
+// name can be judged.
 func TestWizardGameNameReserved(t *testing.T) {
 	a := newTestApp()
 	a.gameNameEd.SetText("Lobby")

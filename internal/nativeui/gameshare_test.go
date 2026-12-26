@@ -1,8 +1,6 @@
 package nativeui
 
-// Sharing an open game from the lobby, and a game link's landing (share.go):
-// the row's Share button and its link, the modal over the lobby, the login
-// screen a nameless link waits on, and the seat the landing takes.
+// Sharing an open game, and the landing of a game link (share.go).
 
 import (
 	"context"
@@ -20,9 +18,7 @@ import (
 	"jetris/internal/webdist"
 )
 
-// The game's share link is the replay's with &game= in place of &replay=,
-// built from the same parts: the page, the server's WebSocket address and
-// its name — a LAN party's own page and listener included.
+// A game link is a replay link with &game= in place of &replay=.
 func TestGameShareLink(t *testing.T) {
 	const gameID = "1a2b-3c4d"
 	a := newTestApp()
@@ -47,9 +43,8 @@ func TestGameShareLink(t *testing.T) {
 	}
 }
 
-// Share is on every open game's row while the game takes joiners — full or
-// not, before it starts and while it runs — and on no invite-only or
-// abandoned one, nor a finished game's.
+// Share is on every open game's row while it takes joiners, full ones included,
+// and never on an invite-only, abandoned or finished one.
 func TestCanShareGame(t *testing.T) {
 	open := lobby.GameListing{GameID: "g", Mode: config.ModeCooperative, Status: config.GameStatusCreated, PlayerCount: 2}
 	if !canShareGame(open, false) {
@@ -80,9 +75,8 @@ func TestCanShareGame(t *testing.T) {
 	}
 }
 
-// The landing's word on the game it was sent to: a seat on the emptiest
-// team of a teams game, a plain seat elsewhere — or why there is none, in
-// the words of the lobby strip.
+// A link lands on the emptiest team, a plain seat elsewhere, or a reason why
+// there is none.
 func TestLinkedJoinTeam(t *testing.T) {
 	teams := lobby.GameListing{GameID: "teams-game-1234", Mode: config.ModeTeams, Status: config.GameStatusCreated,
 		PlayerCount: 4, TeamCount: 2, TeamSize: 2,
@@ -122,15 +116,14 @@ func TestLinkedJoinTeam(t *testing.T) {
 	if _, why := linkedJoinTeam(invite, "alice", false); why != "" {
 		t.Fatalf("the creator: why = %q, want a seat", why)
 	}
-	// An invite game that started takes nobody new — not even by link.
+	// An invite game that started takes nobody new.
 	invite.Status = config.GameStatusInProgress
 	if _, why := linkedJoinTeam(invite, "bob", true); !strings.Contains(why, "any more") {
 		t.Fatalf("why = %q, want no longer taking players", why)
 	}
 }
 
-// The share modal lays out over the lobby, titled for the game, with the
-// link and its code — and, with no link to build, with the reason.
+// The share modal lays out over the lobby, with a link and without one.
 func TestGameShareModalInLobby(t *testing.T) {
 	a := newTestApp()
 	a.lobby = lobby.New(nil, nil, "tester", "tester")
@@ -150,8 +143,7 @@ func TestGameShareModalInLobby(t *testing.T) {
 		t.Fatalf("openGameShare without a link: link %q why %q", a.shareLink, a.shareWhy)
 	}
 	renderOnce(t, a)
-	// The modal belongs to the lobby it was opened over: a screen change
-	// under it (a game starting, say) leaves it behind.
+	// A screen change under the modal closes it.
 	a.screen = screenLogin
 	renderOnce(t, a)
 	if a.shareOpen {
@@ -159,9 +151,8 @@ func TestGameShareModalInLobby(t *testing.T) {
 	}
 }
 
-// A game link with no name on it waits on the login screen — nobody plays
-// under a name they never saw — which says which game Play joins; a name on
-// the link goes straight through, as --name does.
+// A game link without a name waits on the login screen, which says which game
+// Play joins.
 func TestGameLinkWaitsForAName(t *testing.T) {
 	a := NewWithPicker(config.Config{JoinGameID: "game-1234-5678"}, nil, "", nil)
 	if a.autoLogin || a.loginEd.Text() != "" {
@@ -181,11 +172,16 @@ func TestGameLinkWaitsForAName(t *testing.T) {
 	}
 }
 
-// linkedGameServer starts a server with the lobby set up and a creator's
-// lobby on it, for the games a link will be sent to.
+// linkedGameServer starts a server with a creator's lobby on it.
 func linkedGameServer(t *testing.T) (url string, creator *lobby.Lobby) {
 	t.Helper()
 	url, _ = testutil.StartServer(t)
+	return url, lobbyOn(t, url, "alice")
+}
+
+// lobbyOn joins the lobby of the server at url as name.
+func lobbyOn(t *testing.T, url, name string) *lobby.Lobby {
+	t.Helper()
 	nc, err := nats.Connect(url)
 	if err != nil {
 		t.Fatal(err)
@@ -203,16 +199,16 @@ func linkedGameServer(t *testing.T) (url string, creator *lobby.Lobby) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	creator = lobby.New(js, kv, "alice", "alice")
-	if err := creator.Start(ctx); err != nil {
+	lb := lobby.New(js, kv, name, name)
+	if err := lb.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(creator.Stop)
-	return url, creator
+	t.Cleanup(lb.Stop)
+	return lb
 }
 
-// landWithLink sends a player to the server through a game link and waits
-// for the landing to settle: the game screen, or a note in the lobby.
+// landWithLink follows a game link and waits for the game screen or a note in
+// the lobby.
 func landWithLink(t *testing.T, url, player, gameID string) *App {
 	t.Helper()
 	a := linkApp(t, config.Config{NATSURL: url, PlayerName: player, JoinGameID: gameID})
@@ -225,16 +221,13 @@ func landWithLink(t *testing.T, url, player, gameID string) *App {
 	return a
 }
 
-// A game link's landing: the player lands in the lobby and takes a seat in
-// the game the link named — the emptiest team of a teams game — and is on
-// the game screen; a game the link named that is full, or that the server
-// never listed, is reported under the lobby banner with the player left in
-// the lobby.
+// A game link's landing takes a seat on the emptiest team. If the game is full
+// or unknown, the player stays in the lobby with a note.
 func TestLinkedGameJoins(t *testing.T) {
 	url, creator := linkedGameServer(t)
 	ctx := context.Background()
 
-	// An open teams game with the creator on team A: the link lands on B.
+	// The creator is on team A: the link lands on B.
 	teamsID, err := creator.CreateGame(ctx, config.GameSpec{Mode: config.ModeTeams, PlayerCount: 4, TeamCount: 2, TeamSize: 2, Rules: config.GameRules{Ghost: true}})
 	if err != nil {
 		t.Fatal(err)
@@ -260,8 +253,7 @@ func TestLinkedGameJoins(t *testing.T) {
 		t.Fatal("the landing must be one-shot")
 	}
 
-	// A one-seat open game the creator sits in: full, said so, and the
-	// player is left in the lobby.
+	// Full, by its creator.
 	fullID, err := creator.CreateGame(ctx, config.GameSpec{Mode: config.ModeCooperative, PlayerCount: 1, Rules: config.GameRules{Ghost: true}})
 	if err != nil {
 		t.Fatal(err)
@@ -277,7 +269,7 @@ func TestLinkedGameJoins(t *testing.T) {
 		t.Fatalf("screen %v note %q, want the lobby and a note naming the full game", screen, note)
 	}
 
-	// A game this server never listed: the lobby, with the note.
+	// A game this server never listed.
 	origWait := linkedJoinWait
 	linkedJoinWait = 300 * time.Millisecond
 	t.Cleanup(func() { linkedJoinWait = origWait })

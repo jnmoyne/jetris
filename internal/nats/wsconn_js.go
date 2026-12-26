@@ -12,22 +12,20 @@ import (
 	"time"
 )
 
-// wsConn presents a browser WebSocket as a net.Conn carrying a raw byte
-// stream: every binary message received is queued as a chunk for Read, and
-// every Write is sent as one binary message. Message boundaries are not
-// meaningful to nats.go, which parses a stream.
+// wsConn presents a browser WebSocket as a net.Conn: a byte stream, message
+// boundaries meaning nothing.
 type wsConn struct {
 	ws js.Value
 
 	mu       sync.Mutex
 	chunks   [][]byte // received, not yet consumed
-	err      error    // set once the socket closes or errors
+	err      error    // set once the socket is closed
 	notify   chan struct{}
 	closed   chan struct{}
 	once     sync.Once
-	deadline time.Time // read deadline (zero = none)
+	deadline time.Time // of reads, zero = none
 
-	funcs         []js.Func // event handlers to release on Close
+	handlers      map[string]js.Func
 	local, remote wsAddr
 }
 
@@ -36,9 +34,8 @@ type wsAddr string
 func (a wsAddr) Network() string { return "websocket" }
 func (a wsAddr) String() string  { return string(a) }
 
-// dialWebSocket opens url and waits (up to timeout) for the socket to be
-// open. Errors from the browser are opaque ("WebSocket error"), so the
-// message names the URL, which is what a player needs to see.
+// dialWebSocket opens url. The browser says nothing about what went wrong, so
+// errors name the URL.
 func dialWebSocket(url string, timeout time.Duration) (net.Conn, error) {
 	wsCtor := js.Global().Get("WebSocket")
 	if !wsCtor.Truthy() {
@@ -59,43 +56,43 @@ func dialWebSocket(url string, timeout time.Duration) (net.Conn, error) {
 	}
 	opened := make(chan struct{}, 1)
 
-	onOpen := js.FuncOf(func(this js.Value, args []js.Value) any {
-		select {
-		case opened <- struct{}{}:
-		default:
-		}
-		return nil
-	})
-	onMessage := js.FuncOf(func(this js.Value, args []js.Value) any {
-		data := args[0].Get("data")
-		u8 := js.Global().Get("Uint8Array").New(data)
-		b := make([]byte, u8.Get("byteLength").Int())
-		js.CopyBytesToGo(b, u8)
-		c.mu.Lock()
-		c.chunks = append(c.chunks, b)
-		c.mu.Unlock()
-		c.wake()
-		return nil
-	})
-	onClose := js.FuncOf(func(this js.Value, args []js.Value) any {
-		reason := ""
-		if len(args) > 0 {
-			if r := args[0].Get("reason"); r.Truthy() {
-				reason = ": " + r.String()
+	c.handlers = map[string]js.Func{
+		"onopen": js.FuncOf(func(this js.Value, args []js.Value) any {
+			select {
+			case opened <- struct{}{}:
+			default:
 			}
-		}
-		c.fail(fmt.Errorf("websocket %s closed%s", url, reason))
-		return nil
-	})
-	onError := js.FuncOf(func(this js.Value, args []js.Value) any {
-		c.fail(fmt.Errorf("websocket %s: connection error", url))
-		return nil
-	})
-	c.funcs = []js.Func{onOpen, onMessage, onClose, onError}
-	ws.Set("onopen", onOpen)
-	ws.Set("onmessage", onMessage)
-	ws.Set("onclose", onClose)
-	ws.Set("onerror", onError)
+			return nil
+		}),
+		"onmessage": js.FuncOf(func(this js.Value, args []js.Value) any {
+			data := args[0].Get("data")
+			u8 := js.Global().Get("Uint8Array").New(data)
+			b := make([]byte, u8.Get("byteLength").Int())
+			js.CopyBytesToGo(b, u8)
+			c.mu.Lock()
+			c.chunks = append(c.chunks, b)
+			c.mu.Unlock()
+			c.wake()
+			return nil
+		}),
+		"onclose": js.FuncOf(func(this js.Value, args []js.Value) any {
+			reason := ""
+			if len(args) > 0 {
+				if r := args[0].Get("reason"); r.Truthy() {
+					reason = ": " + r.String()
+				}
+			}
+			c.fail(fmt.Errorf("websocket %s closed%s", url, reason))
+			return nil
+		}),
+		"onerror": js.FuncOf(func(this js.Value, args []js.Value) any {
+			c.fail(fmt.Errorf("websocket %s: connection error", url))
+			return nil
+		}),
+	}
+	for event, f := range c.handlers {
+		ws.Set(event, f)
+	}
 
 	select {
 	case <-opened:
@@ -110,7 +107,6 @@ func dialWebSocket(url string, timeout time.Duration) (net.Conn, error) {
 	}
 }
 
-// wake nudges a blocked Read (coalescing: one pending wake is enough).
 func (c *wsConn) wake() {
 	select {
 	case c.notify <- struct{}{}:
@@ -118,7 +114,7 @@ func (c *wsConn) wake() {
 	}
 }
 
-// fail records the terminal error and unblocks readers; first error wins.
+// fail records the first error and unblocks readers.
 func (c *wsConn) fail(err error) {
 	c.once.Do(func() {
 		c.mu.Lock()
@@ -150,13 +146,7 @@ func (c *wsConn) Read(p []byte) (int, error) {
 
 		var timer <-chan time.Time
 		if !deadline.IsZero() {
-			d := time.Until(deadline)
-			if d <= 0 {
-				return 0, errTimeout
-			}
-			t := time.NewTimer(d)
-			defer t.Stop()
-			timer = t.C
+			timer = time.After(time.Until(deadline))
 		}
 		select {
 		case <-c.notify:
@@ -173,7 +163,7 @@ func (c *wsConn) Write(p []byte) (int, error) {
 		return 0, c.err
 	default:
 	}
-	if c.ws.Get("readyState").Int() != 1 { // 1 = OPEN
+	if c.ws.Get("readyState").Int() != 1 { // OPEN
 		return 0, io.ErrClosedPipe
 	}
 	u8 := js.Global().Get("Uint8Array").New(len(p))
@@ -186,11 +176,12 @@ func (c *wsConn) Write(p []byte) (int, error) {
 
 func (c *wsConn) Close() error {
 	c.fail(io.EOF)
-	_ = jsTry(func() { c.ws.Call("close") })
-	for _, f := range c.funcs {
+	for event, f := range c.handlers {
+		c.ws.Set(event, js.Null()) // the browser has yet to fire "close"
 		f.Release()
 	}
-	c.funcs = nil
+	c.handlers = nil
+	_ = jsTry(func() { c.ws.Call("close") })
 	return nil
 }
 
@@ -202,15 +193,14 @@ func (c *wsConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	c.deadline = t
 	c.mu.Unlock()
-	c.wake() // re-evaluate a blocked Read against the new deadline
+	c.wake()
 	return nil
 }
 
-// SetWriteDeadline is a no-op: WebSocket sends are buffered by the browser
-// and never block.
+// SetWriteDeadline is a no-op: the browser buffers, so sends never block.
 func (c *wsConn) SetWriteDeadline(t time.Time) error { return nil }
 
-// errTimeout satisfies net.Error so nats.go treats it like a socket timeout.
+// errTimeout is a net.Error, so nats.go takes it for a socket timeout.
 var errTimeout net.Error = &timeoutError{}
 
 type timeoutError struct{}
@@ -219,7 +209,6 @@ func (*timeoutError) Error() string   { return "i/o timeout" }
 func (*timeoutError) Timeout() bool   { return true }
 func (*timeoutError) Temporary() bool { return true }
 
-// jsTry runs f, converting a thrown JavaScript exception into an error.
 func jsTry(f func()) (err error) {
 	defer func() {
 		if r := recover(); r != nil {

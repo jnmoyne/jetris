@@ -1,8 +1,8 @@
-"""Leaving a running game cleanly, against a live JetStream server."""
+"""Leaving a running game, on a live server."""
 
 import pytest
 from conftest import needs_server
-from server_helpers import ServerEnv, stream_cells
+from server_helpers import ServerEnv
 
 from python_mk2.consts import MODE_COOPERATIVE
 from python_mk2.wire import players_of, to_obj
@@ -17,10 +17,8 @@ async def listing_players(g):
 
 @pytest.mark.parametrize("invite_only", [False, True], ids=["open-frees-seat", "invite-keeps-seat"])
 async def test_leave_running(invite_only):
-    """Stopped mid-game in an OPEN game, the agent vacates its own piece
-    before freeing its seat: the board keeps no cell of ours, the listing no
-    seat. An invite game's seat is kept for the player to rejoin: the piece
-    is vacated, the seat stays."""
+    """Stopped mid-game, the agent vacates its piece, then frees its seat: an invite
+    game's is kept, for the player to rejoin."""
     async with ServerEnv() as env:
         g = await env.shared_test_game(MODE_COOPERATIVE, 0, 2)
         await env.leave_test_listing(g, invite_only)
@@ -30,7 +28,7 @@ async def test_leave_running(invite_only):
             assert g.piece is not None
         g.a.stop()
         await g.leave_running()
-        snap = await stream_cells(g)
+        snap = await g.fetch_board()
         assert snap, "the spawn's cells are on the stream, vacated"
         for at, (_, wc) in snap.items():
             assert not (wc.a and wc.pi == 0), f"a cell of ours left on the board at {at}"

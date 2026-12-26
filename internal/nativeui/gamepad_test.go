@@ -9,26 +9,16 @@ import (
 
 	"jetris/internal/config"
 	"jetris/internal/engine"
-	"jetris/internal/game"
 	"jetris/internal/gamepad"
-	"jetris/internal/lobby"
 	"jetris/internal/prefs"
 )
 
-// newGamepadGame is a game in progress with a fake controller: a T at Col 4
-// (four columns of room to its left), DAS 60 / ARR 0 like the keyboard's
-// tests, the start frame laid out. The pad's edges are dispatched on the
-// same DAS/ARR machines as the keys, through the same frames.
+// newGamepadGame is a game in progress with a fake controller: a T with four
+// columns to its left, DAS 60 and ARR 0.
 func newGamepadGame(t *testing.T) (*App, *gamepad.FakeSource, *input.Router, time.Time) {
 	t.Helper()
-	a := newTestApp()
+	a := pieceApp()
 	a.SetHandling(60, 0, defaultSDF, defaultDropGuardMs)
-	a.eng = engine.New(nil, "g1", "alice", "bob", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
-	a.eng.SeedActivePiece(game.Piece{Type: game.PieceT, Row: 8, Col: 4})
-	a.gamePlayers = []lobby.PlayerSummary{{PlayerID: "alice", Name: "alice", Ready: true}}
-	a.readyPlayers = a.gamePlayers
-	a.screen = screenGame
-	a.gameStatus = string(config.GameStatusInProgress)
 	pad := a.gamepad.(*gamepad.FakeSource)
 	r := new(input.Router)
 	base := time.Unix(7000, 0)
@@ -36,9 +26,7 @@ func newGamepadGame(t *testing.T) (*App, *gamepad.FakeSource, *input.Router, tim
 	return a, pad, r, base
 }
 
-// TestGamepadDPadDAS: the D-pad's left is the ← key — one shift on the
-// press, the slide to the wall when DAS expires (ARR 0), nothing more while
-// held, and the release stops the machine.
+// The D-pad's left behaves as the ← key.
 func TestGamepadDPadDAS(t *testing.T) {
 	a, pad, r, base := newGamepadGame(t)
 	buffered := func() int { return len(a.eng.BufferedMoves()) }
@@ -73,9 +61,7 @@ func TestGamepadDPadDAS(t *testing.T) {
 	}
 }
 
-// TestGamepadStickAndDPadShareOneMove: the stick's left and the D-pad's are
-// one move — the second press adds nothing, and the machine only lets go
-// when both have.
+// The machine lets go only when both buttons have.
 func TestGamepadStickAndDPadShareOneMove(t *testing.T) {
 	a, pad, r, base := newGamepadGame(t)
 	buffered := func() int { return len(a.eng.BufferedMoves()) }
@@ -92,7 +78,7 @@ func TestGamepadStickAndDPadShareOneMove(t *testing.T) {
 	if a.shift.dir != -1 {
 		t.Fatal("letting the D-pad go while the stick is still pushed stopped the slide")
 	}
-	// DAS from the first press (+10) expires at +70: the slide.
+	// DAS counts from the first press.
 	gameFrameAt(a, r, base.Add(80*ms))
 	if buffered() != 4 {
 		t.Fatalf("after the DAS expiry: %d moves buffered, want 4", buffered())
@@ -104,9 +90,7 @@ func TestGamepadStickAndDPadShareOneMove(t *testing.T) {
 	}
 }
 
-// TestGamepadButtons: the face buttons turn, the shoulders hold, the D-pad's
-// down soft-drops — each on the press, once — and a press and release
-// inside one frame still counts.
+// Each button makes its move once, even pressed and released inside one frame.
 func TestGamepadButtons(t *testing.T) {
 	a, pad, r, base := newGamepadGame(t)
 	steps := []struct {
@@ -133,7 +117,6 @@ func TestGamepadButtons(t *testing.T) {
 			t.Fatalf("%v buffered %v, want %v", s.b, got[i], s.want)
 		}
 	}
-	// Back and Start make no move.
 	pad.Press(gamepad.Start)
 	pad.Press(gamepad.Back)
 	gameFrameAt(a, r, base.Add(100*ms))
@@ -142,8 +125,6 @@ func TestGamepadButtons(t *testing.T) {
 	}
 }
 
-// TestGamepadHardDropOncePerPress: a held hard-drop button drops once; the
-// D-pad's up and the North button both drop.
 func TestGamepadHardDropOncePerPress(t *testing.T) {
 	a, pad, r, base := newGamepadGame(t)
 	buffered := func() int { return len(a.eng.BufferedMoves()) }
@@ -166,9 +147,8 @@ func TestGamepadHardDropOncePerPress(t *testing.T) {
 	}
 }
 
-// TestGamepadIgnoredWhileNotPlaying: before the start the pad's presses are
-// spent and not answered, and the release that follows once the game is on
-// is a stray.
+// Presses before the start are spent, and their releases once the game is on
+// are strays.
 func TestGamepadIgnoredWhileNotPlaying(t *testing.T) {
 	a, pad, r, base := newGamepadGame(t)
 	a.gameStatus = string(config.GameStatusStarting)
@@ -191,8 +171,7 @@ func TestGamepadIgnoredWhileNotPlaying(t *testing.T) {
 	}
 }
 
-// TestGamepadDrivesWhileChatFocused: the pad cannot type, so it keeps the
-// piece while the chat has the keys.
+// A pad cannot type, so it keeps the piece while the chat has the keys.
 func TestGamepadDrivesWhileChatFocused(t *testing.T) {
 	a, pad, r, base := newGamepadGame(t)
 	a.chatShown = true
@@ -208,8 +187,7 @@ func TestGamepadDrivesWhileChatFocused(t *testing.T) {
 	}
 }
 
-// TestGamepadLegend: the GAMEPAD section joins the legend, last, once a pad
-// has spoken; without the hold rule it has no hold line.
+// The GAMEPAD section appears once a pad has spoken.
 func TestGamepadLegend(t *testing.T) {
 	a, pad, r, base := newGamepadGame(t)
 	if secs := a.controlsSections(true, false); len(secs) != 2 {

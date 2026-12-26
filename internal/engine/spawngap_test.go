@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,53 +11,25 @@ import (
 
 	"jetris/internal/config"
 	"jetris/internal/game"
-	natspkg "jetris/internal/nats"
 	"jetris/internal/testutil"
 )
 
-// A beta player on a far server (Batch RTT 189 ms) playing at their own top
-// speed: the piece is hard dropped and the next piece's inputs — a rotation,
-// the drop — are pressed before that piece is on the board, because on that
-// link the drop's commit and the spawn behind it are a round trip each.
-// Those presses must land on the next piece, in order, not vanish.
+// On a far server (a 190 ms round trip) the next piece's keys are pressed before it is on the board:
+// they must land on it, in order.
 
-// slowCompetitiveEngine is one competitive player's engine over a link with
-// the given one-way delay, in the UI's default publishing mode (Optimistic
-// async, one batch in flight).
+// slowCompetitiveEngine is a competitive engine behind the given one-way delay, in the UI's default
+// mode: optimistic, one batch in flight.
 func slowCompetitiveEngine(t *testing.T, gameID string, oneWay time.Duration) *Engine {
 	e, _ := slowCompetitiveEngineJS(t, gameID, oneWay)
 	return e
 }
 
-// slowCompetitiveEngineJS is slowCompetitiveEngine returning the direct
-// (undelayed) JetStream handle too, for traffic beside the engine's.
+// slowCompetitiveEngineJS also returns the undelayed JetStream handle.
 func slowCompetitiveEngineJS(t *testing.T, gameID string, oneWay time.Duration) (*Engine, jetstream.JetStream) {
 	t.Helper()
-	url, _ := testutil.StartServer(t)
-	nc, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
-		t.Fatal(err)
-	}
-	meta := config.GameMeta{
-		GameID: gameID, Mode: config.ModeCompetitive, PlayerCount: 2,
-		Seed: 5, Status: config.GameStatusInProgress,
-		CreatorID: "alice", CreatedAt: time.Now(), StartedAt: time.Now(),
-	}
-	data, _ := json.Marshal(meta)
-	if err := natspkg.PublishMeta(ctx, js, gameID, data, 0); err != nil {
-		t.Fatal(err)
-	}
+	js := newGame(t, gameID, config.GameMeta{Mode: config.ModeCompetitive, PlayerCount: 2, Seed: 5})
 
-	slowNC, err := nats.Connect(testutil.StartLagProxy(t, url, oneWay))
+	slowNC, err := nats.Connect(testutil.StartLagProxy(t, js.Conn().ConnectedUrl(), oneWay))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,28 +41,21 @@ func slowCompetitiveEngineJS(t *testing.T, gameID string, oneWay time.Duration) 
 	e := New(slowJS, gameID, "alice", "bob", config.ModeCompetitive, ModePlayer, 0, 0, 0)
 	e.SetPublishMode(PublishOptimistic)
 	e.SetInflightLimit(1)
-	if err := e.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(e.Stop)
+	start(t, e)
 	waitUntil(t, 10*time.Second, func() bool { return e.HasActivePiece() }, "the first piece")
 	return e, js
 }
 
 const (
 	farOneWay = 95 * time.Millisecond // a 190 ms round trip
-	gapPieces = 6                     // drops in a row: the loss is a race, run it a few times
+	gapPieces = 6                     // drops in a row: the loss is a race
 )
 
-// waitForPiece waits for piece idx to be on the board.
 func waitForPiece(t *testing.T, e *Engine, idx uint64) {
 	t.Helper()
 	waitUntil(t, 5*time.Second, func() bool { return e.PieceIdx() == idx && e.HasActivePiece() }, "the next piece")
 }
 
-// TestSpawnGapRotationLandsOnNextPiece: the rotation pressed for the next
-// piece while the dropped one's lock is still round-tripping is the next
-// piece's — it spawns rotated.
 func TestSpawnGapRotationLandsOnNextPiece(t *testing.T) {
 	e := slowCompetitiveEngine(t, "spawn-gap-rotate", farOneWay)
 	for i := uint64(0); i < gapPieces; i++ {
@@ -99,7 +63,7 @@ func TestSpawnGapRotationLandsOnNextPiece(t *testing.T) {
 		time.Sleep(farOneWay / 2) // inside the drop's round trip
 		e.RotateCW()
 		waitForPiece(t, e, i+1)
-		time.Sleep(3 * farOneWay) // every chance for the queued move to be applied
+		time.Sleep(3 * farOneWay) // time for the queued move to be applied
 		p := e.Playfield().ActivePieceForPlayer(0)
 		if p == nil {
 			t.Fatalf("piece %d: no piece after the spawn", i+1)
@@ -110,16 +74,14 @@ func TestSpawnGapRotationLandsOnNextPiece(t *testing.T) {
 	}
 }
 
-// TestSpawnGapHardDropLandsOnNextPiece: the drop pressed for the next piece
-// during the gap drops the next piece the moment it is there.
 func TestSpawnGapHardDropLandsOnNextPiece(t *testing.T) {
 	e := slowCompetitiveEngine(t, "spawn-gap-drop", farOneWay)
 	for i := uint64(0); i < gapPieces; i++ {
 		waitForPiece(t, e, 2*i)
 		e.HardDrop()
 		time.Sleep(farOneWay / 2)                   // inside the drop's round trip
-		e.HardDrop()                                // the next piece's, pressed a round trip early
-		deadline := time.Now().Add(2 * time.Second) // gravity alone (1 s a row at level 1) cannot lock a piece in this time
+		e.HardDrop()                                // the next piece's, a round trip early
+		deadline := time.Now().Add(2 * time.Second) // gravity alone (1 s a row) cannot lock a piece in this time
 		for time.Now().Before(deadline) && e.PieceIdx() < 2*i+2 {
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -129,8 +91,7 @@ func TestSpawnGapHardDropLandsOnNextPiece(t *testing.T) {
 	}
 }
 
-// TestSpawnGapEngineLockHeldForARoundTrip measures how long the engine's
-// lock is held across the spawn's publish: the UI frame blocks on it.
+// The UI frame blocks on e.mu: it must not be held across the spawn's publish.
 func TestSpawnGapEngineLockHeldForARoundTrip(t *testing.T) {
 	e := slowCompetitiveEngine(t, "spawn-gap-lock", farOneWay)
 	e.HardDrop()
@@ -150,24 +111,14 @@ func TestSpawnGapEngineLockHeldForARoundTrip(t *testing.T) {
 	}
 }
 
-// TestFarServerDropBehindStepsOnBusyStream: the beta player's second clip —
-// a piece moved twice and dropped, the drop drawn at once, then the piece
-// snapping back into the headroom and landing again a round trip or two
-// later. The steps ahead of a queued drop go out behind the batch in flight
-// with GUESSED expectations, and on a far server the hard agent's writes to
-// its own cells land in the game stream during the round trip, so the guess
-// is wrong: the batch is rejected as a lost race and repaired. In a
-// competitive game nobody else writes the player's cells, so the guess
-// protects nothing: those cells go out with no expectation instead, and
-// the drop lands once, without a flash.
+// A competitive board has no other writer: cells in flight go out with no expectation, or the
+// opponent's writes in the same stream would make every guess wrong, and the drop would snap back.
 func TestFarServerDropBehindStepsOnBusyStream(t *testing.T) {
 	e, js := slowCompetitiveEngineJS(t, "far-busy-drop", farOneWay)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// The opponent, busy: a write to its own board every 10 ms — a hard
-	// agent's rate — on the undelayed link, so it lands in the stream
-	// while the player's batches are still on the wire.
+	// The opponent writes to its own board every 10 ms, on the undelayed link.
 	go func() {
 		cell, _ := game.Cell{Occupied: true, Active: true, PieceType: game.PieceL, PlayerIdx: 1}.Marshal()
 		for i := 0; ctx.Err() == nil; i++ {

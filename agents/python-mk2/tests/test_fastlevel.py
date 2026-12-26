@@ -1,6 +1,5 @@
-"""A piece planned again where it stands: its placements are counted from the
-orientation it is in, so a piece wedged in a turned one still has somewhere
-to go: with none at all a plan reads as a top-out, and ends the game."""
+"""A piece planned again where it stands, and gravity faster than the fixed time
+constants."""
 
 import random
 import time
@@ -25,9 +24,8 @@ from python_mk2.wire import WireCell
 
 
 def wedged_t(g):
-    """A T piece standing in orientation 3 in a slot none of its other
-    orientations fit in: the cell to its right is filled, which is in the way
-    of orientations 0, 1 and 2 at that anchor alike."""
+    """A T standing in orientation 3 in a slot where a filled cell to its right rules
+    out its other orientations."""
     p = Active(2, 3, 10, 4)
     g.locked[(p.row + 1, p.col + 2)] = WireCell(o=True, t=1)
     return p
@@ -70,20 +68,18 @@ def test_packed_search_matches_the_reference_from_any_orientation():
             turned += s_orient != 0
         checked += len(ref)
     assert checked > 3000 and turned > 50
-    # At its spawn a piece stands in orientation 0: the default.
     g = random_grid(random.Random(3))
     for pt in range(7):
         assert enumerate_placements(g, pt, SPAWN_ROW, 3) == enumerate_placements(g, pt, SPAWN_ROW, 3, 0)
 
 
 async def test_replan_of_a_wedged_piece_is_not_a_top_out():
-    """With nothing to choose from, plan reports a top-out, and play_pieces
-    ends the game on it: for the whole crew, on a cooperative board, however
-    low the stack."""
+    """With nothing to choose from, plan reports a top-out, which ends the game for the
+    whole crew."""
     g = make_game(w=10, h=24)
     p = wedged_t(g)
-    pl, _, ok = await g.plan(p, 0)
-    assert ok, "no placement for a piece standing on a nearly empty board: read as a top-out"
+    pl, _ = await g.plan(p, 0)
+    assert pl is not None, "no placement for a piece standing on a nearly empty board: read as a top-out"
     assert pl.orient == p.orient
 
 
@@ -91,7 +87,6 @@ async def test_replan_of_a_wedged_piece_is_not_a_top_out():
 
 
 def at_level(g, level):
-    """Set a cooperative crew's level."""
     g.mode = MODE_COOPERATIVE
     g.total_lines = (level - 1) * LINES_PER_LEVEL
 
@@ -103,9 +98,7 @@ def hard_coord_game():
 
 
 def test_think_pause_follows_gravity():
-    # Gravity does not wait for the think pause: the pause is the
-    # difficulty's while the level leaves it that long, and no longer than a
-    # few rows take once it does not.
+    # The think pause is the difficulty's, but no longer than a few rows take to fall.
     g = hard_coord_game()
     g.a.rng = None
     at_level(g, 5)
@@ -119,15 +112,14 @@ def test_think_pause_follows_gravity():
 
 
 def test_the_plan_is_priced_from_where_the_piece_will_be():
-    # The walk starts where gravity will have taken the piece by the time it
-    # moves, and the plan is priced from there: a column the stack walls off
-    # from that depth is out of reach, however open the spawn row is.
+    # The walk is priced from where gravity will have the piece by the time it moves: a
+    # column walled off from that depth is out of reach.
     g = hard_coord_game()
     at_level(g, MAX_LEVEL)
     now = time.monotonic()
     p = Active(1, 0, SPAWN_ROW, g.spawn_c)  # an O
     wall = g.spawn_c + 4
-    lock_column(g, wall, 8)  # a wall from row 8 down, a column clear of the piece
+    lock_column(g, wall, 8)  # a wall from row 8 down
     far = (0, wall + 1)
 
     assert g.fallen_at(p, now) == p, "no gravity clock yet: the piece is where it stands"
@@ -150,10 +142,8 @@ def test_the_plan_is_priced_from_where_the_piece_will_be():
 
 
 def test_waits_end_while_the_piece_has_air():
-    # A wait goes on while gravity does. It ends while the piece still has
-    # air to walk in (a claim's estimate or the right of way is no use to a
-    # piece on the stack) and is what it always was where the level leaves
-    # the time, or the piece stands on something.
+    # A wait ends while the piece still has air to walk in, however long the claim or the
+    # right of way would have it wait.
     g = hard_coord_game()
     now = time.monotonic()
     g.my_prio = 20
@@ -168,7 +158,7 @@ def test_waits_end_while_the_piece_has_air():
     assert g.block_patience([1], now) == DEP_WAIT_TIMEOUT, "level 5, a later claim: theirs to move"
 
     at_level(g, 14)
-    _, fell, _ = g.fall_rows(p, g.height())
+    _, fell, _ = g.fall_rows(p, g.h)
     air = fell * g.gravity_now()
     assert fell >= 10 and air < DEP_WAIT_MIN, "the air is shorter than the shortest wait (the premise)"
     assert g.dep_timeout() == pytest.approx(air)
@@ -176,15 +166,15 @@ def test_waits_end_while_the_piece_has_air():
     del g.claims[1]
     assert g.block_patience([1], now) == pytest.approx(air), "a silent piece"
 
-    # Standing on the floor, the piece is not sinking: the wait is the claim's.
+    # On the floor the piece is not sinking: the wait is the claim's.
     g.next_gravity = now
     g.piece = g.fallen_at(p, now + 60)
     assert g.block_patience([1], now) == BLOCK_PATIENCE_SILENT
 
 
 def test_lock_delay_follows_gravity():
-    # The lock delay is the time a crewmate's piece needs to fall out of the
-    # way: half a second at most, and less at a level that drops it sooner.
+    # Half a second at most, and less at a level that drops a crewmate's piece out of the
+    # way sooner.
     g = hard_coord_game()
     at_level(g, 5)
     assert g.lock_delay_now() == LOCK_DELAY
@@ -192,5 +182,5 @@ def test_lock_delay_follows_gravity():
     d13 = g.lock_delay_now()
     at_level(g, MAX_LEVEL)
     d15 = g.lock_delay_now()
-    assert d15 == pytest.approx(g.height() * gravity_interval(MAX_LEVEL))
+    assert d15 == pytest.approx(g.h * gravity_interval(MAX_LEVEL))
     assert 4 * g.a.tn.move_delay <= d15 < d13 < LOCK_DELAY

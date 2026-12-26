@@ -1,34 +1,32 @@
-"""One write a cell, in a transform's batch, against a live JetStream
-server: a collapse or a raise moves the falling pieces with the stack, and a
-piece moves INTO cells the batch also empties."""
+"""One write a cell in a transform's batch, on a live server: a collapse or a raise
+may move a piece INTO cells the same batch empties, and a cell written twice either
+fails its own expectation or loses the piece's half."""
 
 from conftest import needs_server
 from server_helpers import ServerEnv
 
 from python_mk2.consts import MODE_COOPERATIVE, MODE_TEAMS
 from python_mk2.path import Active
-from python_mk2.wire import CellUpd, WireCell
+from python_mk2.wire import CellUpd, WireCell, active_cell
 
 pytestmark = needs_server
 
 
 async def seed_board(g):
-    """Write the replica's board to the stream (the settled cells, our piece
-    and the teammates') as the board a transform starts from, and take the
-    cells' sequences from the write. Caller holds g.mu."""
+    """Write our view of the board to the stream, and take the cells' sequences from it.
+    Caller holds g.mu."""
     cells = [CellUpd(at, wc) for at, wc in g.locked.items()]
     for pi, p in g.others_piece.items():
         wc = WireCell(t=p.pt, a=True, r=p.orient, ar=p.row, ac=p.col, pi=pi)
         cells += [CellUpd(c, wc) for c in p.cells()]
     if g.piece is not None:
-        cells += [CellUpd(c, g.active_payload(g.piece)) for c in g.piece.cells()]
+        cells += [CellUpd(c, active_cell(g.piece, g.idx)) for c in g.piece.cells()]
     await g.publish_batch(cells, True)
     g.reindex_others()
 
 
 def assert_piece_on_stream(snap, owner, p):
-    """The stream holds the piece whole, as owner's: each of its four cells
-    an active cell of that seat, at that anchor."""
+    """The stream holds the piece whole, as owner's."""
     for c in p.cells():
         wc = snap[c][1] if c in snap else None
         assert wc is not None and wc.a and wc.pi == owner and (wc.ar, wc.ac) == (p.row, p.col), \
@@ -36,10 +34,9 @@ def assert_piece_on_stream(snap, owner, p):
 
 
 def stack_under_a_piece(g):
-    """Five full rows, the top one short of a cell (four clear, one stays),
-    and a teammate's O a row above the stack: shifted four rows down, it
-    lands on cells the stack held."""
-    h = g.height()
+    """Four full rows and one short of a cell, and a teammate's O a row above: four rows
+    down, it lands on cells the stack held."""
+    h = g.h
     for r in range(h - 5, h):
         for c in range(g.w):
             g.locked[(r, c)] = WireCell(o=True, t=1)
@@ -50,21 +47,15 @@ def stack_under_a_piece(g):
 
 
 async def test_coop_clear_shifts_a_piece_onto_the_stack():
-    """A collapse carries the teammates' falling pieces down with the stack,
-    and a piece that hung just over it shifts into cells the stack held:
-    emptied by the settled cells' diff, taken by the piece. Written twice in
-    the one batch, the cell's second write could never meet its expectation:
-    the clear was refused every time it was tried, by every seat, and the
-    rows stood full. One write a cell: the clear commits, the piece whole."""
     async with ServerEnv() as env:
         g = await env.shared_test_game(MODE_COOPERATIVE, 0, 2)
         async with g.mu:
-            h = g.height()
+            h = g.h
             theirs = stack_under_a_piece(g)
             await seed_board(g)
             rows = g.completed_rows_shared()
             assert len(rows) == 4, f"completed rows: {rows}, want the bottom four"
-            assert await g.clear_rows_coop(rows) == 4
+            assert await g.collapse_rows(rows) == 4
             snap = await g.fetch_board()
             shifted = Active(theirs.pt, theirs.orient, theirs.row + 4, theirs.col)
             assert_piece_on_stream(snap, 1, shifted)
@@ -77,11 +68,7 @@ async def test_coop_clear_shifts_a_piece_onto_the_stack():
 
 
 async def test_gated_clear_shifts_a_piece_onto_the_stack():
-    """The same collapse behind the board's gate (a team's board, a crew's
-    whose floor rises): there the teammate's cells are guarded and the
-    settled cells are not, and the cell written twice (the piece's, then the
-    empty one the diff ordered last) left the piece on the wire short of the
-    cells it had shifted into."""
+    """Behind the gate too (a team's board, a crew's whose floor rises)."""
     async with ServerEnv() as env:
         g = await env.shared_test_game(MODE_TEAMS, 0, 2)
         async with g.mu:
@@ -98,19 +85,14 @@ async def test_gated_clear_shifts_a_piece_onto_the_stack():
 
 
 async def test_garbage_lifts_a_piece_into_anothers_cells():
-    """A raise lifts every falling piece clear of the risen stack, and the
-    lifts cascade: ours, resting on the floor, rises into the cells the
-    teammate's piece right above it leaves. Those cells came twice in the
-    batch (taken by our piece, vacated by theirs) and the empty one, ordered
-    last, either failed its expectation (the raise refused, every time) or
-    won (our piece on the wire short of its top row). One write a cell: both
-    pieces whole."""
+    """The lifts of a raise cascade: ours, resting on the floor, rises into the cells the
+    teammate's piece right above it leaves."""
     async with ServerEnv() as env:
         g = await env.shared_test_game(MODE_TEAMS, 0, 2)
         g.holes = 1
         async with g.mu:
-            h = g.height()
-            ours = Active(1, 0, h - 2, 4)    # an O resting on the floor
+            h = g.h
+            ours = Active(1, 0, h - 2, 4)    # resting on the floor
             theirs = Active(1, 0, h - 4, 4)  # right above it
             g.piece = ours
             g.others_piece[1] = theirs
@@ -126,21 +108,15 @@ async def test_garbage_lifts_a_piece_into_anothers_cells():
 
 
 async def test_own_raise_that_lifts_our_piece_leaves_no_stray():
-    """A raise of our own that lifts our own piece is written through to our
-    view of our cells, like any other write of ours: the echo of a batch we
-    published is folded by nobody (fold_cell skips a sequence we already
-    hold), so the cells the piece left stayed ours in own_act: strays, for
-    the next write of the piece to sweep. That write vacated them with the
-    raise's own sequences, and one of them was the stack by then: the row
-    that had risen into the piece's place lost the cells under it (a 2v2 at
-    mixed round trips, the team being buried: a hole punched in the stack on
-    the write after every such raise)."""
+    """The cells our piece leaves when our own raise lifts it are no longer ours: the
+    raise's echo is folded by nobody, and the next write would sweep them as strays,
+    the stack that had risen into them included."""
     async with ServerEnv() as env:
         g = await env.shared_test_game(MODE_TEAMS, 0, 2)
         g.holes = 1
         settled = WireCell(o=True, t=3, pi=1)
         async with g.mu:
-            p = Active(2, 0, g.height() - 8, 3)  # a T
+            p = Active(2, 0, g.h - 8, 3)
             g.piece = p
             low = max(r for r, _ in p.cells())
             for c in range(1, g.w):  # the stack, right under the piece
@@ -152,8 +128,7 @@ async def test_own_raise_that_lifts_our_piece_leaves_no_stray():
             lifted = Active(p.pt, p.orient, p.row - 1, p.col)
             assert g.piece == lifted, f"our piece: {g.piece}, want it lifted to {lifted}"
             assert g.stray_own_cells() == [], "stray cells of ours after our own raise"
-            # The next write of the piece (a step aside) sweeps what it takes
-            # for strays of ours; none of them may be the stack.
+            # The next write of the piece sweeps what it takes for strays.
             assert await g.publish_piece_move(Active(lifted.pt, lifted.orient, lifted.row, lifted.col + 1))
             snap = await g.fetch_board()
             for c in range(1, g.w):

@@ -7,9 +7,8 @@ import (
 	"jetris/internal/engine"
 )
 
-// The countdown overlay must show only BEFORE the game starts — and never
-// resurrect at game end, when the status moves past in_progress to finished
-// while the last countdown value is still 0 (the spectator "stale GO!" bug).
+// The overlay shows only before the start: at the end the status has moved on
+// with the countdown still at 0 (a stale GO!).
 func TestCountdownVisible(t *testing.T) {
 	v := func(status string, countdown int, gameOver bool) gameView {
 		return gameView{status: status, countdown: countdown, gameOver: gameOver}

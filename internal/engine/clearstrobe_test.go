@@ -2,13 +2,13 @@ package engine
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"jetris/internal/config"
 )
 
-// strobedRows drains e.Updates and returns the rows of the first
-// UpdateRowsCleared found, or nil when none was emitted.
+// strobedRows drains e.Updates for the rows of the first UpdateRowsCleared, nil if none.
 func strobedRows(e *Engine) []int {
 	for {
 		select {
@@ -22,22 +22,7 @@ func strobedRows(e *Engine) []int {
 	}
 }
 
-func equalRows(a, b []int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// A teammate's line-clear event carries the cleared rows, and the receiving
-// engine on the shared board raises the same UpdateRowsCleared the clearer's
-// own lock did — so every crew member's board flashes the cleared lines, in
-// cooperative and in teams (own team only).
+// In teams, only for the own team's board.
 func TestTeammateLineClearStrobesSharedBoard(t *testing.T) {
 	rows := []int{22, 23}
 	cases := []struct {
@@ -66,7 +51,7 @@ func TestTeammateLineClearStrobesSharedBoard(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := New(nil, "g", "me", "", tc.mode, ModePlayer, 0, 0, 0)
 			e.handleGameEvent(context.Background(), tc.ev)
-			if got := strobedRows(e); !equalRows(got, tc.want) {
+			if got := strobedRows(e); !slices.Equal(got, tc.want) {
 				t.Fatalf("UpdateRowsCleared rows = %v, want %v", got, tc.want)
 			}
 		})

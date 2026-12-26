@@ -12,18 +12,16 @@ MODE_COOPERATIVE = 0
 MODE_COMPETITIVE = 1
 MODE_TEAMS = 2
 
-HEADROOM = 4               # hidden spawn rows 0..3
-PRESENCE_EVERY = 5.0       # seconds between presence heartbeats
-PRESENCE_TTL = 300.0       # per-message TTL on presence writes: a crashed peer's entry self-deletes
-INVITE_TTL = 120.0         # an invitation is fresh for two minutes
+HEADROOM = 4          # hidden spawn rows
+PRESENCE_EVERY = 5.0  # seconds
+PRESENCE_TTL = 300.0  # seconds; a crashed peer's entry expires
+INVITE_TTL = 120.0    # seconds an invitation stays fresh
 
-# The publish disciplines (--publish), the human client's MOVE PUBLISHING
-# switch: PUB_OPTIMISTIC is the default (pipeline.py).
+# The publish disciplines (--publish).
 PUB_PESSIMISTIC, PUB_OPTIMISTIC = range(2)
 
 
 def game_stream_name(game_id):
-    """The per-game stream all its subjects live under."""
     return "JETRIS_GAME_" + game_id
 
 

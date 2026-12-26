@@ -35,12 +35,12 @@ func setupJS(t *testing.T) jetstream.JetStream {
 	return js
 }
 
-// publishGameStream creates a small finished game stream: a meta write and two
-// cell writes cellGap apart (the gap is what the replay pacing test measures).
+// publishGameStream creates a finished game's stream: a meta and two cells
+// written cellGap apart.
 func publishGameStream(t *testing.T, js jetstream.JetStream, gameID string, cellGap time.Duration) {
 	t.Helper()
 	ctx := context.Background()
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := natspkg.CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 	meta, _ := json.Marshal(config.GameMeta{GameID: gameID, Status: config.GameStatusFinished})
@@ -51,15 +51,12 @@ func publishGameStream(t *testing.T, js jetstream.JetStream, gameID string, cell
 	if _, err := js.Publish(ctx, config.CoopCellSubject(gameID, 5, 1), cell); err != nil {
 		t.Fatal(err)
 	}
-	if cellGap > 0 {
-		time.Sleep(cellGap)
-	}
+	time.Sleep(cellGap)
 	if _, err := js.Publish(ctx, config.CoopCellSubject(gameID, 5, 2), cell); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// testRecord builds a one-player archive record with the given headline score.
 func testRecord(gameID string, mode config.GameMode, score int, agent bool) config.ArchiveRecord {
 	now := time.Now()
 	r := config.ArchiveRecord{
@@ -77,14 +74,12 @@ func testRecord(gameID string, mode config.GameMode, score int, agent bool) conf
 	return r
 }
 
-// archiveTestGame runs the game through the replay decision the way the real
-// archiver does: build the stream, decide/copy, publish the record, delete the
-// game stream.
-func archiveTestGame(t *testing.T, js jetstream.JetStream, rec config.ArchiveRecord) {
+// archiveTestGame plays the archiver: the replay, the record, the deletion.
+func archiveTestGame(t *testing.T, js jetstream.JetStream, kv jetstream.KeyValue, rec config.ArchiveRecord) {
 	t.Helper()
 	ctx := context.Background()
 	publishGameStream(t, js, rec.GameID, 0)
-	maybeArchiveReplay(ctx, js, nil, rec)
+	maybeArchiveReplay(ctx, js, kv, rec)
 	data, _ := json.Marshal(rec)
 	if _, err := js.Publish(ctx, config.ArchiveSubject, data); err != nil {
 		t.Fatal(err)
@@ -94,40 +89,32 @@ func archiveTestGame(t *testing.T, js jetstream.JetStream, rec config.ArchiveRec
 	}
 }
 
-// hasReplay reports whether the game's copy-complete marker is present on the
-// shared replay stream.
 func hasReplay(t *testing.T, js jetstream.JetStream, gameID string) bool {
 	t.Helper()
-	_, _, err := natspkg.GetReplayMarker(context.Background(), js, gameID)
+	s, err := js.Stream(context.Background(), config.ReplayStream)
 	if err == nil {
-		return true
+		_, _, err = natspkg.GetReplayMarkerOn(context.Background(), s, gameID)
 	}
-	if errors.Is(err, jetstream.ErrMsgNotFound) || errors.Is(err, jetstream.ErrStreamNotFound) {
-		return false
+	if err != nil && !errors.Is(err, jetstream.ErrMsgNotFound) && !errors.Is(err, jetstream.ErrStreamNotFound) {
+		t.Fatal(err)
 	}
-	t.Fatal(err)
-	return false
+	return err == nil
 }
 
-// The replay archiver keeps exactly the keep set: every bucket's top
-// config.ReplayTopN plus the config.ReplayRecentN most recent games overall.
-// A finishing game is always the most recent, so it always gets a replay; it
-// ages out of the recent set after ReplayRecentN more finishes unless it
-// ranks in its bucket's top N — and buckets are scoped per (mode,
-// with/without agents), so a fresh bucket's low scores are its top games.
+// Exactly the keep set has a replay: the top of every bucket and the most
+// recent games.
 func TestReplayKeepSetAndDisplacement(t *testing.T) {
 	js := setupJS(t)
 	ctx := context.Background()
 	const topN, recentN = config.ReplayTopN, config.ReplayRecentN
 	coop := func(i int) string { return fmt.Sprintf("coop-%02d", i) }
 
-	// Fill the coop/human bucket with topN+recentN games, scores rising with
-	// finish order: the top N are the newest N, the recent set the newest
-	// recentN, and the first topN games have aged out of both.
+	// Scores rise with the finish order, so the first topN games end up
+	// neither in the top nor recent.
 	total := topN + recentN
 	for i := 1; i <= total; i++ {
 		rec := testRecord(coop(i), config.ModeCooperative, i*100, false)
-		archiveTestGame(t, js, rec)
+		archiveTestGame(t, js, nil, rec)
 		if !hasReplay(t, js, rec.GameID) {
 			t.Fatalf("game %s should have a replay (it is the most recent)", rec.GameID)
 		}
@@ -142,9 +129,9 @@ func TestReplayKeepSetAndDisplacement(t *testing.T) {
 		t.Fatal("the bucket's #1 must have its replay")
 	}
 
-	// A game below the top-N cut: a replay for recency, aging the oldest
-	// recent-only game out; the top N are untouched.
-	archiveTestGame(t, js, testRecord("coop-low", config.ModeCooperative, 50, false))
+	// Below the top, so kept for being recent, which ages another game
+	// out.
+	archiveTestGame(t, js, nil, testRecord("coop-low", config.ModeCooperative, 50, false))
 	if !hasReplay(t, js, "coop-low") {
 		t.Fatal("a low score must still get a replay while it is recent")
 	}
@@ -155,12 +142,11 @@ func TestReplayKeepSetAndDisplacement(t *testing.T) {
 		t.Fatal("games still recent or still top must keep their replays")
 	}
 
-	// recentN games in ANOTHER bucket age every coop game out of the recent
-	// set: the coop top N survive on ranking alone, the rest are purged — and
-	// the competitive bucket, all ties, keeps its own newest N as its top.
+	// Another bucket ages every coop game out of the recent ones: the top
+	// survives. Its own games tie, so that its newest are its top.
 	comp := func(i int) string { return fmt.Sprintf("comp-%02d", i) }
 	for i := 1; i <= recentN; i++ {
-		archiveTestGame(t, js, testRecord(comp(i), config.ModeCompetitive, 10, false))
+		archiveTestGame(t, js, nil, testRecord(comp(i), config.ModeCompetitive, 10, false))
 	}
 	if hasReplay(t, js, "coop-low") || hasReplay(t, js, coop(total-topN)) {
 		t.Fatal("coop games outside the top N must lose their replay once no longer recent")
@@ -172,13 +158,10 @@ func TestReplayKeepSetAndDisplacement(t *testing.T) {
 		t.Fatal("every competitive game is still recent")
 	}
 
-	// One more sweep from a third bucket (coop with agents) ages the
-	// competitive games out: its top N — the newest N, by the newer-finish
-	// tie-break — stay, the older ones go, and the agent bucket's low scores
-	// are its own top games.
+	// A third bucket (with agents) ages the competitive games out.
 	agent := func(i int) string { return fmt.Sprintf("agent-%02d", i) }
 	for i := 1; i <= recentN; i++ {
-		archiveTestGame(t, js, testRecord(agent(i), config.ModeCooperative, 10, true))
+		archiveTestGame(t, js, nil, testRecord(agent(i), config.ModeCooperative, 10, true))
 	}
 	if hasReplay(t, js, comp(1)) || hasReplay(t, js, comp(recentN-topN)) {
 		t.Fatal("competitive games outside their top N must lose their replay once no longer recent")
@@ -190,8 +173,6 @@ func TestReplayKeepSetAndDisplacement(t *testing.T) {
 		t.Fatal("agent games are recent; the coop top N is still top")
 	}
 
-	// The listing names exactly the keep set: coop top N, competitive top
-	// N, and the recentN agent games (their top N among them).
 	ids, err := natspkg.ListReplayGameIDs(ctx, js)
 	if err != nil {
 		t.Fatal(err)
@@ -201,11 +182,8 @@ func TestReplayKeepSetAndDisplacement(t *testing.T) {
 	}
 }
 
-// A replay is the game's whole stream copied into the shared replay stream
-// under its "jetris.replay.<id>." prefix: subjects remapped, payloads
-// verbatim, and — the property original-speed playback rests on — every
-// copy carrying its ORIGINAL stream timestamp in the config.ReplayTsHeader
-// header. Purging the prefix removes the whole replay, marker included.
+// A copy keeps the payloads and, in config.ReplayTsHeader, the timestamps,
+// under subjects of its own; a purge removes all of it.
 func TestReplayCopyPreservesContentAndTiming(t *testing.T) {
 	js := setupJS(t)
 	ctx := context.Background()
@@ -225,7 +203,6 @@ func TestReplayCopyPreservesContentAndTiming(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Drain the game's replay prefix and check the copy against the origin.
 	ch, cancel, err := natspkg.NewOrderedConsumer(ctx, js, natspkg.OrderedConsumerConfig{
 		Stream:        config.ReplayStream,
 		FilterSubject: config.ReplayFilter(gameID),
@@ -257,20 +234,16 @@ func TestReplayCopyPreservesContentAndTiming(t *testing.T) {
 	if uint64(len(copies)) != originMsgs {
 		t.Errorf("replay holds %d copies, origin had %d msgs", len(copies), originMsgs)
 	}
-	// The two cell writes were recorded `gap` apart; their preserved original
-	// timestamps (the last two copies) must keep that spacing.
 	if n := len(stamps); n >= 2 {
 		if d := stamps[n-1].Sub(stamps[n-2]); d < gap-100*time.Millisecond {
 			t.Errorf("preserved timestamps %v apart, want ≈%v", d, gap)
 		}
 	}
-	// Subjects are remapped under the game's replay prefix, tails intact.
 	wantLast := config.ReplayCopySubject(gameID, config.CoopCellSubject(gameID, 5, 2))
 	if got := copies[len(copies)-1].Subject(); got != wantLast {
 		t.Errorf("last copy subject = %s, want %s", got, wantLast)
 	}
 
-	// Purge-by-prefix removes the whole replay, marker included.
 	if err := natspkg.PurgeReplay(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
@@ -282,10 +255,7 @@ func TestReplayCopyPreservesContentAndTiming(t *testing.T) {
 	}
 }
 
-// A pinned replay is never displaced: the pin (a lobby KV entry) puts the
-// game in every archiver's keep set whatever its rank or age, and the next
-// archive after the pin is removed purges it like any other game outside
-// the set.
+// A pinned replay is never purged; once unpinned, the next archive does it.
 func TestPinnedReplaySurvivesDisplacement(t *testing.T) {
 	js := setupJS(t)
 	ctx := context.Background()
@@ -296,19 +266,9 @@ func TestPinnedReplaySurvivesDisplacement(t *testing.T) {
 	const topN, recentN = config.ReplayTopN, config.ReplayRecentN
 	coop := func(i int) string { return fmt.Sprintf("coop-%02d", i) }
 
-	// The one game this test is about: the lowest score of all, pinned
-	// right after it is archived (a player pinning a game they just played).
 	archive := func(rec config.ArchiveRecord) {
 		t.Helper()
-		publishGameStream(t, js, rec.GameID, 0)
-		maybeArchiveReplay(ctx, js, kv, rec)
-		data, _ := json.Marshal(rec)
-		if _, err := js.Publish(ctx, config.ArchiveSubject, data); err != nil {
-			t.Fatal(err)
-		}
-		if err := natspkg.DeleteGameStream(ctx, js, rec.GameID); err != nil {
-			t.Fatal(err)
-		}
+		archiveTestGame(t, js, kv, rec)
 	}
 	archive(testRecord("pinned", config.ModeCooperative, 1, false))
 	archive(testRecord("unpinned", config.ModeCooperative, 1, false))
@@ -319,8 +279,7 @@ func TestPinnedReplaySurvivesDisplacement(t *testing.T) {
 		t.Fatalf("pinned set = %v (err %v), want just the pinned game", pins, err)
 	}
 
-	// Enough better, newer games to age both out of the recent set and
-	// out of the top N: the unpinned one goes, the pinned one stays.
+	// Enough games to push both out of the recent ones and the top.
 	for i := 1; i <= topN+recentN; i++ {
 		archive(testRecord(coop(i), config.ModeCooperative, i*100, false))
 	}
@@ -331,7 +290,6 @@ func TestPinnedReplaySurvivesDisplacement(t *testing.T) {
 		t.Fatal("the unpinned game, out of both sets, must lose its replay")
 	}
 
-	// Unpinned, the game is out of the keep set: the next archive purges it.
 	if err := natspkg.UnpinReplay(ctx, kv, "pinned"); err != nil {
 		t.Fatal(err)
 	}

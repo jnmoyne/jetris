@@ -7,8 +7,8 @@ import (
 	"testing"
 )
 
-// writeContextDir builds <tmp>/nats/context with the given .json context files
-// and returns the parent dir (to be used as XDG_CONFIG_HOME).
+// writeContextDir returns an XDG_CONFIG_HOME with these files in
+// nats/context.
 func writeContextDir(t *testing.T, names ...string) string {
 	t.Helper()
 	parent := t.TempDir()
@@ -38,7 +38,7 @@ func TestListContextsMissingDir(t *testing.T) {
 func TestListContextsFiltersAndSorts(t *testing.T) {
 	parent := writeContextDir(t, "zeta", "alpha", "mid")
 	dir := filepath.Join(parent, "nats", "context")
-	// Noise that must be excluded: a backup file, a non-json file, a subdir.
+	// None of these is a context.
 	if err := os.WriteFile(filepath.Join(dir, "old.json.bak"), []byte("{}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,6 @@ func TestListContextsFiltersAndSorts(t *testing.T) {
 
 func TestListContextsSelected(t *testing.T) {
 	parent := writeContextDir(t, "alpha", "beta")
-	// Trailing newline must be trimmed.
 	if err := os.WriteFile(filepath.Join(parent, "nats", "context.txt"), []byte("beta\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +80,6 @@ func TestListContextsSelected(t *testing.T) {
 
 func TestListContextsStaleSelection(t *testing.T) {
 	parent := writeContextDir(t, "alpha")
-	// context.txt names a context whose file no longer exists.
 	if err := os.WriteFile(filepath.Join(parent, "nats", "context.txt"), []byte("gone"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -96,8 +94,7 @@ func TestListContextsStaleSelection(t *testing.T) {
 	}
 }
 
-// ContextURL reads the context file's url field for display; a context without
-// one (or a missing file) yields "" rather than an error.
+// A context without a URL, or without a file, has "".
 func TestContextURL(t *testing.T) {
 	parent := writeContextDir(t, "bare")
 	t.Setenv("XDG_CONFIG_HOME", parent)

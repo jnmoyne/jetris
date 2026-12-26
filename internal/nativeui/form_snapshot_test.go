@@ -1,16 +1,9 @@
 package nativeui
 
-// Opt-in visual verification of the responsive game screen (formfactor.go,
-// gamescreen.go, panels.go): the screen as it OPENS on a phone in both
-// orientations, on a tablet held either way and on a desktop — every panel on,
-// which is where every screen starts — and then, on a phone held portrait,
-// each panel on its own against a bare board, since that is the screen with
-// the least room to give and the one where the menu is drawn OVER the board.
-// Plus the roomy screens with the menu switched away. Renders a
-// real competitive game
-// consuming a real stream on an embedded server, through a headless GPU
-// window, and writes PNGs for inspection. Skipped unless FW_SNAPSHOT_DIR is
-// set (needs a GPU):
+// Renders the game screen in each form factor (formfactor.go) to PNGs for
+// inspection: as it opens on a phone, a tablet and a desktop, then each panel
+// on its own on a phone held portrait. The game is a real one on an embedded
+// server. Skipped unless FW_SNAPSHOT_DIR is set (needs a GPU):
 //
 //	FW_SNAPSHOT_DIR=/tmp go test ./internal/nativeui/ -run TestFormSnapshots
 
@@ -50,8 +43,7 @@ func TestFormSnapshots(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	// bare is every game-screen switch off: the board and nothing else, which
-	// is what the one-panel shots below are read against.
+	// bare is every switch off: the board alone.
 	bare := func(a *App) { a.hudShown, a.oppShown, a.padShown, a.chatShown = false, false, false, false }
 	cases := []struct {
 		name   string
@@ -82,7 +74,7 @@ func TestFormSnapshots(t *testing.T) {
 	}
 	for i, c := range cases {
 		gameID := fmt.Sprintf("form-shots-%d", i)
-		if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
+		if err := natspkg.CreateGameStream(ctx, js, gameID); err != nil {
 			t.Fatal(err)
 		}
 		meta := config.GameMeta{
@@ -115,9 +107,8 @@ func TestFormSnapshots(t *testing.T) {
 			{GameID: gameID, Name: "bob", Text: "gl hf"},
 			{GameID: "", Name: "carol", Text: "who's winning?"},
 		}
-		// The unread chat mark starts over on a game screen's first frame (a
-		// new engine — handleFormClicks); this IS that first frame, so say
-		// the screen is already established.
+		// A new engine's first frame resets the unread chat mark
+		// (handleFormClicks): make this one a later frame.
 		a.screenEng = e
 		if c.tweak != nil {
 			c.tweak(a)

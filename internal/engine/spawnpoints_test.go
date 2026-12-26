@@ -1,25 +1,15 @@
 package engine
 
 import (
-	"context"
-	"encoding/json"
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
-
 	"jetris/internal/config"
 	"jetris/internal/game"
-	natspkg "jetris/internal/nats"
-	"jetris/internal/testutil"
 )
 
-// An open game's spawn points follow the seats present (SetRoster): the
-// seats there are, ranked in slot order, one extra-columns step apart, the
-// group centred on the board — a seat alone spawns in the middle, a full
-// house in the layout the board was built for. Coop seats by playerIdx, a
-// team's by the slot within the team; a competitive board never moves.
+// The seats present are ranked in slot order, a step apart, the group centred; a competitive board
+// never moves.
 func TestSpawnPointAmongSeatsPresent(t *testing.T) {
 	spawnCol := func(e *Engine) int {
 		e.mu.Lock()
@@ -33,7 +23,7 @@ func TestSpawnPointAmongSeatsPresent(t *testing.T) {
 		}
 	}
 
-	// Seat 2 of a three-seat crew on an 18-wide board (extra 4).
+	// Seat 2 of a three-seat crew on an 18-wide board.
 	e := New(nil, "g", "p2", "", config.ModeCooperative, ModePlayer, 2, 0, 0)
 	e.seatsPerBoard, e.extraCols = 3, 4
 	check(t, e, 11, "no roster pushed (every seat presumed)")
@@ -48,7 +38,7 @@ func TestSpawnPointAmongSeatsPresent(t *testing.T) {
 	e.SetRoster(nil)
 	check(t, e, 11, "an empty roster")
 
-	// Slot 2 of team B (three a side): only the team's own slots count.
+	// Slot 2 of team B: only the team's own slots count.
 	tm := New(nil, "g", "b2", "", config.ModeTeams, ModePlayer, 5, 1, 2)
 	tm.seatsPerBoard, tm.extraCols = 3, 4
 	tm.SetRoster([]Seat{{PlayerID: "b2", Seat: 5, Team: 1, TeamSlot: 2}, {PlayerID: "a0", Seat: 0, Team: 0}})
@@ -56,49 +46,20 @@ func TestSpawnPointAmongSeatsPresent(t *testing.T) {
 	tm.SetRoster([]Seat{{PlayerID: "b2", Seat: 5, Team: 1, TeamSlot: 2}, {PlayerID: "b0", Seat: 3, Team: 1, TeamSlot: 0}, {PlayerID: "a0", Seat: 0, Team: 0}})
 	check(t, tm, 9, "two of the team's three")
 
-	// A competitive board is private and standard: never offset.
 	c := New(nil, "g", "me", "", config.ModeCompetitive, ModePlayer, 1, 0, 0)
 	c.seatsPerBoard, c.extraCols = 1, 4
 	c.SetRoster([]Seat{{PlayerID: "me", Seat: 1}})
 	check(t, c, 3, "competitive")
 }
 
-// TestSpawnPointMovesWithTheRoster plays it on the wire: seat 2 of a
-// three-seat open crew, alone on the board, gets its first piece in the
-// middle; a seat joining leaves the piece in play where it is, and the NEXT
-// piece comes in at the new point.
+// Over the wire: a seat joining leaves the piece in play, and moves the next one's spawn.
 func TestSpawnPointMovesWithTheRoster(t *testing.T) {
-	url, _ := testutil.StartServer(t)
-	nc, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
 	gameID := "spawn-points-test-game"
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
-		t.Fatal(err)
-	}
-	meta := config.GameMeta{
-		GameID: gameID, Mode: config.ModeCooperative, PlayerCount: 3, ExtraColumns: 4,
-		Seed: 5, Status: config.GameStatusInProgress,
-		CreatorID: "p0", CreatedAt: time.Now(), StartedAt: time.Now(),
-	}
-	data, _ := json.Marshal(meta)
-	if err := natspkg.PublishMeta(ctx, js, gameID, data, 0); err != nil {
-		t.Fatal(err)
-	}
+	js := newGame(t, gameID, config.GameMeta{Mode: config.ModeCooperative, PlayerCount: 3, ExtraColumns: 4, Seed: 5})
 
 	e := New(js, gameID, "p2", "", config.ModeCooperative, ModePlayer, 2, 0, 0)
-	e.SetRoster([]Seat{{PlayerID: "p2", Seat: 2}}) // the lobby pushes the roster before the start
-	if err := e.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(e.Stop)
+	e.SetRoster([]Seat{{PlayerID: "p2", Seat: 2}}) // as the lobby does before the start
+	start(t, e)
 	waitUntil(t, 5*time.Second, func() bool {
 		return e.Playfield().ActivePieceForPlayer(2) != nil
 	}, "the first piece to spawn")
@@ -106,8 +67,7 @@ func TestSpawnPointMovesWithTheRoster(t *testing.T) {
 		t.Fatalf("alone on an 18-wide board, the first piece spawned at col %d, want the middle, 7", p.Col)
 	}
 
-	// Seat 0 joins. The piece in play stays; the next one comes in beside
-	// the middle, one step to the right of the newcomer's point.
+	// The next piece comes in a step to the right of the newcomer's point.
 	e.SetRoster([]Seat{{PlayerID: "p0", Seat: 0}, {PlayerID: "p2", Seat: 2}})
 	if p := e.Playfield().ActivePieceForPlayer(2); p == nil || p.Col != 7 {
 		t.Fatalf("the piece in play moved on the join: %+v", p)
@@ -121,7 +81,7 @@ func TestSpawnPointMovesWithTheRoster(t *testing.T) {
 		t.Errorf("with seats 0 and 2 present, seat 2's next piece spawned at col %d, want 9", p.Col)
 	}
 
-	// The full house restores the layout the board was built for.
+	// The full house has the layout the board was built for.
 	e.SetRoster([]Seat{{PlayerID: "p0", Seat: 0}, {PlayerID: "p1", Seat: 1}, {PlayerID: "p2", Seat: 2}})
 	gen = e.spawnGen.Load()
 	e.HardDrop()

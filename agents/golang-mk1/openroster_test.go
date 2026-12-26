@@ -2,11 +2,8 @@ package main
 
 import "testing"
 
-// TestJoinableInProgress: an open game takes joiners before it starts and
-// while it runs — never during the countdown, never when full or closed to
-// agents — and an invite game takes nobody uninvited; the seat taken is the
-// lowest free one, stable across departures; the start rule follows the
-// GUI's (readyToStart).
+// Who may join when, the seat taken, the start rule and the win of the last one
+// left.
 func TestJoinableInProgress(t *testing.T) {
 	listing := func(status string, inviteOnly bool, players []playerSummary) obj {
 		g := obj{}

@@ -22,7 +22,6 @@ func TestBootstrapURL(t *testing.T) {
 	}
 	t.Cleanup(nc.Close)
 
-	// The three provisioned resources must exist and be usable.
 	if _, err := js.Stream(ctx, config.ChatStream); err != nil {
 		t.Fatalf("lobby chat stream missing: %v", err)
 	}
@@ -53,16 +52,14 @@ func TestCheckConnection(t *testing.T) {
 	if res.RTT > 5*time.Second {
 		t.Fatalf("ping = %v, want a plausible loopback round trip", res.RTT)
 	}
-	// A server nobody has played on yet has no lobby bucket: reported as such,
-	// not as a failed check.
+	// No lobby bucket, which is no error.
 	if res.Lobby || res.Players != 0 {
 		t.Fatalf("fresh server lobby = (%v, %d players), want (no lobby, 0)", res.Lobby, res.Players)
 	}
 
-	// Once a lobby exists its presence entries are the player count — game and
-	// invite keys in the same bucket don't count.
+	// Game and invite keys do not count as players.
 	ctx := context.Background()
-	nc, js, kv, err := Bootstrap(ctx, config.Config{NATSURL: url})
+	nc, _, kv, err := Bootstrap(ctx, config.Config{NATSURL: url})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,15 +76,15 @@ func TestCheckConnection(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := kv.Put(ctx, "players.bot", []byte(`{"agent":true}`)); err != nil {
+		t.Fatal(err)
+	}
 	res, err = CheckConnection(config.Config{NATSURL: url})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Lobby || res.Players != 2 {
-		t.Fatalf("lobby with two presences = (%v, %d players), want (lobby, 2)", res.Lobby, res.Players)
-	}
-	if n, found, err := LobbyPlayerCount(ctx, js); err != nil || !found || n != 2 {
-		t.Fatalf("LobbyPlayerCount = (%d, %v, %v), want (2, true, nil)", n, found, err)
+	if !res.Lobby || res.Players != 2 || res.Agents != 1 {
+		t.Fatalf("lobby with two humans and an agent = (%v, %d players, %d agents)", res.Lobby, res.Players, res.Agents)
 	}
 
 	if _, err := CheckConnection(config.Config{NATSURL: "nats://127.0.0.1:1"}); err == nil {
@@ -95,9 +92,7 @@ func TestCheckConnection(t *testing.T) {
 	}
 }
 
-// The ping must be a real publish→subscribe round trip, not a protocol PING:
-// once the server is gone the message cannot come back, so the ping must fail
-// rather than report a time. Uses its own server so the test can stop it.
+// Without its server the message cannot come back.
 func TestCoreNATSPing(t *testing.T) {
 	srv, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1})
 	if err != nil {

@@ -11,12 +11,6 @@ import (
 	natspkg "jetris/internal/nats"
 )
 
-// Gravity is a clock that follows the level in every mode (move.go
-// runInput): its rows are queued as MoveGravity steps — as many as the piece
-// can fall — aggregated with the player's moves, replayed if their batch is
-// lost, and never queued into another player's falling piece.
-
-// The level starts at 1 (game.MinLevel) in every mode, before any clear.
 func TestLevelStartsAtOne(t *testing.T) {
 	for _, mode := range []config.GameMode{config.ModeCompetitive, config.ModeCooperative, config.ModeTeams} {
 		e := New(nil, "g", "me", "", mode, ModePlayer, 0, 0, 0)
@@ -26,7 +20,6 @@ func TestLevelStartsAtOne(t *testing.T) {
 	}
 }
 
-// Own lines drive the level in competitive too: ten of them make level 2.
 func TestCompetitiveLevelFollowsOwnLines(t *testing.T) {
 	e := New(nil, "g", "me", "", config.ModeCompetitive, ModePlayer, 0, 0, 0)
 	e.totalLines.Store(25)
@@ -52,9 +45,7 @@ func gravityQueued(e *Engine) (gravity, others int) {
 	return gravity, others
 }
 
-// queueGravity queues the rows the clock owes, as many as the piece can
-// still fall — measured from where the queued rows already take it — and
-// nothing once it rests on the stack or the floor.
+// As many rows as the piece can still fall past the queued ones.
 func TestQueueGravityTakesTheRoom(t *testing.T) {
 	e := New(nil, "g", "me", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	e.SeedActivePiece(game.Piece{Type: game.PieceO, Row: 2, Col: 4})
@@ -74,14 +65,12 @@ func TestQueueGravityTakesTheRoom(t *testing.T) {
 
 	floor := New(nil, "g", "me", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	h := floor.Playfield().Height
-	floor.SeedActivePiece(game.Piece{Type: game.PieceO, Row: h - 2, Col: 4}) // an O piece: two rows, resting on the floor
+	floor.SeedActivePiece(game.Piece{Type: game.PieceO, Row: h - 2, Col: 4}) // an O, two rows high, on the floor
 	if n := floor.queueGravity(3); n != 0 {
 		t.Fatalf("queued %d rows for a piece on the floor, want 0", n)
 	}
 }
 
-// Another player's falling piece blocks gravity: nothing queues into it, and
-// the rows fall once it is gone.
 func TestQueueGravityWaitsOnTeammatePiece(t *testing.T) {
 	e := New(nil, "g", "me", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	e.SeedActivePiece(game.Piece{Type: game.PieceO, Row: 2, Col: 4})
@@ -94,7 +83,7 @@ func TestQueueGravityWaitsOnTeammatePiece(t *testing.T) {
 			if active {
 				cell = game.Cell{Active: true, PieceType: game.PieceO, PlayerIdx: 1, AnchorRow: 4, AnchorCol: c}
 			}
-			e.playfield.Apply(4, c, cell, 0) // seq 0: past the replica's same-or-lower guard, and no CAS expectation raised
+			e.playfield.Apply(4, c, cell, 0) // seq 0: always taken, and no CAS expectation raised
 		}
 	}
 	block(true)
@@ -107,8 +96,7 @@ func TestQueueGravityWaitsOnTeammatePiece(t *testing.T) {
 	}
 }
 
-// A hard drop or a hold in the queue decides the piece's fate: no row of
-// gravity queues behind it (it would fall on the next piece).
+// It would fall on the next piece.
 func TestQueueGravityNotBehindBarrier(t *testing.T) {
 	for _, barrier := range []MoveType{MoveHardDrop, MoveHold} {
 		e := New(nil, "g", "me", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
@@ -120,8 +108,6 @@ func TestQueueGravityNotBehindBarrier(t *testing.T) {
 	}
 }
 
-// dropQueuedGravity forgets the rows queued for a piece that is gone (a
-// spawn, a hold) and keeps the player's moves.
 func TestDropQueuedGravityKeepsPlayerMoves(t *testing.T) {
 	e := New(nil, "g", "me", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	e.SeedActivePiece(game.Piece{Type: game.PieceO, Row: 2, Col: 4})
@@ -138,9 +124,8 @@ func TestDropQueuedGravityKeepsPlayerMoves(t *testing.T) {
 	}
 }
 
-// An ack that lands a batch elsewhere than predicted re-chains the guesses
-// of the steps still in flight from the actual sequence, so the next step's
-// expectations on their cells — and its own guess — start from the truth.
+// An ack that lands elsewhere than predicted moves the guesses of the steps in flight behind
+// it.
 func TestResolveStepRebasesPredictions(t *testing.T) {
 	e := New(nil, "g", "me", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	e.SetPublishMode(PublishOptimistic)
@@ -153,7 +138,7 @@ func TestResolveStepRebasesPredictions(t *testing.T) {
 	second := &inflightStep{
 		keys:    []game.CellPos{cellAt(6, 1), cellAt(5, 1)},
 		cells:   map[game.CellPos]game.Cell{cellAt(6, 1): {Active: true}, cellAt(5, 1): {}},
-		predEnd: 12, // predicted 11, 12 — chained off the first's guess
+		predEnd: 12, // predicted 11, 12
 	}
 	e.mu.Lock()
 	e.inflight = []*inflightStep{first, second}
@@ -166,8 +151,7 @@ func TestResolveStepRebasesPredictions(t *testing.T) {
 	e.pipePredictedEnd = 12
 	e.mu.Unlock()
 
-	// The first batch really landed at 13, 14, 15: five messages of other
-	// traffic came first.
+	// Five messages of other traffic came first.
 	e.resolveStep(first, 15, nil)
 
 	e.mu.Lock()
@@ -195,7 +179,6 @@ func TestResolveStepRebasesPredictions(t *testing.T) {
 	}
 }
 
-// ackedRow is the row of the player's piece on the acked replica.
 func ackedRow(e *Engine) int {
 	p := e.Playfield().ActivePieceForPlayer(0)
 	if p == nil {
@@ -204,8 +187,7 @@ func ackedRow(e *Engine) int {
 	return p.Row
 }
 
-// A level change re-arms the clock at once: at level 11 (43 ms a row) the
-// piece falls several rows in the second a level-1 tick would have taken.
+// At level 11 a row takes 43 ms: several in the second a level-1 tick takes.
 func TestLevelChangeReArmsGravity(t *testing.T) {
 	e, _, _ := startedEngine(t)
 	r0 := ackedRow(e)
@@ -217,8 +199,6 @@ func TestLevelChangeReArmsGravity(t *testing.T) {
 	waitUntil(t, time.Second, func() bool { return ackedRow(e) >= r0+5 }, "the piece to fall five rows within a second at level 11")
 }
 
-// Competitive gravity follows the player's own level: an engine on its own
-// board falls at level 11's speed once its own lines are there.
 func TestCompetitiveGravityFollowsOwnLevel(t *testing.T) {
 	e := slowCompetitiveEngine(t, "gravity-competitive", 0)
 	r0 := ackedRow(e)
@@ -227,9 +207,7 @@ func TestCompetitiveGravityFollowsOwnLevel(t *testing.T) {
 	waitUntil(t, time.Second, func() bool { return ackedRow(e) >= r0+5 }, "the competitive piece to fall five rows within a second at level 11")
 }
 
-// The rows that come due while a batch is in flight queue up as ONE group
-// of MoveGravity — one batch when the slot frees — and take the piece down
-// as many rows at once.
+// Rows due while a batch is in flight go out as one batch when the slot frees.
 func TestOwedGravityRowsAggregate(t *testing.T) {
 	e, _, _ := startedEngine(t)
 	r0 := ackedRow(e)
@@ -251,9 +229,7 @@ func TestOwedGravityRowsAggregate(t *testing.T) {
 	waitUntil(t, 2*time.Second, func() bool { return ackedRow(e) >= r0+3 }, "the aggregated rows to land")
 }
 
-// A batch of gravity lost to a CAS race is replayed at once — the row lands
-// well before the next tick would have moved the piece — and, carrying no
-// player move, flashes nothing.
+// A lost batch of gravity is replayed before the next tick, and flashes nothing.
 func TestLostGravityRowIsRetried(t *testing.T) {
 	e, _, _ := startedEngine(t)
 	ctx := context.Background()
@@ -288,8 +264,7 @@ func TestLostGravityRowIsRetried(t *testing.T) {
 		if sent.Add(1) != 1 {
 			return
 		}
-		// The first batch is the first tick's row: land a competing write
-		// on a cell it guards before its commit goes out.
+		// A competing write on a cell the first tick's row guards.
 		for _, rc := range guarded {
 			if _, err := e.js.Publish(ctx, e.cellSubject(rc[0], rc[1]), empty); err != nil {
 				t.Error(err)
@@ -314,9 +289,7 @@ func TestLostGravityRowIsRetried(t *testing.T) {
 	}
 }
 
-// A piece resting on another player's falling piece waits: it neither falls
-// nor locks (the lock delay is not for a transient obstacle), and falls once
-// the obstacle is gone.
+// A piece on another player's falling piece neither falls nor locks until it is gone.
 func TestTeammatePieceBlocksGravityWithoutLocking(t *testing.T) {
 	e, _, _ := startedEngine(t)
 	start := *e.Playfield().ActivePieceForPlayer(0)
@@ -333,7 +306,7 @@ func TestTeammatePieceBlocksGravityWithoutLocking(t *testing.T) {
 			if active {
 				cell = game.Cell{Active: true, PieceType: game.PieceO, PlayerIdx: 1, AnchorRow: bottom + 1, AnchorCol: c}
 			}
-			e.playfield.Apply(bottom+1, c, cell, 0) // seq 0: past the replica's same-or-lower guard, and no CAS expectation raised
+			e.playfield.Apply(bottom+1, c, cell, 0) // seq 0: always taken, and no CAS expectation raised
 		}
 	}
 	block(true)

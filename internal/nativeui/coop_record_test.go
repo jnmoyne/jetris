@@ -7,17 +7,14 @@ import (
 	"jetris/internal/config"
 )
 
-// TestCoopScoreIsRecord: the co-op fireworks trigger fires only when the
-// finished game's shared score strictly beats the best archived co-op
-// TotalScore for the SAME seat count, ignoring other modes and player counts,
-// never counting a zero score, and never comparing a game against its own
-// (possibly already-arrived) archive record.
+// A record strictly beats the best archived score of the same seat count, is
+// never zero, and is never compared with its own archive record.
 func TestCoopScoreIsRecord(t *testing.T) {
 	history := []config.ArchiveRecord{
 		{GameID: "coop2-a", Mode: config.ModeCooperative, PlayerCount: 2, TotalScore: 1000},
 		{GameID: "coop2-b", Mode: config.ModeCooperative, PlayerCount: 2, TotalScore: 1400},
 		{GameID: "coop3-a", Mode: config.ModeCooperative, PlayerCount: 3, TotalScore: 5000},
-		// Competitive record with a huge per-player score: must be ignored.
+		// Must be ignored.
 		{GameID: "comp2-a", Mode: config.ModeCompetitive, PlayerCount: 2, Players: []config.PlayerResult{{Score: 9999}}},
 	}
 
@@ -48,10 +45,7 @@ func TestCoopScoreIsRecord(t *testing.T) {
 	}
 }
 
-// TestSurvivalTimeIsRecord: a survival game's fireworks fire only when its
-// time strictly beats the best archived survival time of the SAME tier and
-// seat count — other tiers, seat counts, modes and score runs ignored, a zero
-// time never a record, and the game's own record excluded.
+// The same for a survival time, within its tier and seat count.
 func TestSurvivalTimeIsRecord(t *testing.T) {
 	t0 := time.Date(2026, 9, 13, 12, 0, 0, 0, time.UTC)
 	rec := func(id string, tier config.Survival, seats int, d time.Duration) config.ArchiveRecord {

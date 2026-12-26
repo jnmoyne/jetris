@@ -7,7 +7,6 @@ import (
 )
 
 func TestPieceCells(t *testing.T) {
-	// Test I piece orientation 0: horizontal line at row 1
 	p := Piece{Type: PieceI, Orientation: 0, Row: 0, Col: 0}
 	cells := p.Cells()
 	if len(cells) != 4 {
@@ -20,14 +19,12 @@ func TestPieceCells(t *testing.T) {
 		}
 	}
 
-	// Test O piece - should be 2x2
 	p = Piece{Type: PieceO, Orientation: 0, Row: 5, Col: 3}
 	cells = p.Cells()
 	if len(cells) != 4 {
 		t.Fatalf("O piece should have 4 cells, got %d", len(cells))
 	}
 
-	// Every piece type and orientation should have exactly 4 cells
 	for pt := PieceI; pt <= PieceL; pt++ {
 		for orient := 0; orient < 4; orient++ {
 			p := Piece{Type: pt, Orientation: orient, Row: 10, Col: 3}
@@ -42,28 +39,24 @@ func TestPieceCells(t *testing.T) {
 func TestCanPlace(t *testing.T) {
 	pf := NewPlayfield(config.StandardWidth)
 
-	// Piece in valid position
 	p := Piece{Type: PieceT, Orientation: 0, Row: 10, Col: 4}
 	if !CanPlace(p, pf) {
 		t.Error("T piece should be placeable in empty field")
 	}
 
-	// Piece out of bounds (left)
 	p = Piece{Type: PieceI, Orientation: 0, Row: 10, Col: -1}
 	if CanPlace(p, pf) {
 		t.Error("piece at col -1 should not be placeable")
 	}
 
-	// Piece out of bounds (right)
 	p = Piece{Type: PieceI, Orientation: 0, Row: 10, Col: 8}
 	if CanPlace(p, pf) {
 		t.Error("I piece at col 8 orient 0 should overflow right")
 	}
 
-	// Piece overlapping locked cell
 	pf.Rows[10].Cells[5] = Cell{Occupied: true, PieceType: PieceT}
 	p = Piece{Type: PieceT, Orientation: 0, Row: 9, Col: 4}
-	// T orient 0: cells at (9,5), (10,4), (10,5), (10,6) - (10,5) is occupied
+	// T cells: (9,5), (10,4), (10,5), (10,6).
 	if CanPlace(p, pf) {
 		t.Error("piece overlapping locked cell should not be placeable")
 	}
@@ -73,13 +66,12 @@ func TestHardDropDestination(t *testing.T) {
 	pf := NewPlayfield(config.StandardWidth)
 	p := Piece{Type: PieceI, Orientation: 0, Row: 0, Col: 3}
 	dest := HardDropDestination(p, pf)
-	// I piece orient 0 occupies row+1, so max row is TotalRows-2 (cells at TotalRows-1)
+	// The I's cells are one row below its anchor.
 	expectedRow := config.TotalRows - 2
 	if dest.Row != expectedRow {
 		t.Errorf("hard drop destination: got row %d, want %d", dest.Row, expectedRow)
 	}
 
-	// Add a locked row at bottom
 	lastRow := config.TotalRows - 1
 	for c := 0; c < 10; c++ {
 		pf.Rows[lastRow].Cells[c] = Cell{Occupied: true, PieceType: PieceO}
@@ -93,7 +85,6 @@ func TestHardDropDestination(t *testing.T) {
 func TestCompletedRows(t *testing.T) {
 	pf := NewPlayfield(config.StandardWidth)
 	lastRow := config.TotalRows - 1
-	// Fill last row completely
 	for c := 0; c < 10; c++ {
 		pf.Rows[lastRow].Cells[c] = Cell{Occupied: true, PieceType: PieceO}
 	}
@@ -102,7 +93,6 @@ func TestCompletedRows(t *testing.T) {
 		t.Errorf("completed rows: got %v, want [%d]", rows, lastRow)
 	}
 
-	// Row with active cell should not be complete
 	pf.Rows[lastRow-1].Cells[0] = Cell{Active: true}
 	for c := 1; c < 10; c++ {
 		pf.Rows[lastRow-1].Cells[c] = Cell{Occupied: true, PieceType: PieceO}
@@ -113,8 +103,6 @@ func TestCompletedRows(t *testing.T) {
 	}
 }
 
-// Level starts at MinLevel and rises every LinesPerLevel lines, up to
-// MaxLevel (Tetris Worlds: levels 1 to 15).
 func TestLevel(t *testing.T) {
 	for _, tc := range []struct{ lines, want int }{
 		{-5, 1}, {0, 1}, {9, 1}, {10, 2}, {19, 2}, {20, 3}, {139, 14}, {140, 15}, {200, 15},
@@ -139,8 +127,7 @@ func TestCellMarshalRoundTrip(t *testing.T) {
 		t.Errorf("round trip mismatch: got %+v, want %+v", c2, c)
 	}
 
-	// An empty cell — the vacate payload — encodes as "{}" and decodes back to
-	// the zero Cell.
+	// The payload that vacates a cell.
 	data, err = Cell{}.Marshal()
 	if err != nil {
 		t.Fatal(err)
@@ -166,12 +153,10 @@ func TestPlayfieldApply(t *testing.T) {
 	if !pf.Rows[5].Cells[0].Occupied {
 		t.Error("row 5 cell 0 should be occupied after Apply")
 	}
-	// Same-or-lower sequence is skipped.
 	pf.Apply(5, 0, Cell{}, 42)
 	if !pf.Rows[5].Cells[0].Occupied {
 		t.Error("same-sequence apply should be a no-op")
 	}
-	// Higher sequence wins.
 	pf.Apply(5, 0, Cell{}, 43)
 	if pf.Rows[5].Cells[0].Occupied {
 		t.Error("higher-sequence apply should overwrite")
@@ -180,9 +165,8 @@ func TestPlayfieldApply(t *testing.T) {
 
 func TestRotateSRS(t *testing.T) {
 	pf := NewPlayfield(config.StandardWidth)
-	// T piece at center, rotate CW
 	p := Piece{Type: PieceT, Orientation: 0, Row: 10, Col: 4}
-	rotated, ok := Rotate(p, TurnCW, pf)
+	rotated, _, ok := RotateKick(p, TurnCW, pf)
 	if !ok {
 		t.Fatal("T piece should rotate CW in open field")
 	}
@@ -190,17 +174,14 @@ func TestRotateSRS(t *testing.T) {
 		t.Errorf("expected orientation 1, got %d", rotated.Orientation)
 	}
 
-	// O piece should not rotate
 	p = Piece{Type: PieceO, Orientation: 0, Row: 10, Col: 4}
-	_, ok = Rotate(p, TurnCW, pf)
+	_, _, ok = RotateKick(p, TurnCW, pf)
 	if ok {
 		t.Error("O piece should not rotate")
 	}
 
-	// Test wall kick: I piece against left wall
 	p = Piece{Type: PieceI, Orientation: 0, Row: 10, Col: 0}
-	rotated, ok = Rotate(p, TurnCW, pf)
-	if !ok {
+	if _, _, ok = RotateKick(p, TurnCW, pf); !ok {
 		t.Fatal("I piece against left wall should wall-kick")
 	}
 }

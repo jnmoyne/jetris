@@ -1,11 +1,11 @@
 package game
 
 import (
-	"sort"
+	"slices"
 	"testing"
 )
 
-// activeCellsFor collects the [row,col] positions of playerIdx's active cells.
+// activeCellsFor lists the player's falling cells, in row-major order.
 func activeCellsFor(rows []Row, playerIdx int) [][2]int {
 	var out [][2]int
 	for r := range rows {
@@ -16,20 +16,11 @@ func activeCellsFor(rows []Row, playerIdx int) [][2]int {
 			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i][0] != out[j][0] {
-			return out[i][0] < out[j][0]
-		}
-		return out[i][1] < out[j][1]
-	})
 	return out
 }
 
-// anchorAgreesWithCells verifies the invariant the piece's owner depends on:
-// reconstructing the piece from any active cell's anchor must land exactly on
-// the actual active cells. A diverged anchor hands the owner a phantom origin
-// — it then moves/vacates the wrong cells and its real piece freezes on every
-// client (the teams-mode frozen-agent bug).
+// A piece rebuilt from its anchor must be exactly the cells on the board, or
+// its owner moves the wrong ones.
 func anchorAgreesWithCells(t *testing.T, rows []Row, playerIdx int) {
 	t.Helper()
 	cells := activeCellsFor(rows, playerIdx)
@@ -39,28 +30,13 @@ func anchorAgreesWithCells(t *testing.T, rows []Row, playerIdx int) {
 	at := cells[0]
 	cc := rows[at[0]].Cells[at[1]]
 	rebuilt := Piece{Type: cc.PieceType, Orientation: cc.Orientation, Row: cc.AnchorRow, Col: cc.AnchorCol}
-	want := rebuilt.Cells()
-	sort.Slice(want, func(i, j int) bool {
-		if want[i][0] != want[j][0] {
-			return want[i][0] < want[j][0]
-		}
-		return want[i][1] < want[j][1]
-	})
-	if len(want) != len(cells) {
-		t.Fatalf("anchor-derived piece has %d cells, board has %d active cells", len(want), len(cells))
-	}
-	for i := range want {
-		if want[i] != cells[i] {
-			t.Fatalf("anchor-derived cells %v disagree with board active cells %v", want, cells)
-		}
+	if want := rebuilt.Cells(); !slices.Equal(want, cells) {
+		t.Fatalf("anchor-derived cells %v disagree with board active cells %v", want, cells)
 	}
 }
 
-// TestProjectClearRowsAnchors pins the per-piece anchor rule for shared-board
-// clears: each active piece's anchor shifts by the number of cleared rows
-// below it — NOT a blanket len(completed). The old blanket bump over-shifted
-// any piece trapped below (or between) the cleared rows, desynchronizing its
-// anchor from its cells.
+// A clear shifts each piece's anchor by the number of cleared rows below it,
+// not by all of them.
 func TestProjectClearRowsAnchors(t *testing.T) {
 	const owner = 1
 	newBoard := func() *Playfield { return NewPlayfieldWithHeight(10, 12) }
@@ -72,7 +48,7 @@ func TestProjectClearRowsAnchors(t *testing.T) {
 
 	t.Run("piece above the clear shifts down with the stack", func(t *testing.T) {
 		pf := newBoard()
-		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 2, Col: 4}, owner) // cells rows 2-3
+		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 2, Col: 4}, owner)
 		fillRow(pf, 8)
 
 		out := pf.ProjectClearRows([]int{8}, true)
@@ -89,8 +65,8 @@ func TestProjectClearRowsAnchors(t *testing.T) {
 
 	t.Run("trapped piece below the clear keeps cells and anchor", func(t *testing.T) {
 		pf := newBoard()
-		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 9, Col: 4}, owner) // cells rows 9-10
-		fillRow(pf, 8)                                                         // full row ABOVE the piece
+		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 9, Col: 4}, owner)
+		fillRow(pf, 8) // above the piece
 
 		out := pf.ProjectClearRows([]int{8}, true)
 
@@ -106,7 +82,7 @@ func TestProjectClearRowsAnchors(t *testing.T) {
 
 	t.Run("piece between cleared rows shifts by the rows below only", func(t *testing.T) {
 		pf := newBoard()
-		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 8, Col: 4}, owner) // cells rows 8-9
+		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 8, Col: 4}, owner)
 		fillRow(pf, 6)
 		fillRow(pf, 11)
 

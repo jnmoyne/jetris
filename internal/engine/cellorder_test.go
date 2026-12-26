@@ -6,19 +6,13 @@ import (
 	"jetris/internal/game"
 )
 
-// TestOrderedCellKeys verifies the category publish order — active cells
-// first, locked cells second, empty (vacate) cells last — with a
-// deterministic ascending (row, col) tie-break within each category. This
-// order is what prevents a relocating piece from transiently having zero
-// active cells (spurious lock-in) and guarantees a lock's landing cells are
-// applied before lock-in fires.
+// The publish order: active, locked, empty, each by (row, col).
 func TestOrderedCellKeys(t *testing.T) {
 	active := game.Cell{Active: true, PieceType: game.PieceI, PlayerIdx: 0}
 	locked := game.Cell{Occupied: true, PieceType: game.PieceL}
 	empty := game.Cell{}
 
-	// A horizontal-I downward relocate: new active cells on row 6, vacated old
-	// positions on row 5, plus a locked cell thrown in.
+	// An I moving a row down, and a locked cell.
 	cells := map[game.CellPos]game.Cell{
 		{Row: 5, Col: 3}: empty,
 		{Row: 6, Col: 4}: active,
@@ -52,8 +46,7 @@ func TestDiffCells(t *testing.T) {
 	cur[1].Cells[1] = game.Cell{Active: true, PieceType: game.PieceT, PlayerIdx: 0}
 	cur[1].Cells[2] = game.Cell{Occupied: true, PieceType: game.PieceL}
 
-	// Projection: the active cell moves from (1,1) to (2,1); the locked cell
-	// and everything else is unchanged.
+	// The active cell moves from (1,1) to (2,1).
 	proj1 := cur[1].Clone()
 	proj1.Cells[1] = game.Cell{}
 	proj2 := cur[2].Clone()
@@ -80,8 +73,7 @@ func TestChangedCells(t *testing.T) {
 	projected[2].Cells[0] = game.Cell{}                                       // cleared
 	projected[2].Cells[2] = game.Cell{Occupied: true, PieceType: game.PieceS} // shifted in
 
-	// Row 0 excluded by the range; rows 1-2 diffed.
-	got := changedCells(cur, projected, 1, 3)
+	got := changedCells(cur, projected)
 	if len(got) != 2 {
 		t.Fatalf("got %d changed cells, want 2: %+v", len(got), got)
 	}

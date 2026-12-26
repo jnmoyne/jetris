@@ -544,7 +544,7 @@ In cooperative games agents play for the shared score and treat your falling pie
 
 ### Clean up
 
-A finished game tidies up after itself, but to wipe *all* Jetris streams and KV buckets from a server (i.e. game history and chat):
+A finished game tidies up after itself, but to wipe *all* Jetris streams and KV buckets from a server (i.e. game history and chat; the server log, `JETRIS_LOG`, stays):
 
 ```sh
 ./scripts/cleanup.sh                 # uses the selected NATS context

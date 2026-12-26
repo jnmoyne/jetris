@@ -6,17 +6,13 @@ import (
 	"time"
 )
 
-// "You go, I wait", over the wire: a seat that announces it waits on a
-// teammate's piece keeps its place in the right of way — on both agents'
-// boards — and the teammate's think pause ends the moment the announcement
-// reaches it; a pause begun while the announcement stands is a move step
-// long. And the writes a seat makes without waiting for them reach the
-// blackboard in the order it made them: the lock is the last word, not the
-// wait announced before it.
+// A seat that announces its wait keeps its place in the right of way, and the
+// teammate's think pause ends when the announcement arrives. A lock announced
+// after a wait is the last word.
 func TestAWaitAnnouncedHurriesTheTeammate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	g := sharedTestGame(t, ctx, modeCooperative, 0, 2)
+	g := sharedTestGame(t, ctx, modeCooperative)
 	h := sharedTestPeer(t, ctx, g, 1)
 	withBlackboard(t, ctx, g, h)
 	g.a.tn, h.a.tn = difficultyTuning("easy"), difficultyTuning("easy") // a 1.5 s think pause
@@ -47,7 +43,7 @@ func TestAWaitAnnouncedHurriesTheTeammate(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	h.mu.Lock()
 	h.piece = &active{2, 0, spawnRow, h.spawnC}
-	h.myClaim, h.myRev, h.myPrio = &mine, revH, revH
+	h.myClaim, h.myPrio = &mine, revH
 	h.announceWait([]int{0})
 	h.mu.Unlock()
 	select {
@@ -70,19 +66,17 @@ func TestAWaitAnnouncedHurriesTheTeammate(t *testing.T) {
 	if hurries != 1 {
 		t.Errorf("hurries counted: %d, want 1", hurries)
 	}
-	// While the wait stands, the next pause is a move step.
 	start := time.Now()
 	g.pause(ctx, g.a.tn.pieceDelay)
 	if took := time.Since(start); took > time.Second {
 		t.Errorf("a pause begun with a teammate waiting ran %v", took)
 	}
 
-	// The wait, then the lock, written without waiting: the lock is what
-	// stays on the key.
+	// The wait, then the lock, written without waiting.
 	h.mu.Lock()
 	h.announceWait([]int{0})
 	locked := h.claimFor(*h.piece, placement{orient: 0, col: 8, dest: pieceCells(2, 0, 21, 8)}, phaseLocked, 0)
-	h.postLockedAsync(locked)
+	h.postAsync(locked)
 	tail := h.postTail
 	h.mu.Unlock()
 	select {

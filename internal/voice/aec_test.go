@@ -6,12 +6,8 @@ import (
 	"testing"
 )
 
-// The canceller's tests run a far end through a simulated room: an echo
-// path of a delay and a decaying tail, the microphone picking it up with
-// whatever the near end says and a little hiss.
-
-// talk is n samples of speech-like noise at an rms of rms: low-passed, in
-// syllables of 100 to 300 ms with gaps of 50 to 200 ms between them.
+// talk is n samples of speech-like noise: low-passed, in syllables of 100 to
+// 300 ms with gaps of 50 to 200 ms.
 func talk(rng *rand.Rand, n int, rms float64) []float64 {
 	out := make([]float64, n)
 	var lp1, lp2, env float64
@@ -45,8 +41,7 @@ func talk(rng *rand.Rand, n int, rms float64) []float64 {
 	return out
 }
 
-// room is an echo path: delay samples of nothing, then taps decaying over
-// their length, their energy the path's gain.
+// room is an echo path: delay samples of nothing, then decaying taps.
 type room struct {
 	delay int
 	taps  []float64
@@ -79,13 +74,12 @@ func (r room) echo(x []float64, i int) float64 {
 	return s
 }
 
-// aecRun is a canceller's run over far and near, the path changing to
-// rooms[1] at switchAt (0: never): the echo it was given, sample by sample,
-// and what it made of the microphone.
 type aecRun struct {
 	echo, near, out []float64
 }
 
+// runCanceller plays far into rooms[0], and from sample switchAt, unless 0, into
+// rooms[1], with near and a little hiss at the microphone.
 func runCanceller(c *echoCanceller, far, near []float64, rooms []room, switchAt int) aecRun {
 	rng := rand.New(rand.NewSource(99))
 	n := len(far) / FrameSamples * FrameSamples
@@ -110,8 +104,7 @@ func runCanceller(c *echoCanceller, far, near []float64, rooms []room, switchAt 
 	return run
 }
 
-// erleDb is the echo return loss enhancement over [from, to) seconds: the
-// echo's energy over the output's.
+// erleDb is the echo's energy over the output's, in seconds [from, to).
 func (r aecRun) erleDb(from, to float64) float64 {
 	a, b := int(from*SampleRate), int(to*SampleRate)
 	var e, o float64
@@ -122,8 +115,7 @@ func (r aecRun) erleDb(from, to float64) float64 {
 	return 10 * math.Log10(e/max(o, 1))
 }
 
-// kept is how much of the near end the output keeps over [from, to)
-// seconds: the output projected on it, 1 for all of it.
+// kept is the share of the near end in the output, in seconds [from, to).
 func (r aecRun) kept(from, to float64) float64 {
 	a, b := int(from*SampleRate), int(to*SampleRate)
 	var on, nn float64
@@ -136,9 +128,7 @@ func (r aecRun) kept(from, to float64) float64 {
 
 func silence(n int) []float64 { return make([]float64, n) }
 
-// A far end talking into a laptop's room: the echo comes back 75 ms late
-// through 100 ms of tail at -6 dB, and within a few seconds it is gone —
-// the filter alone takes most of it, the suppressor the rest.
+// The echo comes back 75 ms late through 100 ms of tail at -6 dB.
 func TestEchoCancellerRemovesTheEcho(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	far := talk(rng, 10*SampleRate, 3000)
@@ -166,8 +156,7 @@ func TestEchoCancellerRemovesTheEcho(t *testing.T) {
 	}
 }
 
-// Both ends talking at once: the near end comes through, and the filter,
-// learning through it, is still there afterwards.
+// Both ends talking at once must not throw the filter off.
 func TestEchoCancellerKeepsTheNearEnd(t *testing.T) {
 	rng := rand.New(rand.NewSource(2))
 	n := 12 * SampleRate
@@ -186,8 +175,7 @@ func TestEchoCancellerKeepsTheNearEnd(t *testing.T) {
 	}
 }
 
-// With headphones there is no echo to cancel: the far end talks, the near
-// end talks, and the near end comes through untouched.
+// Headphones: there is no echo to cancel.
 func TestEchoCancellerLeavesNoEchoAlone(t *testing.T) {
 	rng := rand.New(rand.NewSource(3))
 	n := 6 * SampleRate
@@ -199,7 +187,6 @@ func TestEchoCancellerLeavesNoEchoAlone(t *testing.T) {
 	}
 }
 
-// The laptop moved: a new path, and the canceller follows.
 func TestEchoCancellerFollowsAMove(t *testing.T) {
 	rng := rand.New(rand.NewSource(4))
 	n := 12 * SampleRate
@@ -214,8 +201,7 @@ func TestEchoCancellerFollowsAMove(t *testing.T) {
 	}
 }
 
-// Headphones taken off mid-game: the canceller, which has had nothing to
-// cancel, finds the new echo within a couple of seconds.
+// Headphones taken off mid-game.
 func TestEchoCancellerFindsANewEcho(t *testing.T) {
 	rng := rand.New(rand.NewSource(7))
 	n := 12 * SampleRate
@@ -230,8 +216,7 @@ func TestEchoCancellerFindsANewEcho(t *testing.T) {
 	}
 }
 
-// A silent far end changes nothing: the output is the microphone, sample
-// for sample, even after the filter has learned a path.
+// With a silent far end, even after learning a path.
 func TestEchoCancellerPassesTheMicrophoneThrough(t *testing.T) {
 	rng := rand.New(rand.NewSource(5))
 	c := newEchoCanceller()

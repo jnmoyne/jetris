@@ -2,61 +2,33 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"jetris/internal/config"
 	"jetris/internal/game"
 	natspkg "jetris/internal/nats"
-	"jetris/internal/testutil"
 )
 
-// The rising floor (config.Survival): on a crew's board with company the
-// raise is a write-once CAS on the crew's garbage register that every
-// engine's clock races and exactly one wins, applied by the gated shrink
-// like an attack; a crew of one raises on its journal. These tests run the
-// real clocks — the Easy tier's floor rises 2.5 s after the game starts.
+// The rising floor on the real clocks: the Easy tier's first raise is 2.5 s after the start.
 
-// startSurvivalGame brings up an in-progress cooperative survival game of
-// the given seat count and tier on a private server; prefill, if any, writes
-// cells to the board before any engine starts.
+// startSurvivalGame starts a cooperative survival game; prefill, if any, writes to the board before
+// any engine starts.
 func startSurvivalGame(t *testing.T, seats int, tier config.Survival, prefill func(js jetstream.JetStream, gameID string)) (jetstream.JetStream, string) {
 	t.Helper()
-	url, _ := testutil.StartServer(t)
-	nc, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
 	gameID := "survival-game"
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
-		t.Fatal(err)
-	}
-	meta := config.GameMeta{
-		GameID: gameID, Mode: config.ModeCooperative, PlayerCount: seats, ExtraColumns: 4,
-		Survival: tier, GarbageHoles: 1, Seed: 5, Status: config.GameStatusInProgress,
-		CreatorID: "p0", CreatedAt: time.Now(), StartedAt: time.Now(),
-	}
-	data, _ := json.Marshal(meta)
-	if err := natspkg.PublishMeta(ctx, js, gameID, data, 0); err != nil {
-		t.Fatal(err)
-	}
+	js := newGame(t, gameID, config.GameMeta{
+		Mode: config.ModeCooperative, PlayerCount: seats, ExtraColumns: 4,
+		Survival: tier, GarbageHoles: 1, Seed: 5,
+	})
 	if prefill != nil {
 		prefill(js, gameID)
 	}
 	return js, gameID
 }
 
-// publishCoopCell writes one cell of the crew's board directly.
 func publishCoopCell(t *testing.T, js jetstream.JetStream, gameID string, row, col int, cell game.Cell) {
 	t.Helper()
 	data, err := cell.Marshal()
@@ -71,8 +43,7 @@ func publishCoopCell(t *testing.T, js jetstream.JetStream, gameID string, row, c
 	}
 }
 
-// adversarialRow reports whether a board's row is a raised one: every cell
-// but the hole columns adversarial, the holes empty.
+// adversarialRow reports a raised row: adversarial but for the holes, which are empty.
 func adversarialRow(row game.Row, holes []int) bool {
 	hole := map[int]bool{}
 	for _, c := range holes {
@@ -90,10 +61,7 @@ func adversarialRow(row game.Row, holes []int) bool {
 	return true
 }
 
-// Two seats, the Easy floor: the first raise lands 2.5 s after the start —
-// once, though both clocks fire — the second 2.5 s after it, every engine
-// applies the rows through the gate exactly once, and the holes are the
-// seeded well's on both boards.
+// Both clocks fire and one raise lands; every engine applies it once, with the seeded holes.
 func TestSurvivalTwoSeatRaises(t *testing.T) {
 	js, gameID := startSurvivalGame(t, 2, config.SurvivalEasy, nil)
 	roster := []Seat{{PlayerID: "p0"}, {PlayerID: "p1", Seat: 1}}
@@ -123,7 +91,6 @@ func TestSurvivalTwoSeatRaises(t *testing.T) {
 		t.Errorf("register = %+v, want 2 raises of one row", reg)
 	}
 
-	// Applied exactly once, on both boards, with the well's holes.
 	waitUntil(t, 5*time.Second, func() bool {
 		return fetchTxnRegister(t, js, gameID, config.CoopTxnSubject(gameID)).Applied == 2 &&
 			a.SurvivalRaises() == 2 && b.SurvivalRaises() == 2
@@ -147,9 +114,8 @@ func TestSurvivalTwoSeatRaises(t *testing.T) {
 	}
 }
 
-// A raise that pushes the locked stack past the top ends the game for the
-// whole crew: the applier tops out on the spot, the peer off the txn echo,
-// and the meta reaches finished.
+// A raise past the top ends the game for the whole crew: the applier at once, the peer off the txn
+// echo.
 func TestSurvivalRaiseTopsOutCrew(t *testing.T) {
 	js, gameID := startSurvivalGame(t, 2, config.SurvivalEasy, func(js jetstream.JetStream, gameID string) {
 		publishCoopCell(t, js, gameID, 0, 0, game.Cell{Occupied: true, PieceType: game.PieceL})
@@ -176,14 +142,11 @@ func TestSurvivalRaiseTopsOutCrew(t *testing.T) {
 	}
 }
 
-// On a survival board the crew's line clear takes the gate: the txn register
-// records the clear, so it can never race the floor's shrink from a stale
-// snapshot.
+// A survival crew's clear takes the gate, or it would race the raise.
 func TestSurvivalCoopClearIsGated(t *testing.T) {
-	// The Hard floor first rises at 5 s: room for the drop and its clear.
+	// The Hard floor first rises at 5 s: time for the drop and its clear.
 	js, gameID := startSurvivalGame(t, 2, config.SurvivalHard, func(js jetstream.JetStream, gameID string) {
-		// Seat 0 spawns at column 3 with the house full; seed 5's first
-		// piece is a horizontal I over columns 3-6.
+		// Seed 5: a horizontal I over columns 3-6.
 		for c := 0; c < 14; c++ {
 			if c >= 3 && c <= 6 {
 				continue
@@ -206,8 +169,7 @@ func TestSurvivalCoopClearIsGated(t *testing.T) {
 	}
 }
 
-// A crew of one raises its floor on the journal: the rows come up on the
-// local board and the stream converges on it, with the seeded well's holes.
+// A crew of one raises on its local board, with the same seeded holes.
 func TestSurvivalSoloRaise(t *testing.T) {
 	js, gameID := startSurvivalGame(t, 1, config.SurvivalEasy, nil)
 	e := startPlayer(t, js, gameID, "p0", 0, []Seat{{PlayerID: "p0"}})
@@ -229,8 +191,6 @@ func TestSurvivalSoloRaise(t *testing.T) {
 	}
 }
 
-// A solo raise into a full stack is the top-out: the game ends, the meta
-// reaches finished, and the journal shows the risen board.
 func TestSurvivalSoloRaiseTopsOut(t *testing.T) {
 	js, gameID := startSurvivalGame(t, 1, config.SurvivalEasy, func(js jetstream.JetStream, gameID string) {
 		publishCoopCell(t, js, gameID, 0, 0, game.Cell{Occupied: true, PieceType: game.PieceL})
@@ -243,16 +203,11 @@ func TestSurvivalSoloRaiseTopsOut(t *testing.T) {
 	}
 }
 
-// A spectator of a survival game folds the crew's registers — it counts the
-// raises and the time — and never raises anything itself.
+// A spectator counts the raises and never makes one.
 func TestSurvivalSpectatorFollows(t *testing.T) {
 	js, gameID := startSurvivalGame(t, 2, config.SurvivalEasy, nil)
 	roster := []Seat{{PlayerID: "p0"}, {PlayerID: "p1", Seat: 1}}
-	s := New(js, gameID, "watcher", "", config.ModeCooperative, ModeSpectator, 0, 0, 0)
-	if err := s.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(s.Stop)
+	s := start(t, New(js, gameID, "watcher", "", config.ModeCooperative, ModeSpectator, 0, 0, 0))
 	s.SetRoster(roster)
 	a := startPlayer(t, js, gameID, "p0", 0, roster)
 	waitUntil(t, 5*time.Second, func() bool { return s.SurvivalRaises() >= 1 }, "the spectator to see the raise")

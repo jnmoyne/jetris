@@ -47,19 +47,15 @@ func TestSubjectBuilders(t *testing.T) {
 
 func TestTeamDimensions(t *testing.T) {
 	for _, teamSize := range []int{1, 2, 3} {
-		// A record with no extra-columns setting — every game archived
-		// before the board-width slider — keeps the historical board: one
-		// full standard section per teammate.
+		// Absent extra columns: a full standard section per teammate.
 		if got, want := TeamBoardWidth(teamSize, 0), teamSize*StandardWidth; got != want {
 			t.Errorf("TeamBoardWidth(%d, 0) = %d, want %d", teamSize, got, want)
 		}
 	}
 }
 
-// The headroom is fixed — 4 rows over the 20-row Guideline playfield — and
-// so is a competitive board's height; only a SHARED board grows, by the
-// game's extra-rows setting per seat beyond the first, and it grows
-// downwards: the visible playfield still starts right below the headroom.
+// Only a shared board grows, downwards: the visible rows still start right
+// below the headroom.
 func TestBoardHeightPerSeat(t *testing.T) {
 	if VisibleRows != 20 {
 		t.Errorf("VisibleRows = %d, want 20", VisibleRows)
@@ -90,10 +86,8 @@ func TestBoardHeightPerSeat(t *testing.T) {
 	}
 }
 
-// BoardHeight is the record's own word on its boards' height, and a fallback
-// only: what the archiver wrote, or today's board when it wrote nothing. It
-// never guesses from the mode or the player count — the replay stream holds
-// the cells, and the replay measures the height off those.
+// A record without a height reads as today's board: it is never guessed from
+// the mode or the player count.
 func TestArchiveBoardHeight(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -112,10 +106,8 @@ func TestArchiveBoardHeight(t *testing.T) {
 	}
 }
 
-// The team count a game records: absent is the historical two, and anything
-// out of range is clamped rather than trusted. GameMeta.Teams and
-// ArchiveRecord.Teams read it back, and answer 0 where a game has no teams
-// at all.
+// Absent is two teams, out of range is clamped, and the other modes have
+// none.
 func TestTeamCountNormalization(t *testing.T) {
 	for _, tc := range []struct{ in, want int }{
 		{0, DefaultTeamCount}, {-3, DefaultTeamCount},
@@ -140,8 +132,7 @@ func TestTeamCountNormalization(t *testing.T) {
 			t.Errorf("ArchiveRecord{Mode: %v}.Teams() = %d, want 0", m, got)
 		}
 	}
-	// A record written before the field: the per-team totals say how many
-	// teams played.
+	// Without a team count, the per-team totals say how many played.
 	if got := (ArchiveRecord{Mode: ModeTeams, TeamScores: []int{1, 2, 3}}).Teams(); got != 3 {
 		t.Errorf("pre-field record with 3 team scores: Teams() = %d, want 3", got)
 	}
@@ -150,7 +141,6 @@ func TestTeamCountNormalization(t *testing.T) {
 	}
 }
 
-// TeamLetter names a team the way every screen shows it.
 func TestTeamLetter(t *testing.T) {
 	for i, want := range []string{"A", "B", "C", "D", "E", "F"} {
 		if got := TeamLetter(i); got != want {
@@ -159,15 +149,11 @@ func TestTeamLetter(t *testing.T) {
 	}
 }
 
-// The board-width setting: a shared board is the standard 10 columns for its
-// first seat and extraCols more for every seat after it, with the seats'
-// spawn points one extraCols step apart — so the last seat's spawn box ends
-// exactly on the board's last column, whatever the setting.
 func TestSharedBoardWidth(t *testing.T) {
 	for _, tc := range []struct{ players, extra, want int }{
 		{1, 4, 10}, {2, 4, 14}, {3, 4, 18}, {4, 4, 22},
 		{2, 10, 20}, {3, 10, 30}, // the maximum: a full section per player
-		{2, 0, 20}, {3, 0, 30}, // absent: the historical board, as if 10
+		{2, 0, 20}, {3, 0, 30}, // absent: the maximum
 		{2, -3, 20}, {2, 1, 14}, {2, 99, 20}, // out of range: clamped
 	} {
 		if got := SharedBoardWidth(tc.players, tc.extra); got != tc.want {
@@ -180,7 +166,8 @@ func TestSharedBoardWidth(t *testing.T) {
 			if got, want := SharedSpawnOffset(0, extra), 0; got != want {
 				t.Errorf("SharedSpawnOffset(0, %d) = %d, want %d", extra, got, want)
 			}
-			// The last seat's 10-wide spawn box has to end on the board.
+			// The last seat's spawn box ends on the board's last
+			// column.
 			if got := SharedSpawnOffset(players-1, extra) + StandardWidth; got != w {
 				t.Errorf("last spawn box of %d players at extra %d ends at %d, board is %d wide", players, extra, got, w)
 			}
@@ -188,10 +175,8 @@ func TestSharedBoardWidth(t *testing.T) {
 	}
 }
 
-// An open game's seats come and go, and the spawn points follow the seats
-// present: ranked in slot order, one extra-columns step apart, the group
-// centred on the board. A full house is the layout SharedSpawnOffset gives;
-// a seat alone spawns in the middle of the board.
+// The players present are ranked in slot order, one step apart, and centered.
+// A full house is SharedSpawnOffset's layout.
 func TestSharedSpawnOffsetAmong(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -200,15 +185,15 @@ func TestSharedSpawnOffsetAmong(t *testing.T) {
 		seats, extra int
 		want         int
 	}{
-		{"alone on a board for three", 2, []int{2}, 3, 4, 4},                    // 18 wide: the middle 10 start at 4
-		{"alone, whichever seat", 0, []int{0}, 3, 4, 4},                         // the seat number does not matter alone
+		{"alone on a board for three", 2, []int{2}, 3, 4, 4}, // 18 wide: the middle 10 start at 4
+		{"alone, whichever seat", 0, []int{0}, 3, 4, 4},
 		{"two of three sit either side of the middle", 0, []int{0, 2}, 3, 4, 2}, // boxes 2-11 and 6-15 on 18
 		{"two of three: the higher seat to the right", 2, []int{0, 2}, 3, 4, 6},
 		{"a full house is the historical layout", 2, []int{0, 1, 2}, 3, 4, 8},
 		{"no roster is every seat", 1, nil, 3, 4, 4},
 		{"a slot the roster lacks counts as present", 2, []int{0}, 3, 4, 6},
 		{"repeats and stray slots are ignored", 2, []int{0, 0, 7, -1, 2}, 3, 4, 6},
-		{"alone at the maximum width", 1, []int{1}, 4, 10, 15}, // 40 wide: the middle 10 start at 15
+		{"alone at the maximum width", 1, []int{1}, 4, 10, 15},
 		{"two of four at the maximum width", 3, []int{0, 3}, 4, 10, 20},
 		{"an odd margin rounds down", 1, []int{1}, 2, 5, 2}, // 15 wide: 5 spare columns, 2 left, 3 right
 		{"a board of one has nowhere to move", 0, []int{0}, 1, 4, 0},
@@ -218,8 +203,8 @@ func TestSharedSpawnOffsetAmong(t *testing.T) {
 			t.Errorf("%s: SharedSpawnOffsetAmong(%d, %v, %d, %d) = %d, want %d", tc.name, tc.slot, tc.present, tc.seats, tc.extra, got, tc.want)
 		}
 	}
-	// Whatever the company, every spawn box lands wholly on the board, the
-	// neighbours sit one step apart, and the group is centred (to a column).
+	// Every spawn box lands on the board, one step from its neighbor, and
+	// the group is centered, to a column.
 	for _, extra := range []int{MinExtraColumns, 7, MaxExtraColumns} {
 		for seats := 2; seats <= 5; seats++ {
 			w := SharedBoardWidth(seats, extra)
@@ -285,13 +270,9 @@ func TestGameIDFromChatSubject(t *testing.T) {
 	}
 }
 
-// TestArchiveRecordRanking pins the shared "By score" ordering (HeadlineScore
-// per mode, then RankBefore's tie-breaks) that both the history list and the
-// replay archiver's top-N cut rely on.
 func TestArchiveRecordRanking(t *testing.T) {
 	t0 := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 
-	// HeadlineScore: shared total (coop), best team (teams), best player (competitive).
 	coop := ArchiveRecord{Mode: ModeCooperative, TotalScore: 40,
 		Players: []PlayerResult{{PlayerID: "a", Score: 99}}}
 	if got := coop.HeadlineScore(); got != 40 {
@@ -307,8 +288,6 @@ func TestArchiveRecordRanking(t *testing.T) {
 		t.Errorf("competitive headline = %d, want 12", got)
 	}
 
-	// RankBefore: score desc, then shorter duration, then newer finish, then
-	// game ID — a total order, so every client computes the identical top N.
 	mk := func(id string, score int, dur time.Duration, fin time.Time) ArchiveRecord {
 		return ArchiveRecord{GameID: id, Mode: ModeCooperative, TotalScore: score,
 			StartedAt: fin.Add(-dur), FinishedAt: fin}
@@ -330,7 +309,6 @@ func TestArchiveRecordRanking(t *testing.T) {
 		t.Error("game ID must totally order full ties")
 	}
 
-	// SameReplayBucket: mode and agent presence both have to match.
 	human := ArchiveRecord{Mode: ModeCooperative, Players: []PlayerResult{{PlayerID: "a"}}}
 	agent := ArchiveRecord{Mode: ModeCooperative, Players: []PlayerResult{{PlayerID: "a", Agent: true}}}
 	otherMode := ArchiveRecord{Mode: ModeTeams, Players: []PlayerResult{{PlayerID: "a"}}}
@@ -342,10 +320,8 @@ func TestArchiveRecordRanking(t *testing.T) {
 	}
 }
 
-// The replay keep set is the union of each bucket's top ReplayTopN (ranked by
-// RankBefore) and the ReplayRecentN most recent finishes across all buckets
-// (RecentBefore) — and every part of it is a pure function of the records, so
-// every archiver cuts the same set.
+// The keep set is a pure function of the records and the pins: every archiver
+// must cut the same one.
 func TestReplayKeepSet(t *testing.T) {
 	t0 := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 	mk := func(id string, mode GameMode, score int, n int, agent bool) ArchiveRecord {
@@ -358,8 +334,8 @@ func TestReplayKeepSet(t *testing.T) {
 		return r
 	}
 
-	// Coop/human bucket: ReplayTopN + ReplayRecentN games finishing in order,
-	// score rising with finish order — so the top N are also the newest.
+	// Scores rise with finish order, so the top games are also the
+	// newest.
 	var recs []ArchiveRecord
 	total := ReplayTopN + ReplayRecentN
 	for i := 1; i <= total; i++ {
@@ -380,8 +356,7 @@ func TestReplayKeepSet(t *testing.T) {
 		}
 	}
 
-	// The history's TOP 10 mark is the same cut, but only in buckets where
-	// it IS a cut: with ReplayTopN or fewer games nothing is marked.
+	// TOP 10 marks nothing in a bucket of ReplayTopN games or fewer.
 	if cut := ReplayTopRankedCut(recs); len(cut) != ReplayTopN || !cut["coop-"+strconv.Itoa(total)] {
 		t.Errorf("TOP 10 cut of a full bucket = %d games, want %d with the #1 in it", len(cut), ReplayTopN)
 	}
@@ -392,8 +367,8 @@ func TestReplayKeepSet(t *testing.T) {
 		t.Errorf("one game over ReplayTopN must mark the top N and not the #%d", ReplayTopN+1)
 	}
 
-	// A newer low score is recent (kept) but not top; it pushes the oldest
-	// recent-only game out of the keep set while the top N are untouched.
+	// A newer low score is kept as recent, pushing out the oldest
+	// recent-only game.
 	oldestRecent := "coop-" + strconv.Itoa(total-ReplayRecentN+1)
 	recs = append(recs, mk("coop-low", ModeCooperative, 1, total+1, false))
 	keep = ReplayKeepSet(recs, nil)
@@ -407,8 +382,7 @@ func TestReplayKeepSet(t *testing.T) {
 		t.Error("the bucket's #1 must stay kept")
 	}
 
-	// A pin keeps a game out of both sets in the keep set all the same —
-	// and only while it is set: a pin map entry of false is no pin.
+	// A pin keeps a game in neither set, but only while true.
 	pinned := map[string]bool{oldestRecent: true, "coop-1": true, "coop-2": false}
 	keep = ReplayKeepSet(recs, pinned)
 	if !keep[oldestRecent] || !keep["coop-1"] {
@@ -421,8 +395,8 @@ func TestReplayKeepSet(t *testing.T) {
 		t.Error("a pin must not change the ranking or the recent set")
 	}
 
-	// Buckets are per (mode, agents): a low score in a fresh bucket is its
-	// top game, and the recent set spans buckets.
+	// A low score is the top game of a fresh bucket, and the recent set
+	// spans buckets.
 	recs = append(recs, mk("comp-1", ModeCompetitive, 1, total+2, false), mk("coop-agent", ModeCooperative, 1, total+3, true))
 	top = ReplayTopRanked(recs)
 	if !top["comp-1"] || !top["coop-agent"] {
@@ -436,8 +410,8 @@ func TestReplayKeepSet(t *testing.T) {
 		t.Error("the recent set spans every bucket")
 	}
 
-	// Duplicate records (a re-published game) count once, the later copy
-	// winning — and records without a game ID are ignored.
+	// A game counts once, by its later record, and records without an ID
+	// are ignored.
 	dup := append([]ArchiveRecord(nil), recs...)
 	dup = append(dup, mk("coop-low", ModeCooperative, 999999, total+1, false), ArchiveRecord{})
 	if !ReplayTopRanked(dup)["coop-low"] {
@@ -447,7 +421,6 @@ func TestReplayKeepSet(t *testing.T) {
 		t.Errorf("recent set with duplicates has %d entries, want %d", n, ReplayRecentN)
 	}
 
-	// RecentBefore is a total order: newer finish first, game ID on ties.
 	a, b := mk("a", ModeCooperative, 1, 1, false), mk("b", ModeCooperative, 1, 1, false)
 	if !a.RecentBefore(b) || b.RecentBefore(a) {
 		t.Error("game ID must totally order equal finish times")
@@ -457,29 +430,7 @@ func TestReplayKeepSet(t *testing.T) {
 	}
 }
 
-// The fewest players a game can be created for, per mode: a co-op game can
-// be played alone (for the high score), a team can be a team of one, and a
-// competitive game needs an opponent for someone to be the last standing.
-func TestMinPlayerCount(t *testing.T) {
-	for _, tc := range []struct {
-		mode GameMode
-		want int
-	}{{ModeCooperative, 1}, {ModeTeams, 1}, {ModeCompetitive, 2}} {
-		if got := MinPlayerCount(tc.mode); got != tc.want {
-			t.Errorf("MinPlayerCount(%v) = %d, want %d", tc.mode, got, tc.want)
-		}
-	}
-	// A solo co-op board is the standard one whatever the width setting.
-	if got := SharedBoardWidth(MinPlayerCount(ModeCooperative), MaxExtraColumns); got != StandardWidth {
-		t.Errorf("a solo co-op board is %d columns, want %d", got, StandardWidth)
-	}
-}
-
-// TestBagNormalized: the two named bag kinds read as themselves and
-// everything else — absent, the zero value, a kind this build does not know
-// — as the standard 7-bag, the rule a meta from before the field (or from a
-// newer build) is read by; and every kind has the label the lobby row tags
-// it with.
+// An absent or unknown kind is the 7-bag.
 func TestBagNormalized(t *testing.T) {
 	for in, want := range map[Bag]Bag{"": BagSingle, BagDouble: BagDouble, BagNone: BagNone, "triple": BagSingle, "7": BagSingle, "Double": BagSingle} {
 		if got := in.Normalized(); got != want {
@@ -493,10 +444,7 @@ func TestBagNormalized(t *testing.T) {
 	}
 }
 
-// TestRulesBag: the bag rides the rules bundle — the meta's mirror hands it
-// back, normalizing folds an unknown kind into the 7-bag — and the Guideline
-// preset deals the 7-bag, so the preset with any other bag is custom rules
-// (the lobby row then tags the bag instead of "modern").
+// The Modern preset with another bag is custom rules.
 func TestRulesBag(t *testing.T) {
 	if got := (GameMeta{Bag: BagNone}).Rules().Bag; got != BagNone {
 		t.Errorf("meta bag none reads back as %q", got)
@@ -521,11 +469,7 @@ func TestRulesBag(t *testing.T) {
 	}
 }
 
-// TestRulesShowHeadroom: the hidden-rows setting rides the rules bundle —
-// the meta's mirror hands it back, normalizing leaves it alone in every mode
-// — and the Modern preset hides the rows, so the preset with them shown
-// is custom rules (the lobby row then tags "hidden rows" instead of
-// "modern").
+// The Modern preset with the headroom shown is custom rules.
 func TestRulesShowHeadroom(t *testing.T) {
 	if !(GameMeta{ShowHeadroom: true}).Rules().ShowHeadroom {
 		t.Error("a meta showing its headroom reads back hidden")
@@ -548,10 +492,6 @@ func TestRulesShowHeadroom(t *testing.T) {
 	}
 }
 
-// The creation spec is normalized once, for every create path: teams only
-// in teams mode (and the total is teams × size), the agent policy within the
-// seat count, the shared-board growth, the deal and the scoring only where a
-// shared board has seats to share it, the line goal and the rules clamped.
 func TestGameSpecNormalized(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -613,10 +553,7 @@ func TestGameSpecNormalized(t *testing.T) {
 	}
 }
 
-// Team names: the piece colours by default, in piece order; a recorded name
-// stands, a blank or a missing one is the colour, an overlong one is cut;
-// and every screen that has no names — an old game, the history's tally
-// across games — falls back to the letters.
+// Without recorded names, the letters.
 func TestTeamNames(t *testing.T) {
 	if got := DefaultTeamNames(MaxTeamCount); !reflect.DeepEqual(got, []string{"Green", "Blue", "Amber", "Violet", "Teal", "Coral"}) {
 		t.Errorf("DefaultTeamNames(6) = %v", got)
@@ -654,8 +591,6 @@ func TestTeamNames(t *testing.T) {
 	}
 }
 
-// The game's shape as the spec and the meta both derive it: how many boards,
-// and how many seats share one.
 func TestGameSpecShape(t *testing.T) {
 	for _, tc := range []struct {
 		spec              GameSpec
@@ -674,31 +609,32 @@ func TestGameSpecShape(t *testing.T) {
 			t.Errorf("%+v: SeatsPerPlayfield() = %d, want %d", tc.spec, got, tc.seats)
 		}
 		meta := tc.spec.Meta("g", "c", 1, time.Time{})
-		if got := meta.Playfields(); got != tc.playfields {
-			t.Errorf("%+v: meta Playfields() = %d, want %d", tc.spec, got, tc.playfields)
-		}
 		if got := meta.SeatsPerPlayfield(); got != tc.seats {
 			t.Errorf("%+v: meta SeatsPerPlayfield() = %d, want %d", tc.spec, got, tc.seats)
 		}
 	}
 }
 
-// The meta a spec writes carries every setting, and reads back as the spec
-// it was written from (less the lobby-only agent policy and invitation). The
-// name comes back with it: a named game's ID IS its name, so the ID the meta
-// was written under is what Spec() reads the name off.
-func TestGameSpecMetaRoundTrip(t *testing.T) {
+// The meta carries every setting.
+func TestGameSpecMeta(t *testing.T) {
 	spec := GameSpec{
 		Name: "game",
 		Mode: ModeCooperative, PlayerCount: 3, ExtraColumns: 6, ExtraRows: 5, LineGoal: 40,
 		Scoring: ScoringIndividual, SplitPieces: true, MaxAgents: 2, InviteOnly: true,
 		Rules: GameRules{NextCount: 3, Ghost: false, Hold: true, Bag: BagDouble, ShowHeadroom: true},
 	}.Normalized()
-	meta := spec.Meta("game", "creator", 42, time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC))
-	if meta.Status != GameStatusCreated || meta.Seed != 42 || meta.CreatorID != "creator" || meta.GameID != "game" {
-		t.Errorf("meta header = %+v", meta)
+	now := time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC)
+	meta := spec.Meta("game", "creator", 42, now)
+	want := GameMeta{
+		GameID: "game", Status: GameStatusCreated, Seed: 42, CreatorID: "creator", CreatedAt: now,
+		Mode: ModeCooperative, PlayerCount: 3, ExtraColumns: 6, ExtraRows: 5, LineGoal: 40,
+		Scoring: ScoringIndividual, SplitPieces: true,
+		NextCount: 3, NoGhost: true, Hold: true, Bag: BagDouble, ShowHeadroom: true,
 	}
-	if !meta.IndividualScoring() || !meta.SplitsPieces() || meta.LineGoal != 40 || meta.ExtraRows != 5 {
+	if !reflect.DeepEqual(meta, want) {
+		t.Errorf("Meta() = %+v, want %+v", meta, want)
+	}
+	if !meta.IndividualScoring() || !meta.SplitsPieces() {
 		t.Errorf("meta lost a setting: %+v", meta)
 	}
 	if got, want := meta.BoardWidth(), SharedBoardWidth(3, 6); got != want {
@@ -707,23 +643,15 @@ func TestGameSpecMetaRoundTrip(t *testing.T) {
 	if got, want := meta.BoardHeight(), SharedBoardHeight(3, 5); got != want {
 		t.Errorf("BoardHeight() = %d, want %d", got, want)
 	}
-	back := meta.Spec()
-	spec.MaxAgents, spec.InviteOnly = 0, false
-	if !reflect.DeepEqual(back, spec) {
-		t.Errorf("meta.Spec() = %+v, want %+v", back, spec)
-	}
-	// A competitive meta answers the standard board whatever it recorded.
+	// A competitive board is standard whatever the meta says.
 	comp := GameSpec{Mode: ModeCompetitive, PlayerCount: 2}.Normalized().Meta("g", "c", 1, time.Time{})
 	if comp.BoardWidth() != StandardWidth || comp.BoardHeight() != StandardHeight {
 		t.Errorf("competitive board = %d×%d, want %d×%d", comp.BoardWidth(), comp.BoardHeight(), StandardWidth, StandardHeight)
 	}
 }
 
-// The rising floor: the six tiers read as themselves and anything else as
-// no floor; only a cooperative-mode board plays it, whatever the record
-// says; the meta round-trips it; and the rules of a survival game keep
-// clearable holes and no attack table — the Modern preset included, which
-// the lobby row still tags as the preset.
+// Only a cooperative game has a rising floor, and its rows keep a hole. The
+// Modern preset is still the preset there.
 func TestSurvivalTier(t *testing.T) {
 	for in, want := range map[Survival]Survival{
 		"too_easy": SurvivalTooEasy, "super_easy": SurvivalSuperEasy, "very_easy": SurvivalVeryEasy,
@@ -762,9 +690,6 @@ func TestSurvivalTier(t *testing.T) {
 	if meta.SurvivalTier() != SurvivalNormal || meta.GarbageHoles != 1 || meta.GuidelineGarbage || meta.LineGoal != 0 {
 		t.Errorf("the meta of a survival game: %+v", meta)
 	}
-	if back := meta.Spec(); !reflect.DeepEqual(back, spec) {
-		t.Errorf("meta.Spec() = %+v, want %+v", back, spec)
-	}
 	if !meta.Rules().IsModern(meta.Mode, meta.SurvivalTier()) {
 		t.Error("the Modern preset on a survival game — one hole per row — is not read as the preset")
 	}
@@ -781,8 +706,7 @@ func TestSurvivalTier(t *testing.T) {
 	}
 }
 
-// Individual scoring is a single shared playfield's choice: only a
-// cooperative-mode board with company honours it, however the record reads.
+// Only a cooperative game of two or more is scored individually.
 func TestScoringNormalized(t *testing.T) {
 	if got := Scoring("bogus").Normalized(); got != ScoringShared {
 		t.Errorf("bogus scoring reads as %q, want shared", got)
@@ -806,12 +730,10 @@ func TestScoringNormalized(t *testing.T) {
 	}
 }
 
-// The extra-rows setting: a shared board is the standard height for its
-// first seat and extraRows more for every seat after it; zero — the default,
-// and every meta written before the field — adds nothing, unlike the columns.
+// Absent extra rows add nothing, unlike absent extra columns.
 func TestSharedBoardHeight(t *testing.T) {
 	for _, tc := range []struct{ players, extra, want int }{
-		{1, 0, 24}, {2, 0, 24}, {5, 0, 24}, // the default: the Guideline board whatever the crew
+		{1, 0, 24}, {2, 0, 24}, {5, 0, 24}, // the default
 		{1, 10, 24}, {2, 5, 29}, {3, 5, 34}, {4, 4, 36},
 		{2, 10, 34}, {3, 10, 44},
 		{2, -3, 24}, {2, 99, 34}, {0, 5, 24}, // out of range: clamped
@@ -850,9 +772,7 @@ func TestNormalizeLineGoal(t *testing.T) {
 	}
 }
 
-// A shared board whose seats were scored on their own ranks by its best
-// player, like a competitive game, and never in the same replay bucket as a
-// crew's shared total.
+// Individual scores rank like a competitive game's, in a bucket of their own.
 func TestArchiveIndividualScoring(t *testing.T) {
 	shared := ArchiveRecord{Mode: ModeCooperative, TotalScore: 40, Players: []PlayerResult{{PlayerID: "a", Score: 99}, {PlayerID: "b", Score: 12}}}
 	individual := shared
@@ -875,10 +795,8 @@ func TestArchiveIndividualScoring(t *testing.T) {
 	}
 }
 
-// A survival game's result is the time it survived: such records rank
-// behind every game played for the score, the longest run first and the
-// score breaking a tie; they sit in a replay bucket of their own per tier;
-// and the ordering stays a total order over a mixed list.
+// Survival games rank behind the others, by time and then score, in a bucket
+// per tier.
 func TestArchiveSurvivalRanking(t *testing.T) {
 	t0 := time.Date(2026, 9, 13, 12, 0, 0, 0, time.UTC)
 	mk := func(id string, tier Survival, score int, dur time.Duration) ArchiveRecord {
@@ -900,13 +818,11 @@ func TestArchiveSurvivalRanking(t *testing.T) {
 	if !long.IsSurvival() || scored.IsSurvival() || (ArchiveRecord{Mode: ModeCompetitive, Survival: SurvivalHard}).IsSurvival() {
 		t.Error("IsSurvival() misreads the record")
 	}
-	// Buckets: per tier, apart from the crew's runs for the score.
 	easy := mk("d", SurvivalEasy, 10, time.Minute)
 	if long.SameReplayBucket(easy) || long.SameReplayBucket(scored) || !long.SameReplayBucket(short) {
 		t.Error("survival tiers must bucket apart, and apart from the score runs")
 	}
-	// A total order: sorting a mixed list leaves no pair ranked both ways
-	// or neither way, in any order.
+	// A total order: no pair ranks both ways or neither.
 	recs := []ArchiveRecord{long, short, scored, easy, mk("e", SurvivalNone, 999, time.Second), mk("f", SurvivalHard, 0, 10*time.Minute)}
 	for i := range recs {
 		for j := range recs {
@@ -929,11 +845,8 @@ func TestArchiveSurvivalRanking(t *testing.T) {
 	}
 }
 
-// A record from before the version field carries 0-based levels: Normalize
-// raises every level it holds by one and stamps the version it now reads
-// as — 2, the levels' version, never the current one, since what a 2 lacks
-// (each player's own score, OwnScores) cannot be recomputed — once; a
-// current record is left alone.
+// Normalize makes the levels 1-based, once, and the record a version 2, not
+// the current one: what a 2 lacks cannot be recomputed.
 func TestArchiveRecordNormalizeLegacyLevels(t *testing.T) {
 	legacy := ArchiveRecord{
 		Mode:       ModeCooperative,
@@ -975,11 +888,8 @@ func TestArchiveRecordNormalizeLegacyLevels(t *testing.T) {
 	}
 }
 
-// OwnScores: a record written at version 3 carries every player's own
-// score in every mode; a 2 (whose shared-board rows mixed the board's score
-// with the survivors' own) only where the seats were scored on their own —
-// competitive, and the crew's board scored individually — and a 2 stays a 2
-// through Normalize.
+// Before version 3, only the modes scored per seat have the players' own
+// scores, and Normalize does not change that.
 func TestArchiveRecordOwnScores(t *testing.T) {
 	for _, tc := range []struct {
 		name string

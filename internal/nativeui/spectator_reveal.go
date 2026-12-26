@@ -2,7 +2,9 @@ package nativeui
 
 import (
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"gioui.org/layout"
@@ -15,81 +17,48 @@ import (
 	"jetris/internal/lobby"
 )
 
-// A spectator's screen gets the replay's ending live. The moment the game is
-// decided — the last player standing, a team fully out, the cooperative crew
-// topped out — the winning board(s) wear the winner show (replay_winner.go:
-// the frame pulse, the rising WINNER / WINNERS / GAME OVER banner under the
-// rank-graded trophy and its prize piece), the beaten boards read OUT behind
-// a wash, the winners' names go gold in bold italic on the boards and in the
-// legend while the beaten keep their board colors, and a result box beside
-// the boards sets the verdict in bold italic. The show's clock is the frame
-// the decision first landed on this screen (App.decidedAt); its rank is the
-// game's standing in its replay bucket (config.ReplayRank) — provisional
-// from the totals the spectator's engine folded, then final the moment the
-// lobby receives the archive record. A winning player's own screen wears
-// the crown too: the show floats over their board, on top of the victory
-// fireworks (crownBoardOnTop), beside their game-over box, and their legend
-// reveals the winners the same way; a beaten player's screen stays as it
-// was — the reveal is the spectators' (and the replay's) to watch.
+// A live game's ending, as the replay's (replay_winner.go): on a spectator's
+// screen the winner show with a result box and everyone's stats beside the
+// boards, on a winning player's own the show over their board. A beaten player's
+// screen reveals nothing.
 
-// liveOutcome is a decided live game as a spectator's — or a winning
-// player's — screen sees it; the zero value (winTeam -1) while the game is
-// undecided, and on a beaten player's screen.
+// liveOutcome is a decided live game. Undecided, and on a beaten player's screen,
+// it is zero but for winTeam -1.
 type liveOutcome struct {
 	decided  bool
-	winners  map[string]bool // player IDs on the winning side (co-op: the whole crew)
-	winTeam  int             // teams: the winning team; -1 otherwise, and on a draw
-	scores   map[string]int  // each player's line-clear score as the spectator's engine folded it
-	banner   string          // WINNER / WINNERS / GAME OVER
-	verdict  string          // TEAM A WINS! / ALICE WINS! / DRAW / FINAL SCORE n
-	at       time.Time       // when the decision first landed on this screen: the show's clock
-	rank, of int             // the game's standing in its replay bucket
+	winners  map[string]bool // by player ID (co-op: the whole crew)
+	winTeam  int             // -1 unless teams, and on a draw
+	scores   map[string]int  // by player ID, as this engine folded them
+	banner   string          // see liveBanner
+	verdict  string          // see liveVerdict
+	at       time.Time       // when this screen first saw the decision: the show's clock
+	rank, of int             // see rankLiveGame
 }
 
-// wins reports whether a player is on the decided game's winning side.
 func (oc liveOutcome) wins(id string) bool { return oc.decided && oc.winners[id] }
 
-// fx is the crown the outcome's winning boards wear.
 func (oc liveOutcome) fx() winnerFX { return newWinnerFX(oc.at, oc.rank, oc.of, oc.banner) }
 
-// spectatorVerdict resolves a live game's outcome from what a spectator's
-// engine knows — the roster, the eliminations it folded from the game_over
-// events, and (co-op) the shared game over: whether the game is decided,
-// the winning side's player IDs, and the winning team (-1 unless teams, or
-// on a draw). Competitive is decided once all but one player are out — the
-// survivor wins; all out at once is a draw. Teams is decided once all but one
-// team is fully out — that last team wins; the last of them falling together
-// is a draw. Co-op ends for everyone at the first top-out, and the crew
-// shares the board.
+// spectatorVerdict resolves a game from the eliminations and, for co-op, the
+// shared game over: it is decided once at most one player, or one team, is still
+// in. Nobody left is a draw.
 func spectatorVerdict(gmode config.GameMode, players []lobby.PlayerSummary, eliminated func(string) bool, gameOver bool, teamCount int) (decided bool, winners map[string]bool, winTeam int) {
 	winners, winTeam = map[string]bool{}, -1
 	switch gmode {
 	case config.ModeTeams:
 		n := config.NormalizeTeamCount(teamCount)
-		members, alive := make([]int, n), make([]int, n)
+		seated, standing, last := map[int]bool{}, map[int]bool{}, -1
 		for _, p := range players {
 			if p.Team < 0 || p.Team >= n {
 				continue
 			}
-			members[p.Team]++
+			seated[p.Team] = true
 			if !eliminated(p.PlayerID) {
-				alive[p.Team]++
+				standing[p.Team], last = true, p.Team
 			}
 		}
-		// Teams that ever had a member, and of those the ones still standing.
-		seated, standing, last := 0, 0, -1
-		for t := 0; t < n; t++ {
-			if members[t] == 0 {
-				continue
-			}
-			seated++
-			if alive[t] > 0 {
-				standing, last = standing+1, t
-			}
-		}
-		if seated > 1 && standing <= 1 {
-			decided = true
-			winTeam = last // -1 when they all fell together: a draw
+		if len(seated) > 1 && len(standing) <= 1 {
+			decided, winTeam = true, last
 		}
 		for _, p := range players {
 			if winTeam >= 0 && p.Team == winTeam {
@@ -104,62 +73,48 @@ func spectatorVerdict(gmode config.GameMode, players []lobby.PlayerSummary, elim
 			}
 		}
 	default:
-		elim := 0
+		var in []string
 		for _, p := range players {
-			if eliminated(p.PlayerID) {
-				elim++
+			if !eliminated(p.PlayerID) {
+				in = append(in, p.PlayerID)
 			}
 		}
-		decided = len(players) > 1 && elim >= len(players)-1
-		for _, p := range players {
-			if decided && !eliminated(p.PlayerID) {
-				winners[p.PlayerID] = true
-			}
+		decided = len(players) > 1 && len(in) <= 1
+		if decided && len(in) == 1 {
+			winners[in[0]] = true
 		}
 	}
 	return decided, winners, winTeam
 }
 
-// playerVerdict resolves a live game's outcome on a player's own screen,
-// from their engine's verdict (view.won, UpdateGameOver): a competitive win
-// is the last player standing — the winner alone; a teams win is the other
-// team fully out — the whole team wins, including members topped out
-// earlier (the engine re-emits the win to them); the cooperative crew shares
-// one board and the shared game over ends the run for all of them, so the
-// crew is crowned the way it is on a spectator's screen — the run's rank is
-// the prize. A beaten player's screen resolves nothing.
+// playerVerdict resolves a game on a player's own screen from their engine's
+// verdict. The whole winning team wins, topped out or not, and a co-op crew
+// always does: the run's rank is the prize.
 func playerVerdict(gmode config.GameMode, view gameView, me string, myTeam int) (decided bool, winners map[string]bool, winTeam int) {
 	winners, winTeam = map[string]bool{}, -1
+	if !view.gameOver || !view.won && gmode != config.ModeCooperative {
+		return false, winners, winTeam
+	}
 	switch gmode {
 	case config.ModeCooperative:
-		decided = view.gameOver
 		for _, p := range view.players {
-			if decided {
-				winners[p.PlayerID] = true
-			}
+			winners[p.PlayerID] = true
 		}
 	case config.ModeTeams:
-		decided = view.gameOver && view.won
-		if decided {
-			winTeam = myTeam
-			for _, p := range view.players {
-				if p.Team == myTeam {
-					winners[p.PlayerID] = true
-				}
+		winTeam = myTeam
+		for _, p := range view.players {
+			if p.Team == myTeam {
+				winners[p.PlayerID] = true
 			}
 		}
 	default:
-		decided = view.gameOver && view.won
-		if decided {
-			winners[me] = true
-		}
+		winners[me] = true
 	}
-	return decided, winners, winTeam
+	return true, winners, winTeam
 }
 
-// liveVerdict is the result box's verdict line for a decided game. A shared
-// board scored per seat (individual) names its top scorer(s) like a
-// competitive game does; the crew's shared run names its final score.
+// liveVerdict is the result box's verdict line. individual is a shared board
+// scored per seat, which has winners as a competitive game does.
 func liveVerdict(gmode config.GameMode, individual bool, teamNames []string, players []lobby.PlayerSummary, winners map[string]bool, winTeam int, score int) string {
 	switch gmode {
 	case config.ModeTeams:
@@ -181,51 +136,32 @@ func liveVerdict(gmode config.GameMode, individual bool, teamNames []string, pla
 	return winnersVerdict(names)
 }
 
-// liveBanner is the word the winning board floats: the crew's shared run
-// simply ends, every other game has a winner.
+// liveBanner is the word over the winning board.
 func liveBanner(gmode config.GameMode, individual bool) string {
-	switch gmode {
-	case config.ModeTeams:
+	switch {
+	case gmode == config.ModeTeams:
 		return "WINNERS"
-	case config.ModeCooperative:
-		if !individual {
-			return "GAME OVER"
-		}
+	case gmode == config.ModeCooperative && !individual:
+		return "GAME OVER"
 	}
 	return "WINNER"
 }
 
-// resolveOutcome is the frame's outcome for the game screen: the zero value
-// while the game is undecided and on a beaten player's screen; otherwise the
-// decision — a spectator's from the eliminations their engine folded
-// (spectatorVerdict), a player's from their engine's own verdict
-// (playerVerdict); the engine's initial mode tells the two apart, its current
-// one having moved on to game over on a finished player's screen (and on a
-// co-op spectator's) — stamped with the moment it first landed here (the
-// show's clock) and ranked (rankLiveGame). UI goroutine.
+// resolveOutcome is the frame's outcome for the game screen. UI goroutine.
 func (a *App) resolveOutcome(eng *engine.Engine, view gameView, gmode config.GameMode, now time.Time) liveOutcome {
-	none := liveOutcome{winTeam: -1}
-	var decided bool
-	var winners map[string]bool
-	var winTeam int
+	// The initial mode, as the current one moves on to game over.
 	spectator := eng.InitialMode() == engine.ModeSpectator
-	if w, wt, ok := eng.Winners(); ok && (spectator || (view.gameOver && view.won)) {
-		// The engine's own verdict (outcome.go) — the one every engine
-		// reached from the ordered event stream — settles it: on a
-		// spectator's screen, and on a winning player's. A beaten player's
-		// screen still resolves nothing (the reveal is not theirs).
-		decided, winners, winTeam = true, w, wt
-	} else if ok {
-		// Decided, and this player did not win: no reveal — a board scored
-		// per seat is a competitive game here, not the crew's shared run.
-		return none
-	} else if spectator {
+	winners, winTeam, decided := eng.Winners()
+	switch {
+	case decided: // by the ordered event stream, the same for every engine
+		decided = spectator || view.gameOver && view.won
+	case spectator:
 		decided, winners, winTeam = spectatorVerdict(gmode, view.players, eng.IsEliminated, view.gameOver, eng.TeamCount())
-	} else {
+	default:
 		decided, winners, winTeam = playerVerdict(gmode, view, eng.PlayerID(), eng.TeamIdx())
 	}
 	if !decided {
-		return none
+		return liveOutcome{winTeam: -1}
 	}
 	individual := eng.IndividualScoring()
 	oc := liveOutcome{
@@ -249,13 +185,10 @@ func (a *App) resolveOutcome(eng *engine.Engine, view gameView, gmode config.Gam
 	return oc
 }
 
-// rankLiveGame places a decided game in its replay bucket (config.ReplayRank,
-// the order behind the history's TOP 10 mark): against its archive record
-// once the lobby has it (final — the archiver publishes the record moments
-// after the game ends), until then against a provisional record built from
-// what the spectator's engine folded (liveRecord), computed once and kept
-// (rank, of are the values kept so far; 0 = none yet). Without a lobby the
-// game simply stands alone.
+// rankLiveGame is the game's standing in its replay bucket (config.ReplayRank)
+// and whether that is final, which takes the lobby's archive record of it; until
+// that comes, moments after the end, liveRecord stands in. rank and of are the
+// values so far (0 = none yet).
 func (a *App) rankLiveGame(eng *engine.Engine, view gameView, oc liveOutcome, gmode config.GameMode, now time.Time, rank, of int) (int, int, bool) {
 	lb := a.getLobby()
 	if lb == nil {
@@ -271,13 +204,9 @@ func (a *App) rankLiveGame(eng *engine.Engine, view gameView, oc liveOutcome, gm
 	return rank, of, false
 }
 
-// liveRecord is the provisional archive record of a just-decided game, as
-// the spectator's engine can reconstruct it: the roster with each player's
-// line-clear score, team and agent seat (the bucket and the winners), the
-// team totals or the shared total — the same headline numbers the archiver
-// will publish, so the provisional rank normally IS the final one. The
-// game's duration is unknown here (zero), which only matters as a tie-break
-// between equal headline scores.
+// liveRecord is the archive record this engine can make of a just-decided game,
+// with the numbers the archiver will publish except the duration, which it knows
+// only for a survival game: enough to rank it.
 func liveRecord(eng *engine.Engine, view gameView, oc liveOutcome, gmode config.GameMode, now time.Time) config.ArchiveRecord {
 	rec := config.ArchiveRecord{
 		Version: config.ArchiveRecordVersion,
@@ -290,8 +219,6 @@ func liveRecord(eng *engine.Engine, view gameView, oc liveOutcome, gmode config.
 		rec.Scoring = config.ScoringIndividual
 	}
 	if tier := eng.Survival(); tier != config.SurvivalNone {
-		// A survival game's rank IS its duration: the time the engine kept,
-		// laid out as a start against the finish.
 		rec.Survival = tier
 		rec.StartedAt = now.Add(-eng.Survived())
 	}
@@ -306,24 +233,19 @@ func liveRecord(eng *engine.Engine, view gameView, oc liveOutcome, gmode config.
 			rec.TotalScore = view.score
 		}
 	case config.ModeTeams:
-		rec.TeamScores = append([]int(nil), view.teamScores...)
-		rec.TeamLevels = append([]int(nil), view.teamLevels...)
+		rec.TeamScores = slices.Clone(view.teamScores)
+		rec.TeamLevels = slices.Clone(view.teamLevels)
 	}
 	return rec
 }
 
-// spectatorResults is every player's result for a spectator's ending — the
-// stats the roster beside the result box lists (rosterPanel), as the
-// replay's ending and the history's View board list them: the archive
-// record's once the lobby has it (the archiver's account, the time each
-// seat played included), until then a provisional one off the spectator's
-// own engine (liveRecord), with each seat's lines, level, piece count and
-// tally as it folded them from the seats' events — no time played yet,
-// which only the record knows.
-func (a *App) spectatorResults(eng *engine.Engine, view gameView, oc liveOutcome, gmode config.GameMode, now time.Time) (config.ArchiveRecord, []config.PlayerResult) {
+// spectatorResults is the game's record with every player's stats: the archived
+// one once the lobby has it, until then one made of what this engine folded,
+// without the time each played.
+func (a *App) spectatorResults(eng *engine.Engine, view gameView, oc liveOutcome, gmode config.GameMode, now time.Time) config.ArchiveRecord {
 	if lb := a.getLobby(); lb != nil {
 		if rec, ok := lb.ArchiveFor(eng.GameID()); ok {
-			return rec, rec.Players
+			return rec
 		}
 	}
 	if oc.scores == nil {
@@ -340,31 +262,25 @@ func (a *App) spectatorResults(eng *engine.Engine, view gameView, oc liveOutcome
 		p.PieceCount = uint64(st.Pieces)
 		p.Stats = &st
 	}
-	return rec, rec.Players
+	return rec
 }
 
-// spectatorEnding is a spectator's column beside (or under) the boards once
-// the game is decided: the result box on top — the verdict and the buttons —
-// and every player's stats under it (spectatorResults, in the replay
-// ending's roster), the column scrolling as one where it runs taller than
-// the room it has.
+// spectatorEnding is a decided game's column: the result box over everyone's stats.
 func (a *App) spectatorEnding(gtx C, eng *engine.Engine, view gameView, gmode config.GameMode, box layout.Widget) D {
-	rec, players := a.spectatorResults(eng, view, view.outcome, gmode, gtx.Now)
+	rec := a.spectatorResults(eng, view, view.outcome, gmode, gtx.Now)
 	return material.List(a.th, &a.specEndList).Layout(gtx, 1, func(gtx C, _ int) D {
 		return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
 			return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(box),
 				layout.Rigid(spacer(14)),
-				layout.Rigid(func(gtx C) D { return a.rosterPanel(gtx, rec, players, nil) }),
+				layout.Rigid(func(gtx C) D { return a.rosterPanel(gtx, rec, rec.Players, nil) }),
 			)
 		})
 	})
 }
 
-// spectatorEndingBeside lays the spectator's ending column (spectatorEnding)
-// beside the boards, or under them on the compact screen — where it takes
-// at most half the height, the boards keeping the rest and the column
-// scrolling.
+// spectatorEndingBeside lays the ending beside the boards, or on a compact screen
+// under them in at most half the height.
 func (a *App) spectatorEndingBeside(gtx C, boards, ending layout.Widget) D {
 	if a.form.compact {
 		return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
@@ -381,11 +297,8 @@ func (a *App) spectatorEndingBeside(gtx C, boards, ending layout.Widget) D {
 	)
 }
 
-// spectatorResultBox announces a decided competitive or teams game to a
-// spectator beside the boards (never over them — the final playfields stay
-// fully visible): GAME OVER, the verdict in bold italic gold (a draw plainly),
-// the final scores — both teams', or every player's, winners first — and the
-// buttons (gameOverActions: Pin, Share and Back to Lobby).
+// spectatorResultBox announces a decided game to a spectator: the verdict, the
+// final scores with the winners' first, and the buttons.
 func (a *App) spectatorResultBox(gtx C, view gameView, oc liveOutcome, gmode config.GameMode) D {
 	verdict := a.pixelEmph(unit.Sp(12), oc.verdict, colGold)
 	if oc.verdict == "DRAW" {
@@ -393,11 +306,9 @@ func (a *App) spectatorResultBox(gtx C, view gameView, oc liveOutcome, gmode con
 	}
 	var score string
 	if gmode == config.ModeTeams {
-		// A spectator has no team of their own, so the line simply runs in
-		// team order.
-		score = teamScoreLine(view, -1)
+		score = teamScoreLine(view, -1) // no team of their own
 	} else {
-		players := append([]lobby.PlayerSummary(nil), view.players...)
+		players := slices.Clone(view.players)
 		sort.SliceStable(players, func(i, j int) bool {
 			if wi, wj := oc.winners[players[i].PlayerID], oc.winners[players[j].PlayerID]; wi != wj {
 				return wi
@@ -433,9 +344,8 @@ func (a *App) spectatorResultBox(gtx C, view gameView, oc liveOutcome, gmode con
 	})
 }
 
-// boardLabel is a board's (or a legend line's) name in its color — gold in
-// bold italic once it has won, with the trophy drawn where the name carries
-// the winner's mark (markedBody).
+// boardLabel is a board's or a legend line's name in its color, or in a winner's
+// bold italic gold.
 func (a *App) boardLabel(name string, col colorN, won bool) layout.Widget {
 	if won {
 		col = colGold
@@ -443,14 +353,4 @@ func (a *App) boardLabel(name string, col colorN, won bool) layout.Widget {
 	return a.markedBody(name, col, won)
 }
 
-// joinParts joins score parts with the history's middle-dot separator.
-func joinParts(parts []string) string {
-	out := ""
-	for i, p := range parts {
-		if i > 0 {
-			out += " · "
-		}
-		out += p
-	}
-	return out
-}
+func joinParts(parts []string) string { return strings.Join(parts, " · ") }

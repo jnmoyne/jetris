@@ -1,16 +1,16 @@
-"""The lobby watcher against a live JetStream server (JETRIS_NATS_URL;
-skipped otherwise)."""
+"""The lobby watcher, on a live server."""
 
 import asyncio
 import time
+from contextlib import suppress
 
 import nats
 import pytest
 from conftest import NATS_URL, needs_server
 
 from python_mk2 import jsx
-from python_mk2.agent import Agent, ConnChoice, rand_id
-from python_mk2.wire import dumps, now_rfc
+from python_mk2.agent import Agent, ConnChoice
+from python_mk2.wire import dumps, now_rfc, rand_id
 
 
 async def wait_for(what, cond, timeout=10.0):
@@ -28,9 +28,8 @@ async def wait_for(what, cond, timeout=10.0):
 
 @needs_server
 async def test_lobby_watch_mirrors_the_bucket():
-    """Listings written to the bucket reach the mirror, deleted ones leave
-    it, and the watcher ends with the agent. A private bucket name keeps the
-    test off the server's real lobby."""
+    """Listings reach the mirror, deleted ones leave it, and the watcher ends with the
+    agent."""
     nc = await nats.connect(NATS_URL)
     js = nc.jetstream()
     a = Agent(ConnChoice(server=NATS_URL), "t", "hard")
@@ -55,8 +54,6 @@ async def test_lobby_watch_mirrors_the_bucket():
         await asyncio.wait_for(watch, timeout=5.0)
     finally:
         watch.cancel()
-        try:
+        with suppress(Exception):
             await js.delete_key_value(a.bucket)
-        except Exception:
-            pass
         await nc.close()

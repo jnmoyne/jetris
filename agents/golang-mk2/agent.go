@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -8,10 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	mrand "math/rand/v2"
-	"sort"
+	"slices"
+	"strings"
 	"sync"
 	"time"
+	"uuid"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -28,7 +32,7 @@ const (
 	modeCompetitive = 1
 	headroom        = 4 // hidden spawn rows 0..3
 	presenceEvery   = 5 * time.Second
-	presenceTTL     = 5 * time.Minute // per-message TTL on presence writes: a crashed peer's entry self-deletes (config.PresenceTTL)
+	presenceTTL     = 5 * time.Minute // per message: a crashed peer's entry deletes itself (config.PresenceTTL)
 	inviteTTL       = 120 * time.Second
 )
 
@@ -38,108 +42,97 @@ const (
 	hBatchSeq    = "Nats-Batch-Sequence"
 	hBatchCommit = "Nats-Batch-Commit"
 	hExpectLast  = "Nats-Expected-Last-Subject-Sequence"
-	hExpectSubj  = "Nats-Expected-Last-Subject-Sequence-Subject" // with hExpectLast: the expectation is of THIS subject, not the message's own
+	hExpectSubj  = "Nats-Expected-Last-Subject-Sequence-Subject" // makes hExpectLast's expectation THIS subject's, not the message's own
 )
 
-// connChoice is how to reach the NATS server, with the same precedence as the
-// game and the nats CLI: an explicit --server URL (with optional --user /
-// --password) wins over --context, and an empty context name means the
-// currently selected one.
+// connChoice is how to reach the NATS server: a server URL wins over a context,
+// and no context name means the selected one.
 type connChoice struct {
-	server   string // NATS URL; "" = connect via context instead
-	context  string // NATS context name; "" = the selected context
-	user     string // used with server
-	password string // used with server
+	server   string
+	context  string
+	user     string
+	password string
 }
 
-// hosting is the --create configuration: what kind of game to host, how big,
-// and how agent-friendly. nil on an Agent means "never host".
+// hosting is the --create configuration; createGame clamps it to the legal
+// ranges.
 type hosting struct {
-	gameName   string // what to call the game: the name IS its ID, so its stream is JETRIS_GAME_<name> and lobbies list it by name ("" = a generated UUID). Cut to what a stream name, a subject and a KV key all take by gameName()
-	mode       int    // modeCooperative / modeCompetitive / modeTeams
-	players    int    // seat count (per TEAM in teams mode, like the GUI's editor; min 2, teams min 1)
-	teams      int    // teams mode: how many teams play each other (clamped 2..6; the total seat count is teams × players)
-	extraCols  int    // shared boards: columns every seat beyond the first adds to the standard 10 (clamped 4..10)
-	maxAgents  int    // agent seats, this agent included — on each team of a teams game, in the whole game elsewhere (<=0 = all seats)
-	next       int    // revealed upcoming pieces (clamped 0..maxNextCount)
-	holes      int    // holes per garbage row (clamped 0..4; 0 = solid, permanent rows)
-	random     bool   // every garbage row draws its own hole columns (off = one draw per raise)
-	guideline  bool   // attacks follow the Guideline table (0/1/2/4 rows for 1/2/3/4 lines)
-	hold       bool   // the Guideline hold queue (this agent never holds; humans in the game may)
-	split      bool   // shared playfields with company: deal the seven piece types out between the seats of a playfield, each playing only its ration (meta split_pieces)
-	bag        string // the piece randomizer (meta bag): "" the 7-bag, "double" the double bag, "none" no bag
-	extraRows  int    // shared boards: rows every seat beyond the first adds below the standard 20 (clamped 0..10; meta extra_rows)
-	lineGoal   int    // the game's length in lines (meta line_goal; 0 = until top out)
-	single     bool   // cooperative: score every seat on its own, the top score wins (meta scoring "individual")
-	survival   string // cooperative: the rising floor's tier (meta survival: "too_easy", "super_easy", "very_easy", "easy", "normal" or "hard"; "" = no floor) — no line goal with it, at least one hole per row
-	pauseAlone bool   // open games: an agent left as the only player waits for company instead of playing on (listing agents_pause_alone)
-	seed       uint64 // the game's piece seed when seedSet (--seed): the same seed deals every crew the same pieces, which is what makes benchmark runs comparable; otherwise the clock's
+	gameName   string // the game's ID, cut by gameName; "" = a generated UUID
+	mode       int
+	players    int    // per TEAM in teams mode
+	teams      int    // teams mode only
+	extraCols  int    // shared boards: columns per seat after the first
+	maxAgents  int    // agent seats, on each team in teams mode; <=0 = all
+	next       int    // revealed upcoming pieces
+	holes      int    // per garbage row; 0 = solid, permanent rows
+	random     bool   // every garbage row draws its own hole columns
+	guideline  bool   // the Guideline attack table
+	hold       bool   // the hold queue; this agent never holds
+	split      bool   // deal the seven types out between a playfield's seats
+	bag        string // "" (the 7-bag), "double" or "none"
+	extraRows  int    // shared boards: rows per seat after the first
+	lineGoal   int
+	single     bool   // cooperative: score every seat on its own
+	survival   string // cooperative: the rising floor's tier; "" = no floor
+	pauseAlone bool   // an agent left alone waits for company
+	seed       uint64 // used when seedSet, else the clock's
 	seedSet    bool
-	hostOnly   bool // --host-only: create the game and stay in the lobby until it is over, without taking a seat (a benchmark's neutral host)
+	hostOnly   bool // create the game but take no seat (a benchmark's neutral host)
 }
 
-// Agent is one connected peer: lobby plumbing plus the game loop it runs when
-// it joins. It plays all three modes — cooperative, competitive, and teams —
-// as an ordinary peer over the wire protocol.
 type Agent struct {
 	conn       connChoice
 	name       string
 	difficulty string
 	tn         tuning
-	pub        int // publish discipline for move batches: pubPessimistic / pubOptimistic (pipeline.go)
+	pub        int // pubPessimistic or pubOptimistic (pipeline.go)
 	joinID     string
-	inviteTeam int           // teams: the team the current invitation names (-1 = none)
-	host       *hosting      // non-nil: create one game first, then play it
-	wait       time.Duration // max wait for a joined game to fill and start before un-joining
+	inviteTeam int // the team the current invitation names (-1 = none)
+	host       *hosting
+	wait       time.Duration // max wait for a joined game to start before un-joining
 	once       bool
 	autoJoin   bool
-	coordinate bool   // shared boards: coordinate with teammate agents through the blackboard (blackboard.go); off, the agent plays every board as golang-mk1 does
-	trace      bool   // --trace: log every piece's lifecycle — spawn, plan, claim, waits, moves, lock — with microsecond stamps (Game.trace)
-	softDrop   bool   // --soft-drop: never hard-drop — the piece soft-drops a row per move step to its landing (Game.execute)
-	well       string // --well: keep the board's last column open for four-row clears on a coordinated board — "auto" (not in survival games), "on", "off" (Game.wellWanted)
+	coordinate bool   // claims on the blackboard (blackboard.go)
+	trace      bool   // log every piece's lifecycle (Game.trace)
+	softDrop   bool   // never hard-drop (Game.execute)
+	well       string // "auto", "on" or "off" (Game.wellWanted)
 
 	nc       *nats.Conn
 	js       jetstream.JetStream
-	bucket   string // the lobby KV bucket: lobbyBucket, or a private one under test
+	bucket   string // lobbyBucket, or a private one under test
 	kv       jetstream.KeyValue
-	bbBucket string             // the blackboard bucket: blackboardBucket, or a private one under test
-	bb       jetstream.KeyValue // the blackboard handle, nil while there is none (under stateMu: blackboard/setBlackboard)
+	bbBucket string             // blackboardBucket, or a private one under test
+	bb       jetstream.KeyValue // nil when there is none
 
 	mu       sync.Mutex
-	listings map[string]obj // gameID -> listing
-	invites  map[string]obj // gameID -> our invitation
+	listings map[string]obj // by game ID, like invites
+	invites  map[string]obj
 	streams  map[string]jetstream.Stream
 
 	stateMu        sync.Mutex
 	presenceStatus int
 	currentGame    string
-	game           *Game // the game being played, for the lobby watch's roster pushes (nil between games)
+	game           *Game // the game being played, nil between games (under stateMu)
 
 	rng      *mrand.Rand
 	stopCh   chan struct{}
 	stopOnce sync.Once
-	connErr  error // set when nats.go closed the connection for good (under stateMu)
+	connErr  error // why nats.go closed the connection for good (under stateMu)
 }
 
-// newAgent builds an agent with a fresh instance id and per-difficulty tuning.
 func newAgent(conn connChoice, stem, difficulty, joinID string, once, autoJoin bool, host *hosting, wait time.Duration, pub int) (*Agent, error) {
-	var b [2]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return nil, err
-	}
-	name := fmt.Sprintf("%s-%s-%s", stem, hex.EncodeToString(b[:]), difficulty)
+	name := fmt.Sprintf("%s-%s-%s", stem, randID(4), difficulty)
 	if len(name) > 32 {
 		return nil, fmt.Errorf("agent name %q exceeds 32 characters", name)
 	}
 	var seed [32]byte
 	_, _ = rand.Read(seed[:])
-	src := mrand.NewChaCha8(seed)
 	return &Agent{
 		conn: conn, name: name, difficulty: difficulty, tn: difficultyTuning(difficulty), pub: pub,
 		joinID: joinID, host: host, wait: wait, once: once, autoJoin: autoJoin,
 		bucket: lobbyBucket, bbBucket: blackboardBucket,
 		listings: map[string]obj{}, invites: map[string]obj{}, streams: map[string]jetstream.Stream{},
-		rng:    mrand.New(src),
+		rng:    mrand.New(mrand.NewChaCha8(seed)),
 		stopCh: make(chan struct{}),
 	}, nil
 }
@@ -156,11 +149,9 @@ func (a *Agent) stopping() bool {
 
 func nowRFC() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 
-// gameStreamName is the per-game stream all its subjects live under.
 func gameStreamName(id string) string { return "JETRIS_GAME_" + id }
 func metaSubject(id string) string    { return "jetris.game." + id + ".meta" }
 
-// stream returns a cached handle to a game's stream.
 func (a *Agent) stream(ctx context.Context, gameID string) (jetstream.Stream, error) {
 	a.mu.Lock()
 	s := a.streams[gameID]
@@ -178,7 +169,7 @@ func (a *Agent) stream(ctx context.Context, gameID string) (jetstream.Stream, er
 	return s, nil
 }
 
-// ---- connection & lobby --------------------------------------------------
+// ---- connection & lobby ----
 
 func (a *Agent) connect(ctx context.Context) error {
 	var (
@@ -186,11 +177,8 @@ func (a *Agent) connect(ctx context.Context) error {
 		jsDomain string
 		err      error
 	)
-	// A vanished server is nats.go's job: it reconnects in the background
-	// (2 s apart, forever) while every goroutine here just blocks on its
-	// subscription, costing no CPU. The default gives up after 60 attempts
-	// and CLOSES the connection, which closes every subscription — and a
-	// resident agent with a dead connection is useless.
+	// Reconnect forever: nats.go's default gives up after 60 attempts and
+	// closes every subscription, which leaves a resident agent useless.
 	opts := []nats.Option{
 		nats.Name(a.name),
 		nats.MaxReconnects(-1),
@@ -203,9 +191,8 @@ func (a *Agent) connect(ctx context.Context) error {
 			log.Printf("nats: reconnected to %s", nc.ConnectedUrl())
 		}),
 		nats.ErrorHandler(func(nc *nats.Conn, sub *nats.Subscription, err error) {
-			// The lobby watcher's heartbeat check raises "consumer not
-			// active" every few seconds of an outage; nats.go rebuilds that
-			// consumer itself once reconnected, so it is noise until then.
+			// The lobby watcher raises this every few seconds of an outage;
+			// nats.go rebuilds its consumer once reconnected.
 			if errors.Is(err, nats.ErrConsumerNotActive) && !nc.IsConnected() {
 				return
 			}
@@ -216,9 +203,8 @@ func (a *Agent) connect(ctx context.Context) error {
 			}
 		}),
 		nats.ClosedHandler(func(nc *nats.Conn) {
-			// With unlimited reconnects nats.go only closes on a fatal
-			// error (an authorization failure on reconnect, say) — there is
-			// nothing left to wait for, so stop and let run report it.
+			// With unlimited reconnects nats.go only closes on a fatal error
+			// (an authorization failure, say): stop, and let run report it.
 			if a.stopping() {
 				return
 			}
@@ -238,8 +224,7 @@ func (a *Agent) connect(ctx context.Context) error {
 		}
 		nc, err = nats.Connect(a.conn.server, opts...)
 	} else {
-		// NATS-CLI-compatible contexts (credentials, TLS, JS domain included);
-		// an empty name is the currently selected context.
+		// NATS CLI contexts: credentials, TLS and JS domain included.
 		var settings natscontext.Settings
 		nc, settings, err = natscontext.Connect(a.conn.context, opts...)
 		jsDomain = settings.JSDomain
@@ -275,36 +260,25 @@ func (a *Agent) connect(ctx context.Context) error {
 		return err
 	}
 	if a.coordinate {
-		// The blackboard (blackboard.go): a server that cannot give claims
-		// their TTL leaves the agent playing uncoordinated, as golang-mk1.
-		if a.bbBucket == "" {
-			a.bbBucket = blackboardBucket
-		}
+		// A server that cannot give claims their TTL leaves the agent playing
+		// uncoordinated.
 		kv, err := a.ensureBlackboard(ctx)
 		if err != nil {
 			log.Printf("blackboard %s: %v — playing uncoordinated", a.bbBucket, err)
 			a.coordinate = false
 		} else {
-			a.setBlackboard(kv)
+			a.bb = kv
 		}
 	}
 	return nil
 }
 
-// ensureLobbyBucket creates or updates the lobby bucket exactly as the game
-// does: LimitMarkerTTL enables the per-message-TTL presence writes AND makes
-// expiries emit watchable delete markers, so every lobby learns a vanished
-// player is gone without polling. Update (not bind) also converges a plain
-// bucket some earlier client may have left behind.
+// ensureLobbyBucket creates or updates the lobby bucket as the game does.
+// LimitMarkerTTL allows per-message TTLs, and makes an expiry emit a delete
+// marker that watchers see.
 func (a *Agent) ensureLobbyBucket(ctx context.Context) (jetstream.KeyValue, error) {
 	return a.js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
 		Bucket: a.bucket, Storage: jetstream.FileStorage, LimitMarkerTTL: presenceTTL})
-}
-
-// done reports whether this connection's work is over: the agent stopped, its
-// context cancelled, or the connection closed (or draining) for good.
-func (a *Agent) done(ctx context.Context) bool {
-	return ctx.Err() != nil || a.stopping() || a.nc.IsClosed() || a.nc.IsDraining()
 }
 
 func (a *Agent) publishPresence(ctx context.Context) error {
@@ -316,10 +290,7 @@ func (a *Agent) publishPresence(ctx context.Context) error {
 		p["game_id"] = game
 	}
 	b, _ := json.Marshal(p)
-	// A presence write is a plain KV put carrying a per-message TTL, exactly
-	// like the game's: if this agent dies without its clean exit, the entry
-	// self-deletes after presenceTTL instead of haunting the lobby. The KV
-	// client's Put drops TTL headers, so publish straight to the KV subject.
+	// Straight to the KV subject: the KV client's Put drops TTL headers.
 	_, err := a.js.Publish(ctx, "$KV."+a.bucket+".players."+a.name, b, jetstream.WithMsgTTL(presenceTTL))
 	return err
 }
@@ -334,9 +305,7 @@ func (a *Agent) presenceLoop(ctx context.Context) {
 	t := time.NewTicker(presenceEvery)
 	defer t.Stop()
 	for {
-		// While nats.go is reconnecting a JetStream publish could only sit
-		// out its ack timeout: skip the tick — the first one after the
-		// reconnect restores the entry, which outlives any short outage.
+		// While reconnecting a publish could only sit out its ack timeout.
 		if a.nc.IsConnected() {
 			if err := a.publishPresence(ctx); err != nil {
 				log.Printf("presence: %v", err)
@@ -352,13 +321,19 @@ func (a *Agent) presenceLoop(ctx context.Context) {
 	}
 }
 
-// lobbyWatch mirrors the lobby KV into memory — game listings and our
-// invitations — from the watch run opened, for the life of the agent. A
-// server outage never reaches here: the watcher's subscription survives the
-// reconnect and its ordered consumer resumes where it stopped.
+// lobbyWatch mirrors the game listings and our invitations into memory for the
+// life of the agent. The watcher survives reconnects.
 func (a *Agent) lobbyWatch(ctx context.Context, w jetstream.KeyWatcher) {
 	defer w.Stop()
-	invitePrefix := "invites." + a.name + "."
+	mirror := func(byGame map[string]obj, gid string, e jetstream.KeyValueEntry) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if e.Operation() == jetstream.KeyValuePut {
+			byGame[gid] = toObj(e.Value())
+		} else {
+			delete(byGame, gid)
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -367,79 +342,49 @@ func (a *Agent) lobbyWatch(ctx context.Context, w jetstream.KeyWatcher) {
 			return
 		case e, ok := <-w.Updates():
 			if !ok {
-				return // the subscription closed: the connection is done
+				return // the connection is closed
 			}
 			if e == nil {
-				continue // end-of-initial-data marker
+				continue // end of the initial values
 			}
-			key := e.Key()
-			deleted := e.Operation() == jetstream.KeyValueDelete || e.Operation() == jetstream.KeyValuePurge
-			a.mu.Lock()
-			switch {
-			case len(key) > 6 && key[:6] == "games.":
-				gid := key[6:]
-				if deleted {
-					delete(a.listings, gid)
-				} else {
-					a.listings[gid] = toObj(e.Value())
-					// The game being played: its roster follows the
-					// listing (an open game's seats come and go), for the
-					// deal and the verdict (game.go onRoster).
-					a.stateMu.Lock()
-					g := a.game
-					a.stateMu.Unlock()
-					if g != nil && g.id == gid {
-						g.onRoster(a.listings[gid].players())
-					}
-				}
-			case len(key) > len(invitePrefix) && key[:len(invitePrefix)] == invitePrefix:
-				gid := key[len(invitePrefix):]
-				if deleted {
-					delete(a.invites, gid)
-				} else {
-					a.invites[gid] = toObj(e.Value())
+			if gid, ok := strings.CutPrefix(e.Key(), "invites."+a.name+"."); ok {
+				mirror(a.invites, gid, e)
+			} else if gid, ok := strings.CutPrefix(e.Key(), "games."); ok {
+				mirror(a.listings, gid, e)
+				// The roster of the game being played follows its listing.
+				// Never with mu held: a game takes mu under its own lock.
+				a.stateMu.Lock()
+				g := a.game
+				a.stateMu.Unlock()
+				if g != nil && g.id == gid && e.Operation() == jetstream.KeyValuePut {
+					g.onRoster(toObj(e.Value()).players())
 				}
 			}
-			a.mu.Unlock()
 		}
 	}
 }
 
-// freshInvites returns pending (not declined, not stale) invitations, oldest
-// first — one KV key per game.
-func (a *Agent) freshInvites() [][2]any {
+type invite struct {
+	gid string
+	o   obj
+}
+
+// freshInvites returns the pending invitations, oldest first.
+func (a *Agent) freshInvites() []invite {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	type inv struct {
-		created string
-		gid     string
-		o       obj
-	}
-	var out []inv
+	var out []invite
 	for gid, o := range a.invites {
-		if o.boolv("declined") {
-			continue
+		t, err := time.Parse(time.RFC3339Nano, o.str("created_at"))
+		if err == nil && time.Since(t) <= inviteTTL && !o.boolv("declined") {
+			out = append(out, invite{gid, o})
 		}
-		created := o.str("created_at")
-		if t, err := time.Parse(time.RFC3339Nano, created); err == nil {
-			if time.Since(t) > inviteTTL {
-				continue
-			}
-		} else {
-			continue
-		}
-		out = append(out, inv{created, gid, o})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].created < out[j].created })
-	res := make([][2]any, len(out))
-	for i, v := range out {
-		res[i] = [2]any{v.gid, v.o}
-	}
-	return res
+	slices.SortFunc(out, func(a, b invite) int { return cmp.Compare(a.o.str("created_at"), b.o.str("created_at")) })
+	return out
 }
 
-// consumeInvite deletes an invitation key (accept or drop-stale): the deletion
-// is what tells the inviter it was handled.
+// consumeInvite deletes an invitation, which tells the inviter it was handled.
 func (a *Agent) consumeInvite(ctx context.Context, gameID string) {
 	a.mu.Lock()
 	delete(a.invites, gameID)
@@ -447,8 +392,8 @@ func (a *Agent) consumeInvite(ctx context.Context, gameID string) {
 	_ = a.kv.Delete(ctx, "invites."+a.name+"."+gameID)
 }
 
-// declineInvite rewrites the key with declined=true so the inviter sees the
-// refusal until they dismiss it.
+// declineInvite rewrites the invitation with declined=true, for the inviter to
+// see.
 func (a *Agent) declineInvite(ctx context.Context, gameID string) {
 	a.mu.Lock()
 	o := a.invites[gameID]
@@ -461,18 +406,13 @@ func (a *Agent) declineInvite(ctx context.Context, gameID string) {
 	_, _ = a.kv.Put(ctx, "invites."+a.name+"."+gameID, o.bytes())
 }
 
-// joinable reports an open game (any mode) with a free seat this agent may
-// take under the game's agent policy (guide §2): max_agents caps the agents
-// of the whole game — or, in teams, of EACH team, so a free seat on at
-// least one team whose agent seats are not all taken.
+// joinable reports whether a listed game has a seat this agent may take
+// uninvited: max_agents caps the agents of the whole game or, in teams, of EACH
+// team (guide §2).
 func joinable(g obj) bool {
 	players := g.players()
-	// An open game takes joiners before it starts and while it runs (its
-	// seats are anyone's at any time); the countdown is the one moment it
-	// does not (guide §5). An invite game takes nobody uninvited.
-	switch g.str("status") {
-	case "created", "in_progress":
-	default:
+	// Not during the countdown (guide §5).
+	if s := g.str("status"); s != "created" && s != "in_progress" {
 		return false
 	}
 	if g.boolv("invite_only") || len(players) >= g.int("player_count") {
@@ -487,10 +427,8 @@ func joinable(g obj) bool {
 	return g.int("max_agents") > agentsAmong(players)
 }
 
-// listedBoardWidth is the width of the board a listed game is played on:
-// the standard ten in competitive, a shared board's (sharedWidth) for a
-// crew or a team. A board past maxGridWidth is one this agent does not
-// play (engine.go), so its game is not joined.
+// listedBoardWidth is the width of the board a listed game is played on; past
+// maxGridWidth this agent does not join.
 func listedBoardWidth(g obj) int {
 	seats := g.int("player_count")
 	switch g.int("mode") {
@@ -503,7 +441,15 @@ func listedBoardWidth(g obj) int {
 	return sharedWidth(seats, extraColumns(g.int("extra_columns")))
 }
 
-// agentsAmong counts the roster seats agents hold.
+// listedTeams is a listing's team count and size.
+func listedTeams(g obj) (count, size int) {
+	count, size = normalizeTeamCount(g.int("team_count")), g.int("team_size")
+	if size <= 0 {
+		size = g.int("player_count") / count
+	}
+	return count, size
+}
+
 func agentsAmong(players []playerSummary) int {
 	n := 0
 	for _, p := range players {
@@ -514,29 +460,23 @@ func agentsAmong(players []playerSummary) int {
 	return n
 }
 
-// freeSeat is the lowest free seat of a listing — and, in teams, the lowest
-// free slot of the given team, the seat being team × size + slot — as the
-// GUI's lobby assigns them (guide §5.2): a seat a departed player freed is
-// the next one taken, and nobody else's seat moves. ok is false when full.
+// freeSeat is a listing's lowest free seat (guide §5.2): in teams, the given
+// team's lowest free slot, the seat being team × size + slot.
 func freeSeat(g obj, team int) (seat, slot int, ok bool) {
 	taken := map[int]bool{}
 	for _, p := range g.players() {
 		taken[p.Seat] = true
 	}
 	if g.int("mode") == modeTeams {
-		size := g.int("team_size")
-		if size <= 0 {
-			size = g.int("player_count") / normalizeTeamCount(g.int("team_count"))
-		}
-		size = max(size, 1)
-		for slot := 0; slot < size; slot++ {
+		_, size := listedTeams(g)
+		for slot := range size {
 			if seat := team*size + slot; !taken[seat] {
 				return seat, slot, true
 			}
 		}
 		return 0, 0, false
 	}
-	for seat := 0; seat < g.int("player_count"); seat++ {
+	for seat := range g.int("player_count") {
 		if !taken[seat] {
 			return seat, 0, true
 		}
@@ -544,68 +484,37 @@ func freeSeat(g obj, team int) (seat, slot int, ok bool) {
 	return 0, 0, false
 }
 
-// readyToStart is the start rule (guide §5.3): an invite game's table is
-// ready when every seat is filled and everyone is ready; an open game's as
-// soon as every playfield has a ready player — the crew's one board, every
-// team's, every competitive board — whoever else is seated and not ready.
+// readyToStart is the start rule (guide §5.3): an invite game needs every seat
+// filled and ready, an open one a ready player on every playfield.
 func readyToStart(g obj) bool {
 	players := g.players()
 	if len(players) == 0 {
 		return false
 	}
 	if g.boolv("invite_only") {
-		for _, p := range players {
-			if !p.Ready {
-				return false
-			}
-		}
-		return len(players) >= g.int("player_count")
+		return len(players) >= g.int("player_count") &&
+			!slices.ContainsFunc(players, func(p playerSummary) bool { return !p.Ready })
 	}
+	playfields, on := 1, func(playerSummary) int { return 0 }
 	switch g.int("mode") {
 	case modeTeams:
-		for t := 0; t < normalizeTeamCount(g.int("team_count")); t++ {
-			if readyOn(players, func(p playerSummary) bool { return p.Team == t }) == 0 {
-				return false
-			}
-		}
-		return true
+		playfields, on = normalizeTeamCount(g.int("team_count")), func(p playerSummary) int { return p.Team }
 	case modeCompetitive:
-		for seat := 0; seat < g.int("player_count"); seat++ {
-			if readyOn(players, func(p playerSummary) bool { return p.Seat == seat }) == 0 {
-				return false
-			}
-		}
-		return true
-	default:
-		return readyOn(players, func(playerSummary) bool { return true }) > 0
+		playfields, on = g.int("player_count"), func(p playerSummary) int { return p.Seat }
 	}
-}
-
-// readyOn counts the ready players among those on a playfield (on: the
-// team's members, a competitive board's one seat, everyone on the crew's).
-func readyOn(players []playerSummary, on func(playerSummary) bool) int {
-	n := 0
-	for _, p := range players {
-		if p.Ready && on(p) {
-			n++
+	for pf := range playfields {
+		if !slices.ContainsFunc(players, func(p playerSummary) bool { return p.Ready && on(p) == pf }) {
+			return false
 		}
 	}
-	return n
+	return true
 }
 
-// pickTeam returns the team an agent should join: the invited team when the
-// invitation names one (want >= 0), else the least-populated team with room —
-// over however many teams the game is played between (listing team_count;
-// absent is the historical two). With policy set, a team also needs a free
-// AGENT seat: the listing's max_agents caps the agents of each team (guide
-// §2); an invitation is the permission, so an invited join passes false.
-// Returns -1 when no team has a seat for us.
+// pickTeam returns the team to join: the invited one (want >= 0), else the
+// least-populated with room, or -1. With policy set a team also needs a free
+// AGENT seat.
 func pickTeam(g obj, want int, policy bool) int {
-	teamCount := normalizeTeamCount(g.int("team_count"))
-	teamSize := g.int("team_size")
-	if teamSize <= 0 {
-		teamSize = g.int("player_count") / teamCount
-	}
+	teamCount, teamSize := listedTeams(g)
 	counts, agents := make([]int, teamCount), make([]int, teamCount)
 	for _, p := range g.players() {
 		if p.Team >= 0 && p.Team < teamCount {
@@ -624,18 +533,17 @@ func pickTeam(g obj, want int, policy bool) int {
 		}
 		return -1
 	}
-	best, bestCount := -1, teamSize
-	for t := 0; t < teamCount; t++ {
-		if room(t) && counts[t] < bestCount {
-			best, bestCount = t, counts[t]
+	best := -1
+	for t := range teamCount {
+		if room(t) && (best < 0 || counts[t] < counts[best]) {
+			best = t
 		}
 	}
 	return best
 }
 
-// selectGame picks the next game: an explicit --join, a --create host, a fresh
-// invitation, or the first joinable open game. Returns (gameID, invited) or
-// ("", false) when stopping.
+// selectGame picks the next game: --join, --create, a fresh invitation, then
+// with --auto-join the oldest joinable game; "" when there is none.
 func (a *Agent) selectGame(ctx context.Context) (string, bool) {
 	if a.joinID != "" {
 		gid := a.joinID
@@ -644,7 +552,7 @@ func (a *Agent) selectGame(ctx context.Context) (string, bool) {
 	}
 	if a.host != nil {
 		host := a.host
-		a.host = nil // host once; afterwards fall back to resident selection
+		a.host = nil // host once
 		gid, err := a.createGame(ctx, host)
 		if err != nil {
 			log.Printf("create game: %v", err)
@@ -653,9 +561,8 @@ func (a *Agent) selectGame(ctx context.Context) (string, bool) {
 		if !host.hostOnly {
 			return gid, false
 		}
-		// A neutral host: the game is up for others to play; we keep the
-		// lobby until it is over, then go on as a resident (or leave, with
-		// --once).
+		// A neutral host stays until its game is over, then goes on as a
+		// resident.
 		a.hostOnlyWait(ctx, gid)
 		if a.once || a.stopping() {
 			return "", false
@@ -663,19 +570,18 @@ func (a *Agent) selectGame(ctx context.Context) (string, bool) {
 	}
 	for !a.stopping() {
 		handled := false
-		for _, e := range a.freshInvites() {
-			gid, o := e[0].(string), e[1].(obj)
+		for _, inv := range a.freshInvites() {
 			a.mu.Lock()
-			_, known := a.listings[gid]
+			_, known := a.listings[inv.gid]
 			a.mu.Unlock()
 			if known {
 				a.inviteTeam = -1
-				if o.has("team") {
-					a.inviteTeam = o.int("team")
+				if inv.o.has("team") {
+					a.inviteTeam = inv.o.int("team")
 				}
-				return gid, true
+				return inv.gid, true
 			}
-			a.consumeInvite(ctx, gid) // game gone: drop the stale invite
+			a.consumeInvite(ctx, inv.gid) // the game is gone
 			handled = true
 		}
 		if handled {
@@ -683,23 +589,11 @@ func (a *Agent) selectGame(ctx context.Context) (string, bool) {
 		}
 		if a.autoJoin {
 			a.mu.Lock()
-			ids := make([]string, 0, len(a.listings))
-			for id := range a.listings {
-				ids = append(ids, id)
-			}
-			listings := make(map[string]obj, len(a.listings))
-			for id, g := range a.listings {
-				listings[id] = g
-			}
+			listings := maps.Clone(a.listings)
 			a.mu.Unlock()
-			// Oldest first (id as the tiebreak), so waiting games fill in
-			// creation order and every scanning agent converges on the same one.
-			sort.Slice(ids, func(i, j int) bool {
-				ci, cj := listings[ids[i]].str("created_at"), listings[ids[j]].str("created_at")
-				if ci != cj {
-					return ci < cj
-				}
-				return ids[i] < ids[j]
+			// One order for every agent, so that they converge on one game.
+			ids := slices.SortedFunc(maps.Keys(listings), func(a, b string) int {
+				return cmp.Or(cmp.Compare(listings[a].str("created_at"), listings[b].str("created_at")), cmp.Compare(a, b))
 			})
 			for _, id := range ids {
 				if joinable(listings[id]) {
@@ -717,8 +611,8 @@ func (a *Agent) selectGame(ctx context.Context) (string, bool) {
 	return "", false
 }
 
-// joinGame CAS-appends us to the KV listing and announces our roster seat
-// (guide §5.2). Returns our player index, or -1 if the game can't be joined.
+// joinGame CAS-appends us to the listing and announces our roster seat (guide
+// §5.2). Returns our seat, or -1 if the game can't be joined.
 func (a *Agent) joinGame(ctx context.Context, gameID string, invited bool) int {
 	for {
 		entry, err := a.kv.Get(ctx, "games."+gameID)
@@ -729,23 +623,21 @@ func (a *Agent) joinGame(ctx context.Context, gameID string, invited bool) int {
 		players := g.players()
 		for _, p := range players {
 			if p.PlayerID == a.name {
-				return p.Seat // already joined: our seat
+				return p.Seat
 			}
 		}
 		if g.boolv("invite_only") && !invited && g.str("creator_id") != a.name {
 			return -1
 		}
-		// A game that is over takes nobody; an invite game's roster is
-		// frozen once it starts; an open game's seats are anyone's while it
-		// runs (not during the countdown).
+		// An invite game's roster is frozen once it starts.
 		switch g.str("status") {
 		case "created", "starting":
 		case "in_progress":
 			if g.boolv("invite_only") {
 				return -1
 			}
-			// The listing says in_progress until the archiver deletes it:
-			// the meta is what says an open game is over.
+			// The listing says in_progress until the archiver deletes it; only
+			// the meta says the game is over.
 			if meta, _, err := a.fetchMeta(ctx, gameID); err == nil {
 				if s := meta.str("status"); s == "finished" || s == "archived" || s == "cancelled" {
 					return -1
@@ -754,11 +646,8 @@ func (a *Agent) joinGame(ctx context.Context, gameID string, invited bool) int {
 		default:
 			return -1
 		}
-		// The agent policy (guide §2), checked here inside the CAS loop so
-		// agents racing for the last agent seat never over-fill it: agents
-		// may not join at all at max_agents 0, and past that the cap is on
-		// the agents of each TEAM in teams mode (pickTeam), of the whole
-		// game elsewhere. An invitation IS the permission (bypasses it).
+		// The agent policy (guide §2), inside the CAS loop so that agents
+		// racing for the last agent seat never over-fill it.
 		if !invited && g.int("max_agents") <= 0 {
 			return -1
 		}
@@ -776,32 +665,27 @@ func (a *Agent) joinGame(ctx context.Context, gameID string, invited bool) int {
 				want = a.inviteTeam
 			}
 			if team = pickTeam(g, want, !invited); team < 0 {
-				return -1 // the invited (or every) team is full, or its agent seats are
+				return -1
 			}
 		} else if !invited && agentsAmong(players) >= g.int("max_agents") {
-			return -1 // the game's agent seats are taken
+			return -1
 		}
-		// The seat: the lowest free one (freeSeat) — stable, so a cell's
-		// player index names one seat for the whole game.
+		// A seat never changes: cells carry it as the player index.
 		seat, slot, ok := freeSeat(g, team)
 		if !ok {
 			return -1
 		}
-		summary := playerSummary{PlayerID: a.name, Name: a.name, Agent: true, Seat: seat}
-		if g.int("mode") == modeTeams {
-			summary.Team, summary.TeamSlot = team, slot
-		}
+		summary := playerSummary{PlayerID: a.name, Name: a.name, Agent: true, Seat: seat, Team: team, TeamSlot: slot}
 		players = append(players, summary)
 		g.set("players", players)
-		// An invite game full → starting; an open game starts on readiness
-		// (toggleReady elects the countdown) whatever seats stay free.
+		// An open game starts on readiness instead (toggleReady).
 		full := len(players) >= g.int("player_count") && g.boolv("invite_only") && g.str("status") == "created"
 		if full {
 			g.set("status", "starting")
 		}
 		if _, err := a.kv.Update(ctx, "games."+gameID, g.bytes(), entry.Revision()); err != nil {
 			time.Sleep(50 * time.Millisecond)
-			continue // CAS conflict: retry from a fresh read
+			continue
 		}
 		sb, _ := json.Marshal(summary)
 		if _, err := a.js.Publish(ctx, "jetris.game."+gameID+".roster."+a.name, sb); err != nil {
@@ -819,84 +703,44 @@ func (a *Agent) joinGame(ctx context.Context, gameID string, invited bool) int {
 	}
 }
 
-// createGame hosts a new competitive game — the creator's side of the
-// lifecycle (guide §5), mirroring what the GUI's create row writes: the
-// per-game stream (full history, no per-subject limit, atomic batches enabled), the
-// initial meta (CAS "subject must be empty", so a colliding id fails loudly),
-// the lobby KV listing others discover, and the transient game.created event.
-// The caller then joins its own game like any other player. Returns the new
-// game id.
+// createGame hosts a new game as the GUI does (guide §5); the caller then joins
+// it like any other player. Returns the game's ID.
 func (a *Agent) createGame(ctx context.Context, h *hosting) (string, error) {
-	players, teamSize, teamCount := h.players, 0, 0
-	if h.mode == modeTeams {
-		// The count is players PER TEAM, like the GUI's editor, and the game
-		// seats one such team per team the creator asked for.
-		if players < 1 {
-			players = 1
-		}
+	players := max(h.players, 1)
+	seatsOnPF, policySeats, teamCount := players, players, 0
+	extra, rows := extraColumns(h.extraCols), extraRows(h.extraRows)
+	switch h.mode {
+	case modeTeams: // the count is PER TEAM
 		teamCount = normalizeTeamCount(h.teams)
-		teamSize = players
-		players = teamCount * teamSize
-	} else {
-		// A competitive game needs an opponent — the last player standing
-		// wins — while a cooperative game can be played alone, for the
-		// high score, on the standard 10-column board.
-		floor := 1
-		if h.mode == modeCompetitive {
-			floor = 2
-		}
-		if players < floor {
-			players = floor
-		}
+		players *= teamCount
+	case modeCompetitive: // needs an opponent, on standard boards
+		players = max(players, 2)
+		seatsOnPF, policySeats = 1, players
+		extra, rows = 0, 0
 	}
-	// The agent policy: how many seats agents may take — on each team of a
-	// teams game, in the whole game elsewhere (guide §2). Agent-hosted
-	// games are agent-friendly by default: every seat.
-	policySeats := players
-	if h.mode == modeTeams {
-		policySeats = teamSize
-	}
+	// Agent-hosted games let agents take every seat by default.
 	maxAgents := h.maxAgents
 	if maxAgents <= 0 || maxAgents > policySeats {
 		maxAgents = policySeats
 	}
-	// A shared board's width setting; competitive boards are always the
-	// standard 10 columns, so its meta records none.
-	extra := 0
-	if h.mode != modeCompetitive {
-		extra = extraColumns(h.extraCols)
-	}
 	next := min(max(h.next, 0), maxNextCount)
 	holes := min(max(h.holes, 0), maxGarbageHoles)
-	// The rising floor is a single playfield's game (gameplays §2 Survival):
-	// its rows must be clearable, nothing attacks anybody, and there is no
-	// line goal — it runs until the floor wins.
+	// A survival game's rows must be clearable, nothing attacks anybody, and it
+	// has no line goal (gameplays §2).
 	survival := normalizeSurvival(h.survival)
 	if h.mode != modeCooperative {
 		survival = ""
 	}
-	guideline := h.guideline
+	guideline, goal := h.guideline, max(h.lineGoal, 0)
 	if survival != "" {
 		holes = max(holes, minSurvivalHoles)
-		guideline = false
+		guideline, goal = false, 0
 	}
 	random := h.random && holes > 0
 
-	// A named game IS its name: the name is the game's ID, so the stream
-	// below is JETRIS_GAME_<name> and every lobby lists the game by name. The
-	// claim on it is the meta publish further down — expected sequence 0
-	// lands only on a stream with no meta on it — since CreateStream is
-	// idempotent for an identical config and two games of one name have
-	// exactly that.
-	gameID := uuidV4()
-	if h.gameName != "" {
-		gameID = h.gameName
-	}
-	// The stream config every game runs on (guide §4.1): full game history
-	// retained in memory (no per-subject cap — ordered consumers then never
-	// skip a trimmed write, and spectators replay the game from the start),
-	// with atomic publishes for the CAS batches and direct gets for
-	// last-per-subject reads.
+	// A named game's ID IS its name. The meta publish below claims it, at
+	// expected sequence 0: CreateStream succeeds for an identical config.
+	gameID := cmp.Or(h.gameName, uuid.NewV4().String())
 	if _, err := a.js.CreateStream(ctx, jetstream.StreamConfig{
 		Name:               gameStreamName(gameID),
 		Subjects:           []string{"jetris.game." + gameID + ".>"},
@@ -911,72 +755,42 @@ func (a *Agent) createGame(ctx context.Context, h *hosting) (string, error) {
 		return "", fmt.Errorf("create stream: %w", err)
 	}
 
-	meta := obj{}
-	meta.set("game_id", gameID)
-	meta.set("mode", h.mode)
-	meta.set("player_count", players)
-	if teamSize > 0 {
-		meta.set("team_count", teamCount)
-		meta.set("team_size", teamSize)
-		meta.set("team_names", teamNames(teamCount)) // the piece colours, as the GUI names them by default (guide §4.2)
+	// What the meta and the listing both say; a rule at its default is absent.
+	listing := obj{}
+	setIf := func(on bool, k string, v any) {
+		if on {
+			listing.set(k, v)
+		}
 	}
-	if extra > 0 {
-		meta.set("extra_columns", extra)
-	}
-	meta.set("next_count", next)
-	if holes > 0 {
-		meta.set("garbage_holes", holes) // omitted at 0 like the GUI's omitempty field
-	}
-	if random {
-		meta.set("random_garbage_holes", true)
-	}
-	if guideline {
-		meta.set("guideline_garbage", true)
-	}
-	if h.hold {
-		meta.set("hold", true)
-	}
-	seatsOnPF := players
-	if teamSize > 0 {
-		seatsOnPF = teamSize
-	} else if h.mode == modeCompetitive {
-		seatsOnPF = 1
-	}
-	if h.split && seatsOnPF > 1 {
-		meta.set("split_pieces", true) // only a playfield with company has pieces to split
-	}
-	if bag := normalizeBag(h.bag); bag != bagSingle {
-		meta.set("bag", bag) // omitted for the 7-bag like the GUI's omitempty field
-	}
-	rows := 0
-	if h.mode != modeCompetitive {
-		rows = extraRows(h.extraRows)
-	}
-	if rows > 0 {
-		meta.set("extra_rows", rows)
-	}
-	goal := max(h.lineGoal, 0)
-	if survival != "" {
-		goal = 0
-	}
-	if goal > 0 {
-		meta.set("line_goal", goal)
-	}
-	single := h.single && h.mode == modeCooperative && players > 1
-	if single {
-		meta.set("scoring", "individual")
-	}
-	if survival != "" {
-		meta.set("survival", survival)
-	}
+	listing.set("game_id", gameID)
+	listing.set("mode", h.mode)
+	listing.set("player_count", players)
+	setIf(teamCount > 0, "team_count", teamCount)
+	setIf(teamCount > 0, "team_size", seatsOnPF)
+	setIf(teamCount > 0, "team_names", teamNames(teamCount)) // the GUI's defaults (guide §4.2)
+	setIf(extra > 0, "extra_columns", extra)
+	setIf(rows > 0, "extra_rows", rows)
+	listing.set("next_count", next)
+	setIf(holes > 0, "garbage_holes", holes)
+	setIf(random, "random_garbage_holes", true)
+	setIf(guideline, "guideline_garbage", true)
+	setIf(h.hold, "hold", true)
+	setIf(h.split && seatsOnPF > 1, "split_pieces", true)
+	bag := normalizeBag(h.bag)
+	setIf(bag != bagSingle, "bag", bag)
+	setIf(goal > 0, "line_goal", goal)
+	setIf(h.single && h.mode == modeCooperative && players > 1, "scoring", "individual")
+	setIf(survival != "", "survival", survival)
+	listing.set("status", "created")
+	listing.set("creator_id", a.name)
+	listing.set("created_at", nowRFC())
+
+	meta := maps.Clone(listing)
 	seed := uint64(time.Now().UnixNano())
 	if h.seedSet {
 		seed = h.seed
 	}
 	meta.set("seed", seed)
-	meta.set("status", "created")
-	meta.set("creator_id", a.name)
-	meta.set("created_at", nowRFC())
 	meta.set("piece_idx", 0)
 	if _, conflict, err := a.metaPublish(ctx, gameID, meta.bytes(), 0); err != nil {
 		return "", fmt.Errorf("publish meta: %w", err)
@@ -987,63 +801,14 @@ func (a *Agent) createGame(ctx context.Context, h *hosting) (string, error) {
 		return "", fmt.Errorf("game id %s already has a meta", gameID)
 	}
 
-	listing := obj{}
-	listing.set("game_id", gameID)
-	listing.set("mode", h.mode)
-	listing.set("status", "created")
-	listing.set("player_count", players)
-	if teamSize > 0 {
-		listing.set("team_count", teamCount)
-		listing.set("team_size", teamSize)
-		listing.set("team_names", teamNames(teamCount))
-	}
-	if extra > 0 {
-		listing.set("extra_columns", extra)
-	}
 	listing.set("max_agents", maxAgents)
-	if h.pauseAlone {
-		listing.set("agents_pause_alone", true)
-	}
-	listing.set("next_count", next)
-	if holes > 0 {
-		listing.set("garbage_holes", holes)
-	}
-	if random {
-		listing.set("random_garbage_holes", true)
-	}
-	if guideline {
-		listing.set("guideline_garbage", true)
-	}
-	if h.hold {
-		listing.set("hold", true)
-	}
-	if h.split && seatsOnPF > 1 {
-		listing.set("split_pieces", true)
-	}
-	if bag := normalizeBag(h.bag); bag != bagSingle {
-		listing.set("bag", bag)
-	}
-	if rows > 0 {
-		listing.set("extra_rows", rows)
-	}
-	if goal > 0 {
-		listing.set("line_goal", goal)
-	}
-	if single {
-		listing.set("scoring", "individual")
-	}
-	if survival != "" {
-		listing.set("survival", survival)
-	}
-	listing.set("creator_id", a.name)
-	listing.set("players", []playerSummary(nil)) // no seats taken yet — everyone joins, the creator included
-	listing.set("created_at", nowRFC())
+	setIf(h.pauseAlone, "agents_pause_alone", true)
+	listing.set("players", []playerSummary(nil)) // the creator joins like everyone else
 	if _, err := a.kv.Put(ctx, "games."+gameID, listing.bytes()); err != nil {
 		return "", fmt.Errorf("write listing: %w", err)
 	}
 
-	// Transient courtesy event (core NATS, no stream): lobbies beep/refresh on
-	// it but discover the game from the KV either way.
+	// A courtesy event (core NATS): lobbies find the game in the KV either way.
 	ev, _ := json.Marshal(map[string]any{
 		"kind": "game.created", "game_id": gameID, "player_id": a.name, "time": nowRFC(),
 	})
@@ -1052,7 +817,7 @@ func (a *Agent) createGame(ctx context.Context, h *hosting) (string, error) {
 	shape := ""
 	policy := fmt.Sprintf("max %d agents", maxAgents)
 	if teamCount > 0 {
-		shape = fmt.Sprintf(" in %d teams of %d", teamCount, teamSize)
+		shape = fmt.Sprintf(" in %d teams of %d", teamCount, seatsOnPF)
 		policy += " per team"
 	}
 	if h.pauseAlone {
@@ -1064,12 +829,8 @@ func (a *Agent) createGame(ctx context.Context, h *hosting) (string, error) {
 	return gameID, nil
 }
 
-// hostOnlyWait is --host-only's stay in the lobby: the game we created is
-// others' to play, and we wait until its listing is gone — archived by
-// whoever finished it, or dropped by whoever left it — noting its start on
-// the way, so a benchmark's driver can wait on this process for the game's
-// end. The listing reaches the lobby mirror a moment after the create, so a
-// listing not seen yet is waited for, briefly.
+// hostOnlyWait waits until the listing of the game we created is gone. It
+// reaches our mirror a moment after the create.
 func (a *Agent) hostOnlyWait(ctx context.Context, gameID string) {
 	log.Printf("hosting %s without a seat — waiting for it to be played out", gameID)
 	seen, started := false, false
@@ -1101,18 +862,12 @@ func (a *Agent) hostOnlyWait(ctx context.Context, gameID string) {
 	}
 }
 
-// maxGameNameLen caps a game's name, in characters — the GUI's
-// config.MaxGameNameLen. A name is the game's ID, so it lands in the game's
-// stream name, in every subject it writes and in its lobby KV key.
+// maxGameNameLen is the GUI's config.MaxGameNameLen, in characters.
 const maxGameNameLen = 24
 
-// gameName cuts what the user typed to a name a game can carry — and so to
-// the game's ID, since a named game's ID IS its name (config.GameName in the
-// game's own code, and the same rule here): letters, digits and the
-// underscore survive, every other run becomes one dash, the ends are trimmed
-// and the whole is cut to maxGameNameLen. It is what a NATS stream name, a
-// subject token and a KV key all accept, those being what a game ID has to
-// be. Nothing usable in it comes back empty, and the game keeps a UUID.
+// gameName turns what the user typed into a game ID as config.GameName does:
+// any run of characters but letters, digits and underscores becomes one dash.
+// "" when nothing usable is left.
 func gameName(s string) string {
 	name := make([]byte, 0, maxGameNameLen)
 	sep := false
@@ -1138,21 +893,9 @@ func gameName(s string) string {
 	return string(name)
 }
 
-// uuidV4 returns a random RFC-4122 v4 UUID string — the game-id format every
-// other client uses.
-func uuidV4() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-}
-
-// unjoinGame walks away from a game that never started (guide §5.6): CAS-remove
-// our seat from the listing (reverting a full "starting" roster to "created" so
-// the freed seat is joinable again), then purge our roster announcement so late
-// joiners don't discover a ghost opponent. Pre-start only — the meta is the
-// authoritative started check, and once play begins the roster is frozen.
+// unjoinGame gives up our seat (guide §5.6). A "starting" game that is no
+// longer ready goes back to "created"; an invite game's roster is frozen once
+// play begins, on the meta's word.
 func (a *Agent) unjoinGame(ctx context.Context, gameID string) {
 	for {
 		entry, err := a.kv.Get(ctx, "games."+gameID)
@@ -1172,23 +915,17 @@ func (a *Agent) unjoinGame(ctx context.Context, gameID string) {
 			}
 		}
 		players := g.players()
-		kept := make([]playerSummary, 0, len(players))
-		for _, p := range players {
-			if p.PlayerID != a.name {
-				kept = append(kept, p)
-			}
-		}
+		kept := slices.DeleteFunc(slices.Clone(players), func(p playerSummary) bool { return p.PlayerID == a.name })
 		if len(kept) == len(players) {
-			break // not on the roster; nothing to remove
+			break
 		}
 		g.set("players", kept)
-		g2 := toObj(g.bytes())
-		if g.str("status") == "starting" && !readyToStart(g2) {
+		if g.str("status") == "starting" && !readyToStart(g) {
 			g.set("status", "created")
 		}
 		if _, err := a.kv.Update(ctx, "games."+gameID, g.bytes(), entry.Revision()); err != nil {
 			time.Sleep(50 * time.Millisecond)
-			continue // CAS conflict: retry from a fresh read
+			continue
 		}
 		if s, err := a.stream(ctx, gameID); err == nil {
 			_ = s.Purge(ctx, jetstream.WithPurgeSubject("jetris.game."+gameID+".roster."+a.name))
@@ -1203,8 +940,7 @@ func (a *Agent) unjoinGame(ctx context.Context, gameID string) {
 	_ = a.publishPresence(ctx)
 }
 
-// toggleReady CAS-sets our ready flag; returns true if our toggle completed the
-// set (all seats filled, everyone ready) — then WE run the countdown.
+// toggleReady CAS-sets our ready flag and reports whether WE run the countdown.
 func (a *Agent) toggleReady(ctx context.Context, gameID string) bool {
 	for {
 		entry, err := a.kv.Get(ctx, "games."+gameID)
@@ -1222,11 +958,9 @@ func (a *Agent) toggleReady(ctx context.Context, gameID string) bool {
 			}
 		}
 		g.set("players", players)
-		// The start rule (readyToStart, guide §5.3). An invite game's table
-		// is ready when full and ready — the toggle that completes it runs
-		// the countdown. An open game's is ready as soon as every playfield
-		// has a ready player: the one write that moves the listing from
-		// created to starting is elected to run the countdown.
+		// The write that completes an invite game's table runs its countdown;
+		// an open game's, the one that moves it from created to starting (guide
+		// §5.3).
 		ready := readyToStart(g)
 		open := !g.boolv("invite_only")
 		elected := ready && !open
@@ -1254,13 +988,11 @@ func (a *Agent) fetchMeta(ctx context.Context, gameID string) (obj, uint64, erro
 	return toObj(raw.Data), raw.Sequence, nil
 }
 
-// transitionMeta CAS-advances the meta to a new status; never regresses a
-// completed game.
 func (a *Agent) transitionMeta(ctx context.Context, gameID, status string) bool {
 	for i := 0; i < 5; i++ {
 		meta, seq, err := a.fetchMeta(ctx, gameID)
 		if err != nil {
-			// A blip: the next attempt may see the stream again.
+			// a blip: try again
 			log.Printf("transition %s to %s: fetch meta: %v", gameID, status, err)
 			time.Sleep(250 * time.Millisecond)
 			continue
@@ -1288,36 +1020,38 @@ func (a *Agent) transitionMeta(ctx context.Context, gameID, status string) bool 
 	return false
 }
 
-// metaPublish publishes the meta with an expected-last-subject-sequence CAS.
-func (a *Agent) metaPublish(ctx context.Context, gameID string, payload []byte, expectLast uint64) (uint64, bool, error) {
-	return a.casRequest(ctx, metaSubject(gameID), payload, nats.Header{hExpectLast: []string{fmt.Sprint(expectLast)}})
+func (a *Agent) metaPublish(ctx context.Context, gameID string, payload []byte, last uint64) (seq uint64, conflict bool, err error) {
+	return a.casRequest(ctx, &nats.Msg{Subject: metaSubject(gameID), Data: payload, Header: expectLast(last)})
 }
 
-// casRequest publishes one message as a JetStream request (headers may carry a
-// CAS expectation or batch markers) and interprets the ack: (seq, casConflict,
-// err).
-func (a *Agent) casRequest(ctx context.Context, subject string, payload []byte, headers nats.Header) (uint64, bool, error) {
-	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+// expectLast is the CAS expectation: the subject's last sequence, zero for a
+// subject never written.
+func expectLast(seq uint64) nats.Header {
+	return nats.Header{hExpectLast: []string{fmt.Sprint(seq)}}
+}
+
+// casRequest publishes one message as a JetStream request and returns its
+// sequence, or conflict when its expectation failed.
+func (a *Agent) casRequest(ctx context.Context, m *nats.Msg) (seq uint64, conflict bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	resp, err := a.nc.RequestMsgWithContext(rctx, &nats.Msg{Subject: subject, Data: payload, Header: headers})
+	resp, err := a.nc.RequestMsgWithContext(ctx, m)
 	if err != nil {
 		return 0, false, err
 	}
 	var ack pubAck
-	if len(resp.Data) > 0 {
-		_ = json.Unmarshal(resp.Data, &ack)
+	_ = json.Unmarshal(resp.Data, &ack)
+	switch {
+	case ack.Error == nil:
+		return ack.Seq, false, nil
+	case isCASCode(ack.Error.ErrCode):
+		return 0, true, nil
+	default:
+		return 0, false, fmt.Errorf("publish %s: %s", m.Subject, ack.Error.Description)
 	}
-	if ack.Error != nil {
-		if ack.isCASConflict() {
-			return 0, true, nil
-		}
-		return 0, false, fmt.Errorf("publish %s: %s", subject, ack.Error.Description)
-	}
-	return ack.Seq, false, nil
 }
 
-// runCountdown publishes the 5→0 countdown, then transitions the meta to
-// in_progress.
+// runCountdown publishes the 5→0 countdown, then moves the meta to in_progress.
 func (a *Agent) runCountdown(ctx context.Context, gameID string) {
 	subject := "jetris.game." + gameID + ".countdown"
 	for i := 5; i > 0; i-- {
@@ -1335,10 +1069,7 @@ func (a *Agent) runCountdown(ctx context.Context, gameID string) {
 	_, _ = a.js.Publish(ctx, subject, b)
 	time.Sleep(700 * time.Millisecond)
 	if a.transitionMeta(ctx, gameID, "in_progress") {
-		// The countdown ran out and the game is on: journal it, with the
-		// game's shape from its meta, and mirror the status onto the listing
-		// — where the lobby rows, the join rules and every agent read that
-		// the game is on (an open game's free seats are joinable from here).
+		// Everybody reads from the listing that the game is on.
 		if meta, _, err := a.fetchMeta(ctx, gameID); err == nil {
 			a.journal(ctx, logGameStarted, gameID, meta.int("mode"), meta.int("player_count"))
 		}
@@ -1346,15 +1077,12 @@ func (a *Agent) runCountdown(ctx context.Context, gameID string) {
 	}
 }
 
-// randID returns n random hex chars (batch ids).
 func randID(n int) string {
 	b := make([]byte, (n+1)/2)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)[:n]
 }
 
-// run is the agent's main loop: connect, keep presence + lobby mirror alive,
-// and play games as they are selected.
 func (a *Agent) run(ctx context.Context) error {
 	if err := a.connect(ctx); err != nil {
 		return err
@@ -1371,7 +1099,7 @@ func (a *Agent) run(ctx context.Context) error {
 		dctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = a.kv.Delete(dctx, "players."+a.name)
-		a.stop() // our own close: the closed handler must not mistake it for a loss
+		a.stop() // our own close, not a loss (ClosedHandler)
 		_ = a.nc.Drain()
 	}()
 	for !a.stopping() {
@@ -1406,7 +1134,6 @@ func (a *Agent) run(ctx context.Context) error {
 	return nil
 }
 
-// playGame runs one game and restores lobby presence afterward.
 func (a *Agent) playGame(ctx context.Context, gameID string, idx int) bool {
 	g := newGame(a, gameID, idx)
 	a.stateMu.Lock()
@@ -1421,8 +1148,7 @@ func (a *Agent) playGame(ctx context.Context, gameID string, idx int) bool {
 	return won
 }
 
-// setListingStatus mirrors a status the meta reached onto the lobby listing
-// (a CAS loop; a listing already there, or further along, is left alone).
+// setListingStatus mirrors a status the meta reached onto the lobby listing.
 func (a *Agent) setListingStatus(ctx context.Context, gameID, status string) {
 	for attempt := 0; attempt < 5; attempt++ {
 		entry, err := a.kv.Get(ctx, "games."+gameID)
@@ -1433,7 +1159,7 @@ func (a *Agent) setListingStatus(ctx context.Context, gameID, status string) {
 		switch g.str("status") {
 		case "created", "starting":
 		default:
-			return // there already, or past it
+			return
 		}
 		g.set("status", status)
 		if _, err := a.kv.Update(ctx, "games."+gameID, g.bytes(), entry.Revision()); err == nil {

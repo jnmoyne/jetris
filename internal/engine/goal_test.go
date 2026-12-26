@@ -9,18 +9,13 @@ import (
 	natspkg "jetris/internal/nats"
 )
 
-// The line goal is decided from the ordered event stream, on every engine
-// alike: the crew's board reaching it ends the game with the whole crew as
-// winners; a board scored per seat crowns its top scorer(s); a team's board
-// reaching it first wins for the team; a competitive board for its player.
-// A second crossing decides nothing — the first verdict stands.
+// The first crossing decides, and no later one.
 func TestLineGoalDecidesPerPlayfield(t *testing.T) {
 	ctx := context.Background()
 	clear := func(id string, team, lines, score int) GameEvent {
 		return GameEvent{Kind: EventLineClear, PlayerID: id, Team: team, LinesCleared: 1, TotalLines: lines, TotalScore: score}
 	}
 
-	// The crew together.
 	crew := New(nil, "g", "me", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	crew.lineGoal = 3
 	crew.handleGameEvent(ctx, clear("other", 0, 2, 100))
@@ -43,7 +38,7 @@ func TestLineGoalDecidesPerPlayfield(t *testing.T) {
 		t.Fatal("a later crossing moved the verdict")
 	}
 
-	// A board scored per seat: the top scorer.
+	// Scored per seat: the top scorer wins.
 	ranked := New(nil, "g", "me", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	ranked.lineGoal, ranked.individual = 3, true
 	ranked.handleGameEvent(ctx, clear("me", 0, 2, 100))
@@ -55,7 +50,6 @@ func TestLineGoalDecidesPerPlayfield(t *testing.T) {
 		t.Fatal("the lower score won a board scored per seat")
 	}
 
-	// Teams: the first playfield there; our team's members win.
 	team := New(nil, "g", "me", "", config.ModeTeams, ModePlayer, 0, 0, 0)
 	team.lineGoal = 3
 	team.handleGameEvent(ctx, clear("b0", 1, 2, 0))
@@ -79,7 +73,6 @@ func TestLineGoalDecidesPerPlayfield(t *testing.T) {
 		t.Fatalf("team A's progress = %d, want 3", lines)
 	}
 
-	// Competitive: the player whose board got there.
 	comp := New(nil, "g", "me", "", config.ModeCompetitive, ModePlayer, 0, 0, 0)
 	comp.lineGoal = 3
 	comp.handleGameEvent(ctx, clear("rival", 0, 3, 0))
@@ -97,7 +90,6 @@ func TestLineGoalDecidesPerPlayfield(t *testing.T) {
 		t.Fatal("our own crossing did not win")
 	}
 
-	// No goal: nothing ever decides.
 	none := New(nil, "g", "me", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	none.handleGameEvent(ctx, clear("other", 0, 99, 0))
 	if _, _, d := none.Winners(); d || none.GoalReached() {
@@ -105,9 +97,8 @@ func TestLineGoalDecidesPerPlayfield(t *testing.T) {
 	}
 }
 
-// On the wire: a competitive board now announces its clears, and the clear
-// that reaches the goal ends the game on every engine — the clearer wins,
-// the other loses, the meta moves to finished.
+// Over the wire: the clear that reaches the goal ends the game on every engine, and the meta
+// is finished.
 func TestCompetitiveLineGoalEndsGameOnTheWire(t *testing.T) {
 	gameID := "goal-competitive"
 	js, engines := setupCompetitiveGameWith(t, gameID, 2, func(m *config.GameMeta) { m.LineGoal = 1 }, nil)

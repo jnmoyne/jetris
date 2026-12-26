@@ -27,8 +27,8 @@ func hasMove(moves []pathMove, m pathMove) bool {
 	return false
 }
 
-// replayPath is every state the moves take the piece through, the start
-// left out.
+// replayPath is every state the moves take the piece through, the start left
+// out.
 func replayPath(p active, moves []pathMove) []pathState {
 	s := pathState{p.row, p.col, p.orient}
 	var out []pathState
@@ -48,12 +48,11 @@ func replayPath(p active, moves []pathMove) []pathState {
 	return out
 }
 
-// On a free board the path is the rotations and the shifts, no more, and
-// it ends at the goal on the row it started.
+// On a free board the path is the rotations and the shifts, no more.
 func TestPathReachesTheGoalOnAFreeBoard(t *testing.T) {
 	g := pathTestGame()
 	p := active{2 /*T*/, 0, spawnRow, g.spawnC}
-	res := g.findPath(p, placement{orient: 1, col: g.spawnC + 3}, nil)
+	res := g.findPath(p, placement{orient: 1, col: g.spawnC + 3}, nil, nil)
 	if !res.reached || res.end != (active{2, 1, spawnRow, g.spawnC + 3}) {
 		t.Fatalf("free board: reached %v, end %+v", res.reached, res.end)
 	}
@@ -62,15 +61,14 @@ func TestPathReachesTheGoalOnAFreeBoard(t *testing.T) {
 	}
 }
 
-// A goal the stack walls off is out of reach for good: not transient, and
-// the waiting spot is the reachable state nearest it.
+// A goal the stack walls off is no transient block.
 func TestPathStoppedByTheStack(t *testing.T) {
 	g := pathTestGame()
 	lockColumn(g, 8, 0)
 	p := active{1 /*O*/, 0, spawnRow, g.spawnC}
-	res := g.findPath(p, placement{orient: 0, col: 11}, nil)
-	if res.reached || res.blockedByTransient {
-		t.Fatalf("walled goal: reached %v transient %v", res.reached, res.blockedByTransient)
+	res := g.findPath(p, placement{orient: 0, col: 11}, nil, nil)
+	if res.reached || (len(res.blockers) > 0) {
+		t.Fatalf("walled goal: reached %v transient %v", res.reached, (len(res.blockers) > 0))
 	}
 	if res.end.col != 6 {
 		t.Errorf("waiting spot at col %d, want 6 (cells 6-7, the wall at 8)", res.end.col)
@@ -82,35 +80,33 @@ func TestPathStoppedByTheStack(t *testing.T) {
 	for c := g.spawnC; c < g.spawnC+2; c++ {
 		g.locked[cell{spawnRow + 2, c}] = wireCell{O: true, T: 1}
 	}
-	res = g.findPath(p, placement{orient: 0, col: 11}, nil)
-	if res.reached || res.end != p || len(res.moves) != 0 || res.blockedByTransient {
+	res = g.findPath(p, placement{orient: 0, col: 11}, nil, nil)
+	if res.reached || res.end != p || len(res.moves) != 0 || (len(res.blockers) > 0) {
 		t.Errorf("boxed in: %+v", res)
 	}
 }
 
-// A crewmate's falling piece across the way, with no corridor round it, is
-// a transient block: the path waits as near the goal as it can get.
+// A crewmate's falling piece across the way is a transient block.
 func TestPathBlockedByATeammatesPiece(t *testing.T) {
 	g := pathTestGame()
 	theirs := active{0 /*I*/, 1, 0, 6} // vertical I in column 7 (rows 0-3)…
-	for _, c := range pieceCells(theirs.pt, theirs.orient, theirs.row, theirs.col) {
+	for _, c := range theirs.cells() {
 		g.othersAct[c] = 1
 	}
 	g.othersPiece[1] = theirs
-	wall := pieceCells(theirs.pt, theirs.orient, theirs.row, theirs.col)[0].c
+	wall := theirs.cells()[0].c
 	lockColumn(g, wall, 4) // …on a stack filling the column below it
 	p := active{1 /*O*/, 0, spawnRow, g.spawnC}
-	res := g.findPath(p, placement{orient: 0, col: 11}, nil)
-	if res.reached || !res.blockedByTransient {
-		t.Fatalf("blocked by a piece: reached %v transient %v", res.reached, res.blockedByTransient)
+	res := g.findPath(p, placement{orient: 0, col: 11}, nil, nil)
+	if res.reached || !(len(res.blockers) > 0) {
+		t.Fatalf("blocked by a piece: reached %v transient %v", res.reached, (len(res.blockers) > 0))
 	}
 	if res.end.col != wall-2 {
 		t.Errorf("waiting spot at col %d, want %d (right up against the piece)", res.end.col, wall-2)
 	}
 }
 
-// A teammate about to spawn: the path ducks under their spawn box rather
-// than crossing it.
+// The path ducks under the spawn box of a teammate about to spawn.
 func TestPathKeepsOutOfAnImminentSpawnBox(t *testing.T) {
 	g := pathTestGame()
 	boxes := g.teammateBoxes()
@@ -118,7 +114,7 @@ func TestPathKeepsOutOfAnImminentSpawnBox(t *testing.T) {
 		t.Fatalf("teammate boxes: %+v", boxes)
 	}
 	p := active{0 /*I*/, 0, spawnRow, g.spawnC}
-	res := g.findPath(p, placement{orient: 0, col: 10}, boxes)
+	res := g.findPath(p, placement{orient: 0, col: 10}, boxes, nil)
 	if !res.reached {
 		t.Fatalf("goal not reached: %+v", res)
 	}
@@ -130,30 +126,30 @@ func TestPathKeepsOutOfAnImminentSpawnBox(t *testing.T) {
 			t.Errorf("path crossed the box at %+v: %+v", s, res)
 		}
 	}
-	// With the teammate's piece on the board the box is not imminent, and
-	// the straight walk is the path.
+	// With the teammate's piece on the board the box is not imminent, and the
+	// straight walk is the path.
 	g.othersPiece[1] = active{2, 0, 10, 8}
-	res = g.findPath(p, placement{orient: 0, col: 10}, g.teammateBoxes())
+	res = g.findPath(p, placement{orient: 0, col: 10}, g.teammateBoxes(), nil)
 	if !res.reached || res.downs != 0 {
 		t.Errorf("box not imminent, yet the path went down: %+v", res)
 	}
 }
 
-// Waiting for a crewmate's piece happens outside a teammate's imminent
-// spawn box, even where that is further from the goal.
+// A wait keeps out of a teammate's imminent spawn box, even further from the
+// goal.
 func TestWaitingSpotStaysOutOfTheSpawnBox(t *testing.T) {
 	g := pathTestGame()
 	theirs := active{0 /*I*/, 1, 0, 8} // vertical I in column 9, rows 0-3
-	for _, c := range pieceCells(theirs.pt, theirs.orient, theirs.row, theirs.col) {
+	for _, c := range theirs.cells() {
 		g.othersAct[c] = 2
 	}
 	g.othersPiece[2] = theirs
-	wall := pieceCells(theirs.pt, theirs.orient, theirs.row, theirs.col)[0].c
+	wall := theirs.cells()[0].c
 	lockColumn(g, wall, 4)
 	boxes := []spawnBox{{seat: 1, c0: 5, c1: 8, imminent: true}}
 	p := active{1 /*O*/, 0, spawnRow, 3}
-	res := g.findPath(p, placement{orient: 0, col: 11}, boxes)
-	if res.reached || !res.blockedByTransient {
+	res := g.findPath(p, placement{orient: 0, col: 11}, boxes, nil)
+	if res.reached || !(len(res.blockers) > 0) {
 		t.Fatalf("blocked by a piece: %+v", res)
 	}
 	if boxes[0].covers(pieceCells(p.pt, res.end.orient, res.end.row, res.end.col)) {

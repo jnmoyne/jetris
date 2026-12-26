@@ -5,15 +5,9 @@ import (
 	"time"
 )
 
-// TestRTTMeasuredDuringPlay verifies the publish→echo RTT measurement completes: after
-// the engine spawns and moves a piece, RTT() reports a positive round trip and
-// an UpdateRTT event reaches the Updates channel.
 func TestRTTMeasuredDuringPlay(t *testing.T) {
 	e, _, _ := setupEngine(t)
-	defer e.Stop()
-	if err := e.Start(); err != nil {
-		t.Fatal(err)
-	}
+	start(t, e)
 
 	waitUntil(t, 3*time.Second, func() bool {
 		return e.Playfield().ActivePieceForPlayer(0) != nil
@@ -25,7 +19,7 @@ func TestRTTMeasuredDuringPlay(t *testing.T) {
 		return e.RTT() > 0
 	}, "an RTT measurement to complete")
 
-	// No pending entries should linger once the echoes have been consumed.
+	// No entry is left once the echoes are in.
 	waitUntil(t, 3*time.Second, func() bool {
 		e.rttMu.Lock()
 		defer e.rttMu.Unlock()
@@ -33,9 +27,7 @@ func TestRTTMeasuredDuringPlay(t *testing.T) {
 	}, "pending RTT entries to drain")
 }
 
-// TestTrackRTTEchoBeatsAck covers the race where the consumer delivers the
-// batch's first message before the publisher registers it: trackRTT must
-// complete the measurement immediately via the lastEchoSeq high-water mark.
+// The echo can arrive before the ack: the measurement completes at once.
 func TestTrackRTTEchoBeatsAck(t *testing.T) {
 	e, _, _ := setupEngine(t)
 

@@ -5,21 +5,16 @@ import (
 	"math/rand"
 )
 
-// The prefixes a dealt name wears, marking it as one nobody chose:
-// anonymousPrefix for a player who hit Play with the field blank,
-// watcherPrefix for whoever opened a replay link (no name is asked for on
-// the way to a replay).
+// The prefixes of a dealt name: anonymousPrefix for a player who left the field
+// blank, watcherPrefix for whoever opened a replay link.
 const (
 	anonymousPrefix = "Anonymous_"
 	watcherPrefix   = "Watcher_"
 )
 
-// playerNames are the handles a dealt name is made of: a prefix, one of
-// these and a two-digit number (Anonymous_TSpinGod42), so a dealt name reads
-// as one at a glance and two players dealt the same handle rarely collide.
-// Every entry must pass config.ValidatePlayerName dressed that way
-// (TestPlayerNamesValid). The browser's join page (web/join.html) carries
-// the same list.
+// playerNames are the handles of dealt names. Every entry must pass
+// config.ValidatePlayerName with a prefix and two digits
+// (TestPlayerNamesValid). web/join.html carries the same list.
 var playerNames = []string{
 	"TSpinGod",
 	"PerfectClear",
@@ -77,10 +72,7 @@ var playerNames = []string{
 	"SubjectMapper",
 }
 
-// dealName deals a name: the prefix, a random handle from playerNames and a
-// random two-digit number (00–99), e.g. Anonymous_TSpinGod07. Nothing
-// downstream depends on the draw, so plain math/rand is fine (the
-// deterministic-RNG rules apply to the engine, not the UI).
+// dealName deals a random name, such as Anonymous_TSpinGod07.
 func dealName(prefix string) string {
 	return fmt.Sprintf("%s%s%02d", prefix, playerNames[rand.Intn(len(playerNames))], rand.Intn(100))
 }

@@ -1,21 +1,14 @@
 package nativeui
 
-// Opt-in README screenshot capture: runs a REAL 2v2 teams game with
-// Guideline-style garbage — one hole per garbage row, clean (the rows of one
-// raise share their hole column, so a raise's holes line up into a well) and
-// attacks by the Guideline table — against an embedded JetStream server
-// (four player engines plus a spectator, live gravity, pre-filled stacks and
-// garbage raises published cell by cell, a fresh garbage row delivered
-// through the real register → gated-shrink protocol that punches its hole)
-// and renders the spectator and player game screens at 2x via a headless GPU
-// window, frozen on the moment Team A clears a double and the garbage row
-// that clear sends lands on Team B. Skipped unless FW_SNAPSHOT_DIR is set
-// (needs a GPU):
+// Captures the README's screenshots from a real 2v2 teams game on an embedded
+// server: four player engines and a spectator, frozen as Team A clears a double
+// and the garbage row it sends lands on Team B. Skipped unless FW_SNAPSHOT_DIR
+// is set (needs a GPU):
 //
 //	FW_SNAPSHOT_DIR=. go test ./internal/nativeui/ -run TestCaptureREADMEScreenshots
 //
-// Writes Jetris-screenshot-1.png (spectator view) and
-// Jetris-screenshot-2.png (player view) into FW_SNAPSHOT_DIR.
+// It writes Jetris-screenshot-1.png (the spectator's view) and
+// Jetris-screenshot-2.png (a player's).
 
 import (
 	"context"
@@ -44,36 +37,26 @@ import (
 	"jetris/internal/testutil"
 )
 
-const shotW, shotH = 2400, 1640 // 1200x820 dp at 2x for crisp README images
+const shotW, shotH = 2400, 1640 // 1200x820 dp at 2x
 
-// The staged moment: Alice (team A, player 0) has just dropped an O piece
-// into the two-wide, two-deep slot at clearCol, completing the two rows right
-// above team A's garbage — a double, the smallest clear that attacks under
-// the Guideline table (a single sends nothing). Both rows strobe white on
-// team A's board while the garbage row her double sends lands — and strobes
-// in her color — on team B's board.
+// The staged moment: Alice (team A, player 0) has dropped an O piece into the
+// slot at clearCol, completing the two rows above team A's garbage. A double is
+// the smallest clear that attacks.
 const (
-	clearCol   = 8 // first column of the slot the O piece drops into
+	clearCol   = 8 // the slot's first column
 	clearWidth = 2 // the slot is two columns wide...
-	clearRows  = 2 // ...and two rows deep: the O piece completes both, a double
+	clearRows  = 2
 )
 
-// The staged game is one the create wizard would make today: a 2v2 with the
-// board-width slider at its default, so each team's board is the standard 10
-// columns plus shotExtraCols for the second teammate — the width a README
-// reader gets when they create a teams game themselves.
+// The width a teams game gets from the create wizard's defaults.
 const shotExtraCols = config.DefaultExtraColumns
 
-// shotBoardWidth is the staged team board's width.
 func shotBoardWidth() int { return config.TeamBoardWidth(2, shotExtraCols) }
 
-// raise is one garbage attack from an earlier exchange as it sits on a team
-// board: rows rows sent by a clear of player by. The game raises clean
-// Guideline garbage — one hole per row — and the rows of one raise share
-// their hole column, so a raise's holes line up into a well.
+// raise is one garbage attack on a team board: rows rows sent by player by. Its
+// rows share their hole column.
 type raise struct{ by, rows int }
 
-// raisedRows is the number of garbage rows a list of raises stacks up.
 func raisedRows(raises []raise) int {
 	n := 0
 	for _, r := range raises {
@@ -82,7 +65,6 @@ func raisedRows(raises []raise) int {
 	return n
 }
 
-// publishCell publishes one cell of a team board.
 func publishCell(t *testing.T, js jetstream.JetStream, gameID string, team, row, col int, c game.Cell) {
 	t.Helper()
 	data, err := c.Marshal()
@@ -94,26 +76,20 @@ func publishCell(t *testing.T, js jetstream.JetStream, gameID string, team, row,
 	}
 }
 
-// prefillTeamBoard publishes a plausible mid-game state onto one team board:
-// garbage raises at the bottom (bottom — the most recent — first, each
-// stamped with the attacker whose clear sent it, each of its rows punched
-// with the raise's one shared hole) and, above them, a ragged stack —
-// per-column random heights with holes, random piece colors, cells owned by
-// that team's two players (global roster indices team*2 and team*2+1). The
-// lowest stack rows never come out complete on their own: with slot set the
-// bottom clearRows rows are full except for the clearCol slot, which stays
-// open all the way up — the slot the staged O piece drops into; without it,
-// a hole is forced somewhere along the floor row.
+// prefillTeamBoard publishes a mid-game state onto one team board: garbage
+// raises at the bottom (the most recent first, in the attacker's color) and a
+// ragged stack above them, owned by the team's two players (roster indices
+// team*2 and team*2+1). No stack row is complete: with slot set, the bottom
+// clearRows rows miss only the slot, which stays open all the way up; without
+// it, the floor row has a forced hole.
 func prefillTeamBoard(t *testing.T, js jetstream.JetStream, gameID string, team int, raises []raise, slot bool, rng *rand.Rand) {
 	t.Helper()
 	width := shotBoardWidth()
 	row := config.TotalRows - 1 // the bottom row
 	prevHole := -1
 	for _, r := range raises {
-		// One hole column per raise — never the column of the raise right
-		// below it, so the per-raise draw shows, and on the slotted board
-		// outside the slot, so the staged piece lands on garbage, not over
-		// a hole.
+		// One hole column per raise, never the one right below it, and outside
+		// the slot, so that the staged piece lands on garbage.
 		hole := rng.Intn(width)
 		for hole == prevHole || (slot && hole >= clearCol && hole < clearCol+clearWidth) {
 			hole = rng.Intn(width)
@@ -131,17 +107,17 @@ func prefillTeamBoard(t *testing.T, js jetstream.JetStream, gameID string, team 
 			row--
 		}
 	}
-	floor := row // lowest stack row, right above the garbage
+	floor := row // the lowest stack row
 	forcedHole := rng.Intn(width)
 	for col := 0; col < width; col++ {
 		if slot && col >= clearCol && col < clearCol+clearWidth {
 			continue
 		}
-		h := 3 + rng.Intn(5) // stack height 3..7 above the garbage: the game has been going on for a while
+		h := 3 + rng.Intn(5) // stack height 3..7
 		for d := 0; d < h; d++ {
 			switch {
 			case slot && d < clearRows:
-				// the slot rows are the ones the O piece completes: no holes
+				// The rows the O piece completes: no holes.
 			case d == 0 && col == forcedHole, rng.Intn(100) < 18:
 				continue // holes keep the rows incomplete and the stack ragged
 			}
@@ -154,9 +130,8 @@ func prefillTeamBoard(t *testing.T, js jetstream.JetStream, gameID string, team 
 	}
 }
 
-// boardOf returns an engine's replica of one team board: its own board, or
-// the one it follows through the opposing-team consumer (the spectator engine
-// consumes team 0 as its "own" board).
+// boardOf is an engine's replica of one team's board. The spectator's engine
+// follows team 0 as its own.
 func boardOf(e *engine.Engine, team int) (engine.BoardSnapshot, bool) {
 	if team == e.TeamIdx() {
 		return e.Snapshot(), true
@@ -165,8 +140,7 @@ func boardOf(e *engine.Engine, team int) (engine.BoardSnapshot, bool) {
 	return snap, ok
 }
 
-// garbageRowsOf is the bottom-anchored garbage row count of a board replica,
-// -1 while the replica has not loaded.
+// garbageRowsOf counts a replica's garbage rows, -1 while it has not loaded.
 func garbageRowsOf(e *engine.Engine, team int) int {
 	snap, ok := boardOf(e, team)
 	if !ok {
@@ -196,10 +170,8 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-// frameCtx builds the 2x layout context of one frame drawn at now, with a
-// live (if eventless) input source: a zero Source is a DISABLED one since Gio
-// v0.10, and every material widget in a disabled context paints its greyed
-// look — not what the app shows anyone (see snapshotPNGSized).
+// frameCtx is the 2x context of a frame drawn at now, with a live input source
+// (see snapshotPNGSized).
 func frameCtx(ops *op.Ops, now time.Time) layout.Context {
 	return layout.Context{
 		Ops:         ops,
@@ -210,16 +182,14 @@ func frameCtx(ops *op.Ops, now time.Time) layout.Context {
 	}
 }
 
-// layoutOnly runs one layout pass without rendering it, so the game screen's
-// per-frame detection (landed garbage → row strobes and impact shake) gets to
-// observe the current board state exactly as a live frame would.
+// layoutOnly runs a layout pass without rendering it, for the per-frame
+// detection of landed garbage to see the board.
 func layoutOnly(a *App, now time.Time) {
 	var ops op.Ops
 	a.layout(frameCtx(&ops, now))
 }
 
-// shootApp renders one frame of the app at 2x, as of now, and writes it to
-// dir/name.
+// shootApp renders the app as of now at 2x to dir/name.
 func shootApp(t *testing.T, w *headless.Window, a *App, now time.Time, dir, name string) {
 	t.Helper()
 	var ops op.Ops
@@ -259,17 +229,13 @@ func TestCaptureREADMEScreenshots(t *testing.T) {
 	}
 	ctx := context.Background()
 	gameID := "readme-shots"
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := natspkg.CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 	meta := config.GameMeta{
 		GameID: gameID, Mode: config.ModeTeams, PlayerCount: 4, TeamSize: 2,
 		ExtraColumns: shotExtraCols,
-		NextCount:    3, // the player view shows the HUD's NEXT preview panel
-		// Guideline-style garbage: every garbage row comes with one hole,
-		// the rows of one raise share it (RandomGarbageHoles off), and a
-		// clear attacks by the Guideline table — the victims' engines raise
-		// the staged attack's row under exactly these rules.
+		NextCount:    3, // for the HUD's NEXT panel
 		GarbageHoles: 1, GuidelineGarbage: true,
 		Seed: 7, Status: config.GameStatusInProgress,
 		CreatorID: "Alice", CreatedAt: time.Now(), StartedAt: time.Now(),
@@ -279,23 +245,17 @@ func TestCaptureREADMEScreenshots(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Both teams already carry garbage from earlier exchanges, listed bottom
-	// (the most recent raise) up: team A (Alice + Chris) four rows — David's
-	// double, Bob's double, then David's triple, whose two rows share their
-	// hole — so the per-sender framing and the per-raise well both show; and
-	// team B (Bob + David) three rows, all Chris's — a double over a triple —
-	// so the row about to land from Alice stands out in her color. Team A's
-	// stack keeps the slot open for the staged double.
+	// Garbage of earlier exchanges, bottom up. Team B's is all Chris's, so that
+	// the row landing from Alice stands out in her color.
 	garbageA := []raise{{3, 1}, {2, 1}, {3, 2}}
 	garbageB := []raise{{1, 1}, {1, 2}}
 	rng := rand.New(rand.NewSource(3))
 	prefillTeamBoard(t, js, gameID, 0, garbageA, true, rng)
 	prefillTeamBoard(t, js, gameID, 1, garbageB, false, rng)
 	height := config.TotalRows
-	floorA := height - 1 - raisedRows(garbageA) // team A's lowest stack row: the bottom row of the slot
+	floorA := height - 1 - raisedRows(garbageA) // the slot's bottom row
 
-	// Four player engines (team A: Alice+Chris, team B: Bob+David) and a
-	// spectator engine, all consuming the real game stream.
+	// Four player engines and a spectator's, all on the real game stream.
 	specs := []struct {
 		id              string
 		idx, team, slot int
@@ -321,12 +281,9 @@ func TestCaptureREADMEScreenshots(t *testing.T) {
 	t.Cleanup(spec.Stop)
 	bob := engines[2]
 
-	// Let the first pieces spawn. All engines share the game seed, so at piece
-	// index 0 everyone holds the same tetromino — have some players hard-drop
-	// (locking onto the prefilled stacks, at their spawn columns: well clear
-	// of team A's slot) so their next, different pieces are the ones in
-	// flight. Then stagger some real moves so the live pieces sit at
-	// different heights and orientations.
+	// The engines share the game's seed, so everyone starts with the same
+	// piece: hard-drop some to get different ones in flight, then move them
+	// apart.
 	time.Sleep(1500 * time.Millisecond)
 	engines[0].HardDrop()
 	engines[2].HardDrop()
@@ -352,9 +309,8 @@ func TestCaptureREADMEScreenshots(t *testing.T) {
 	}
 	time.Sleep(800 * time.Millisecond)
 
-	// Every replica we draw from must hold the pre-attack boards before the
-	// screens seed their garbage detection — and no row may be complete yet
-	// (the prefill is seeded, so a complete row here means the seed changed).
+	// Every replica must hold the boards from before the attack, and no row may
+	// be complete: one here means the seed changed.
 	rowsA, rowsB := raisedRows(garbageA), raisedRows(garbageB)
 	waitFor(t, "pre-attack boards", func() bool {
 		return garbageRowsOf(spec, 0) == rowsA && garbageRowsOf(spec, 1) == rowsB &&
@@ -373,14 +329,13 @@ func TestCaptureREADMEScreenshots(t *testing.T) {
 		{PlayerID: "David", Name: "David", Team: 1, TeamSlot: 1},
 	}
 	chat := []lobby.ChatMessage{
-		{Name: "Erin", Text: "who's winning?"}, // lobby line, folded in as @lobby
+		{Name: "Erin", Text: "who's winning?"}, // a lobby line, shown as @lobby
 		{Name: "Alice", Text: "we are :)", GameID: gameID},
 		{Name: "Bob", Text: "not for long", GameID: gameID},
 		{Name: "David", Text: "ouch!", GameID: gameID},
 	}
-	// A game well under way: teams score two points a line (one per
-	// teammate) and climb a level every ten lines — team A is 34 lines in,
-	// its double just counted, team B 27.
+	// Two points a line (one per teammate) and a level every ten lines: team A
+	// is 34 lines in, team B 27.
 	teamScores := []int{68, 54}
 	teamLevels := []int{3, 2}
 
@@ -390,9 +345,8 @@ func TestCaptureREADMEScreenshots(t *testing.T) {
 	}
 	defer w.Release()
 
-	// The spectator's app and Bob's (team B) app, each seeded with one
-	// unrendered layout pass so their per-frame garbage detection knows the
-	// pre-attack boards and will strobe exactly the row about to land.
+	// The spectator's app and Bob's. A layout pass shows each the boards before
+	// the attack, so that it strobes only the row about to land.
 	specApp := newTestApp()
 	specApp.eng = spec
 	specApp.screen = screenGame
@@ -415,13 +369,9 @@ func TestCaptureREADMEScreenshots(t *testing.T) {
 	bobApp.chatLog = chat
 	layoutOnly(bobApp, time.Now())
 
-	// The moment. Alice's O piece lands in the slot and completes both of
-	// team A's floor rows — a double (its cells published locked, as her
-	// hard drop's lock would be) — and the attack the Guideline table owes
-	// for it advances team B's garbage register by one row, which Bob's and
-	// David's engines apply through the real gated shrink cascade: the stack
-	// rises, the new row fills the bottom, minus the one hole the cascade
-	// punches in it.
+	// The moment: the O piece's cells land locked and complete both rows, and
+	// team B's garbage register advances by the row a double sends, which its
+	// engines raise on their own.
 	for d := 0; d < clearRows; d++ {
 		for col := clearCol; col < clearCol+clearWidth; col++ {
 			publishCell(t, js, gameID, 0, floorA-d, col, game.Cell{Occupied: true, PieceType: game.PieceO, PlayerIdx: 0})
@@ -438,13 +388,9 @@ func TestCaptureREADMEScreenshots(t *testing.T) {
 			garbageRowsOf(spec, 1) == landedB && garbageRowsOf(bob, 1) == landedB
 	})
 
-	// Screenshot 1: the spectator's view of both team boards. The landed row
-	// strobes in Alice's color through the spectator screen's own detection
-	// (one layout pass to observe it, then the frame drawn at the strobe's
-	// epoch, i.e. lit). The line-clear strobe is the clearing team's own
-	// celebration — the screen only strobes it for players, never on a
-	// spectator's boards — so it is staged on the completed rows for the
-	// picture.
+	// The spectator's view, drawn at the start of the landed row's strobe, when
+	// it is lit. A spectator's screen does not strobe a line clear, so that is
+	// staged for the picture.
 	layoutOnly(specApp, time.Now())
 	specApp.mu.Lock()
 	landed, ok := specApp.specRowStrobes[1][height-1]
@@ -461,10 +407,8 @@ func TestCaptureREADMEScreenshots(t *testing.T) {
 	}
 	shootApp(t, w, specApp, landed.start, dir, "Jetris-screenshot-1.png")
 
-	// Screenshot 2: Bob's (team B) player view at the impact, with the
-	// opposing-team sidebar. His own board's detection strobes the landed
-	// row and kicks the shake; the frame is drawn at that epoch — strobe
-	// lit, shake at its zero crossing — so the well sits straight.
+	// Bob's view at the impact, with the strobe lit and the shake at its zero
+	// crossing, so the well sits straight.
 	layoutOnly(bobApp, time.Now())
 	bobApp.mu.Lock()
 	impact := bobApp.shakeStart

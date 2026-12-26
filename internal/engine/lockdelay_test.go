@@ -8,12 +8,10 @@ import (
 	"jetris/internal/config"
 )
 
-// The lock delay under test: short enough to keep the tests quick, long
-// enough that a 20 ms poll cannot mistake "not yet" for "never".
+// Quick, yet long enough that a 20 ms poll cannot take "not yet" for "never".
 const testLockDelay = 400 * time.Millisecond
 
-// walkToFloor soft-drops the engine's piece until it rests on the floor and
-// returns (a bound on) the moment it landed.
+// walkToFloor soft-drops the piece onto the floor and returns a bound on when it landed.
 func walkToFloor(t *testing.T, e *Engine, playerIdx int) time.Time {
 	t.Helper()
 	bottom := e.Playfield().Height - 1
@@ -33,8 +31,6 @@ func walkToFloor(t *testing.T, e *Engine, playerIdx int) time.Time {
 	return landed
 }
 
-// A piece that lands does not lock on the spot: it rests for the lock delay
-// (a soft drop into the floor is not a lock), then locks where it lies.
 func TestLockDelayHoldsThenLocks(t *testing.T) {
 	const gameID = "lock-delay-hold"
 	e, js := setupCompetitiveEngine(t, gameID)
@@ -42,15 +38,12 @@ func TestLockDelayHoldsThenLocks(t *testing.T) {
 	if _, err := js.Publish(context.Background(), config.RosterSubject(gameID, "p1"), []byte(`{"player_id":"p1"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer e.Stop()
+	start(t, e)
 	waitUntil(t, 3*time.Second, func() bool { return e.Playfield().ActivePieceForPlayer(0) != nil }, "first piece to spawn")
 
 	landed := walkToFloor(t, e, 0)
 	for i := 0; i < 3; i++ {
-		e.MoveDown() // soft-dropping into the floor must not lock the piece
+		e.MoveDown() // must not lock
 	}
 	time.Sleep(testLockDelay / 3)
 	if got := e.PieceIdx(); got != 0 {
@@ -69,19 +62,14 @@ func TestLockDelayHoldsThenLocks(t *testing.T) {
 	}
 }
 
-// Shifting a resting piece restarts the lock delay (move reset), so a piece
-// kept moving outlives the delay many times over — until the player stops.
 func TestLockDelayMoveReset(t *testing.T) {
 	e, _, _ := setupEngine(t)
 	e.lockDelay = testLockDelay
-	if err := e.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer e.Stop()
+	start(t, e)
 	waitUntil(t, 3*time.Second, func() bool { return e.Playfield().ActivePieceForPlayer(0) != nil }, "first piece to spawn")
 
 	landed := walkToFloor(t, e, 0)
-	const shifts = 8 // well under the reset cap; 8 × 150 ms = 3× the delay
+	const shifts = 8 // under the reset cap; 8 × 150 ms = 3× the delay
 	for i := 0; i < shifts; i++ {
 		if i%2 == 0 {
 			e.MoveLeft()
@@ -100,16 +88,11 @@ func TestLockDelayMoveReset(t *testing.T) {
 	}
 }
 
-// The move reset is capped: after config.LockDelayMoveResets shifts on the
-// same row, further shifts no longer restart the timer and the piece locks
-// even though the player keeps moving it.
+// Past config.LockDelayMoveResets shifts on a row the timer no longer restarts.
 func TestLockDelayMoveResetCap(t *testing.T) {
 	e, _, _ := setupEngine(t)
 	e.lockDelay = testLockDelay
-	if err := e.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer e.Stop()
+	start(t, e)
 	waitUntil(t, 3*time.Second, func() bool { return e.Playfield().ActivePieceForPlayer(0) != nil }, "first piece to spawn")
 
 	landed := walkToFloor(t, e, 0)
@@ -128,8 +111,7 @@ func TestLockDelayMoveResetCap(t *testing.T) {
 		shifts++
 		time.Sleep(gap)
 	}
-	// The cap allows LockDelayMoveResets restarts spaced `gap` apart, then
-	// one last full delay: the lock can't come much sooner than that.
+	// The cap's restarts, gap apart, then one last full delay.
 	minimum := time.Duration(config.LockDelayMoveResets)*gap + testLockDelay
 	if since := time.Since(landed); since < minimum*3/4 {
 		t.Fatalf("piece locked %v after landing (%d shifts); the cap of %d resets should have kept it alive about %v", since, shifts, config.LockDelayMoveResets, minimum)

@@ -1,110 +1,73 @@
 package voice
 
-import "math"
+import (
+	"math"
+	"slices"
+)
 
-// The echo canceller: what the browser's getUserMedia does for its page and
-// the desktop's microphone does not. Without it a player on speakers sends
-// the room back to itself — every voice the speakers play is picked up by
-// the microphone, opens the gate and goes out again, a round trip later.
+// The echo canceller, for a microphone that has none: without it a player on
+// speakers sends the room back to itself. Two stages, on pre-emphasised
+// signals (that evens out speech's spectrum and speeds the learning):
 //
-// It runs on the Session's encode loop, one microphone frame at a time,
-// paired with the frame of far-end audio the speakers were handed at that
-// moment (Session.refFrame): the echo in the microphone is that audio,
-// delayed by the two devices' buffers and the room, and shaped by the
-// speaker, the room and the microphone. Two stages:
+//   - A linear adaptive filter predicts the echo and subtracts it: a
+//     multidelay block frequency-domain filter of aecParts partitions. A
+//     background copy always adapts; the foreground makes the output and takes
+//     the background's weights only once they do better, so that both ends
+//     talking at once never throws the output off. The step follows the
+//     leakage, the share of the echo still missed, read from how the error's
+//     spectrum moves with the prediction's: near-end speech does not.
+//   - A residual suppressor turns a block down, by up to 40 dB, while what is
+//     left of it is mostly echo.
 //
-//   - A linear adaptive filter learns that echo path and subtracts its
-//     prediction: a multidelay block frequency-domain filter, the path cut
-//     into aecParts partitions of aecBlock samples (400 ms in all — the
-//     devices' latency and the room's tail), each adapted per frequency bin
-//     and normalised by the far end's power in that bin. It learns in two
-//     copies: a background filter that always adapts and a foreground one
-//     that makes the output, taking the background's weights only once they
-//     do better — so a burst of both ends talking at once, which throws an
-//     adapting filter off, never reaches the output. The learning rate
-//     follows how much echo is left: a leakage estimate, the share of the
-//     echo the filter still misses, read from how the error's spectrum
-//     moves with the prediction's (speech at the near end does not move
-//     with it), sets the step bin by bin, so the filter learns fast while it
-//     is wrong and hardly at all while the near end talks.
-//   - A residual suppressor then turns the block down while what is left
-//     is mostly echo: the predicted echo times the leakage (a tenth at the
-//     least) or, until the filter has adapted, the far end's loudest recent
-//     block times the lowest ratio of what is left to it seen lately.
-//     Near-end speech louder than that estimate passes; echo alone is taken
-//     down by up to 40 dB. And a prediction that would leave a block louder
-//     than the microphone had it is not taken off at all.
-//
-// Both signals are pre-emphasised (a first difference) before the filter,
-// which evens out speech's spectrum and speeds the learning, and the output
-// is de-emphasised back. With a silent far end — nobody talking, "Play
-// voice" off — every prediction is zero and the output is the microphone,
-// sample for sample.
+// With a silent far end the output is the microphone, sample for sample.
 
 const (
 	aecBlock   = 64                                       // the filter's block: 4 ms, five to a frame
 	aecFFTSize = 2 * aecBlock                             // overlap-save: this block and the last
-	aecBins    = aecFFTSize/2 + 1                         // the bins of a real signal's spectrum
-	aecTailMs  = 400                                      // the echo path the filter spans
-	aecParts   = aecTailMs * SampleRate / 1000 / aecBlock // its partitions
-	aecPreemph = 0.9                                      // the pre-emphasis coefficient
+	aecBins    = aecFFTSize/2 + 1                         // of a real signal's spectrum
+	aecTailMs  = 400                                      // the echo path spanned: the devices' latency and the room's tail
+	aecParts   = aecTailMs * SampleRate / 1000 / aecBlock // the filter's partitions
+	aecPreemph = 0.9
 
-	// A block's energies are sums of squares over aecBlock samples of the
-	// pre-emphasised signals. aecFloor is the least worth comparing (an rms
-	// of 2); aecActive the far end's average that counts as talking (rms
-	// 20); aecAdaptMin the far-end block below which the filter learns
-	// nothing (rms 10). aecReg regularises the per-bin normalisation.
-	aecFloor    = aecBlock * 4
-	aecActive   = aecBlock * 400
-	aecAdaptMin = aecBlock * 100
-	aecReg      = aecFFTSize * 100
+	// Block energies: sums of squares over aecBlock samples.
+	aecFloor    = aecBlock * 4     // the least worth comparing, an rms of 2
+	aecActive   = aecBlock * 400   // the far end's average that counts as talking, rms 20
+	aecAdaptMin = aecBlock * 100   // the far-end block below which nothing is learned, rms 10
+	aecReg      = aecFFTSize * 100 // regularises the per-bin normalisation
 
-	// The learning: the fixed rate's ceiling until the filter has adapted
-	// (aecAdaptedSum of it spent), the leakage estimate's floor, and the
-	// rates its statistics move at.
-	aecInitRate   = 0.5
-	aecAdaptedSum = aecParts
+	// The learning.
+	aecInitRate   = 0.5      // the rate's ceiling until the filter has adapted
+	aecAdaptedSum = aecParts // the sum of rates at which it has
 	aecMinLeak    = 0.005
 	aecLeakBase   = 2.0 * aecBlock / SampleRate
 	aecLeakMax    = 0.5 * aecBlock / SampleRate
 	aecSpecSmooth = float64(aecBlock) / SampleRate
 
-	// The two paths: the background takes over the output once it leaves
-	// 30% less, and is thrown back to the foreground once it leaves eight
-	// times more. aecBadBlocks of a foreground louder than its input (four
-	// times, 200 ms of it) reset the whole canceller.
-	aecTakeOver  = 0.7
-	aecThrowBack = 8
-	aecBadBlocks = 50
+	// The two paths, by the energy each leaves.
+	aecTakeOver  = 0.7 // background over foreground: the background takes over
+	aecThrowBack = 8   // and is thrown back to the foreground's weights
+	aecBadBlocks = 50  // 200 ms of a foreground louder than its input: reset everything
 
-	// The residual suppressor: its over-subtraction; the least it takes to
-	// be left of the prediction (a tenth: the leakage is an average, and a
-	// block's residue — a syllable's onset above all — can stand well above
-	// it); its deepest cut (-40 dB); and the lower envelope's rates (down
-	// within tens of milliseconds, up over seconds).
+	// The residual suppressor.
 	aecOversub  = 2
-	aecResFloor = 0.1
-	aecGainMin  = 0.01
-	aecErlDown  = 0.05
-	aecErlUp    = 0.002
+	aecResFloor = 0.1   // the least share of the prediction assumed left: the leakage is only an average
+	aecGainMin  = 0.01  // -40 dB
+	aecErlDown  = 0.05  // the lower envelope's rates: down in tens of milliseconds
+	aecErlUp    = 0.002 // and up over seconds
 	aecErlTrack = 0.1
 )
 
-// echoCanceller is one microphone's canceller, run by one goroutine (the
-// Session's encode loop).
+// echoCanceller is one microphone's canceller, for one goroutine.
 type echoCanceller struct {
 	f *fft
 
-	// The far end: its spectra over the last aecParts blocks, a ring whose
-	// newest row is head; per bin, the power summed over the ring (the
-	// filter's normalisation); each row's block energy and their sum; and
-	// the last block, the first half of the next transform.
-	xs     []complex128
-	head   int
-	xpow   [aecBins]float64
-	xen    [aecParts]float64
+	// The far end.
+	xs     []complex128      // the last aecParts blocks' spectra, a ring
+	head   int               // its newest row
+	xpow   [aecBins]float64  // per bin, the power summed over the ring
+	xen    [aecParts]float64 // each row's block energy
 	xenSum float64
-	xlast  [aecBlock]float64
+	xlast  [aecBlock]float64 // the last block, the first half of the next transform
 
 	w, wf []complex128 // the background and foreground filters, aecParts rows of aecBins
 
@@ -120,12 +83,12 @@ type echoCanceller struct {
 	see, sff   float64 // smoothed block energies: the background's error, the foreground's
 	sdd        float64 // and the microphone's
 	bad        int
-	erl        float64 // the lower envelope of what is left over the far end's level
+	erl        float64 // the lower envelope of the residue over the far end's level
 	eeS        float64 // the output's smoothed energy, for erl
 	gain       float64
 	use        float64 // how much of the prediction the last block took off
-	dirty      bool    // anything learned or heard since the last reset
-	linearOnly bool    // the tests' look at the filter alone, the suppressor off
+	dirty      bool    // there is something to reset
+	linearOnly bool    // tests: the suppressor off
 
 	tmp            [aecFFTSize]float64
 	ys, es, yspec  [aecBins]complex128
@@ -145,9 +108,7 @@ func newEchoCanceller() *echoCanceller {
 	return c
 }
 
-// reset forgets everything: the filters, the far end's history and every
-// statistic — a microphone opened afresh, or a pairing with the speakers
-// made anew. Cheap when there is nothing to forget.
+// reset forgets everything learned and heard.
 func (c *echoCanceller) reset() {
 	if !c.dirty {
 		return
@@ -155,16 +116,14 @@ func (c *echoCanceller) reset() {
 	clear(c.xs)
 	clear(c.w)
 	clear(c.wf)
-	f, lin := c.f, c.linearOnly
-	xs, w, wf := c.xs, c.w, c.wf
-	*c = echoCanceller{f: f, xs: xs, w: w, wf: wf, linearOnly: lin}
-	c.pey, c.pyy, c.leak = 1, 1, 1
-	c.erl, c.gain, c.use = 1, 1, 1
+	*c = echoCanceller{
+		f: c.f, xs: c.xs, w: c.w, wf: c.wf, linearOnly: c.linearOnly,
+		pey: 1, pyy: 1, leak: 1, erl: 1, gain: 1, use: 1,
+	}
 }
 
-// Process cancels the echo out of one microphone frame. mic and ref are
-// FrameSamples each, ref the far end's samples paired with this frame; out
-// takes the result and may be mic itself.
+// Process cancels the echo of ref, the far end paired with this frame, out of
+// mic. out may be mic itself.
 func (c *echoCanceller) Process(mic, ref, out []int16) {
 	for b := 0; b+aecBlock <= len(mic); b += aecBlock {
 		c.block(mic[b:b+aecBlock], ref[b:b+aecBlock], out[b:b+aecBlock])
@@ -199,7 +158,7 @@ func (c *echoCanceller) block(mic, ref, out []int16) {
 	for i := range mic {
 		m, r := float64(mic[i]), float64(ref[i])
 		if mic[i] >= 32000 || mic[i] <= -32000 {
-			c.saturated = 2 // a clipped microphone is no echo path: this block and the next teach nothing
+			c.saturated = 2 // clipping is no echo path: this block and the next teach nothing
 		}
 		d[i], c.dMem = m-aecPreemph*c.dMem, m
 		x[i], c.xMem = r-aecPreemph*c.xMem, r
@@ -209,7 +168,7 @@ func (c *echoCanceller) block(mic, ref, out []int16) {
 		c.dirty = true
 	}
 
-	// The far end's newest spectrum joins the ring in place of the oldest.
+	// The newest spectrum replaces the ring's oldest.
 	c.head = (c.head + 1) % aecParts
 	row := c.row(0)
 	for k := range row {
@@ -230,7 +189,6 @@ func (c *echoCanceller) block(mic, ref, out []int16) {
 	xe := c.xenSum / aecParts
 	active := xe > aecActive
 
-	// Both filters' predictions, and what each leaves.
 	c.predict(c.w, &c.yb)
 	c.predict(c.wf, &c.yf)
 	var sdd, see, sff, syy, sey float64
@@ -250,9 +208,8 @@ func (c *echoCanceller) block(mic, ref, out []int16) {
 		return
 	}
 
-	// The two paths: the output is the foreground's, unless the background
-	// has just proved the better — then it is the background's, and the
-	// background becomes the foreground.
+	// The output is the foreground's, unless the background has just proved
+	// better: then it becomes the foreground.
 	c.see += 0.2 * (see - c.see)
 	c.sff += 0.2 * (sff - c.sff)
 	c.sdd += 0.2 * (sdd - c.sdd)
@@ -286,11 +243,9 @@ func (c *echoCanceller) block(mic, ref, out []int16) {
 		c.adapt(see, syy, sey, sxx)
 	}
 
-	// A prediction that leaves the block louder than the microphone had it
-	// is not taken off at all: an echo the filter makes up — its long tail's
-	// learning noise, sounding on in a pause after the far end's syllable
-	// has died away — is worse than the echo it would cancel. The switch is
-	// eased across the block, so the output never jumps.
+	// A prediction that would leave the block louder than the microphone had
+	// it is not taken off: a made-up echo is worse than the real one. The
+	// switch is eased across the block, so that the output never jumps.
 	var ee, ey float64
 	for i := range e {
 		ee += e[i] * e[i]
@@ -310,21 +265,16 @@ func (c *echoCanceller) block(mic, ref, out []int16) {
 	}
 	c.use = use
 
-	// The residual suppressor, then the de-emphasis, the gain eased in
-	// across the block.
+	// The residual suppressor.
 	rf := max(c.leak, aecResFloor)
 	if use < 1 {
-		rf = 1 // a prediction not taken off leaves all the echo it stood for
+		rf = 1 // not taken off, all of the echo is left
 	}
 	res := rf * ey
 	if !c.adapted {
-		// Measured against the far end's loudest block in the filter's
-		// span, which the echo of a syllable's onset follows at once, where
-		// the span's mean would still be counting the silence before it.
-		var xm float64
-		for _, v := range c.xen {
-			xm = max(xm, v)
-		}
+		// Against the span's loudest block, not its mean, which lags a
+		// syllable's onset.
+		xm := slices.Max(c.xen[:])
 		c.eeS += aecErlTrack * (ee - c.eeS)
 		if active {
 			r := c.eeS / (xm + aecFloor)
@@ -334,15 +284,13 @@ func (c *echoCanceller) block(mic, ref, out []int16) {
 				c.erl += aecErlUp * (r - c.erl)
 			}
 		}
-		res = max(res, 2*c.erl*xm) // twice: an envelope along the dips sits well under the ratio's run
+		res = max(res, 2*c.erl*xm) // twice: the envelope runs along the ratio's dips
 	}
 	g := 1.0
 	if res > 0 && !c.linearOnly {
 		g = max(aecGainMin, 1-aecOversub*res/(ee+aecFloor))
 	}
-	// Down at once — an echo's onset must not slip out while the gain comes
-	// down, and the block before it was quiet — and back up gently, eased
-	// across the block.
+	// Down at once, so that an echo's onset does not slip out; back up gently.
 	from := c.gain
 	switch {
 	case g < c.gain:
@@ -360,8 +308,8 @@ func (c *echoCanceller) block(mic, ref, out []int16) {
 	c.gain = g
 }
 
-// adapt moves the background filter a step along the echo path, the step
-// bin by bin as large as the share of the error that is still echo.
+// adapt moves the background filter a step, per bin as large as the share of
+// the error that is still echo.
 func (c *echoCanceller) adapt(see, syy, sey, sxx float64) {
 	clear(c.tmp[:aecBlock])
 	copy(c.tmp[aecBlock:], c.eb[:])
@@ -370,9 +318,7 @@ func (c *echoCanceller) adapt(see, syy, sey, sxx float64) {
 	copy(c.tmp[aecBlock:], c.yb[:])
 	c.f.forwardReal(c.tmp[:], c.ys[:])
 
-	// The leakage: how the error's power moves with the prediction's, over
-	// how much the prediction's moves at all. The statistics move faster
-	// while the prediction outweighs the error.
+	// The leakage: the error's power regressed on the prediction's.
 	var pey, pyy float64
 	for k := range c.es {
 		rf, yf := abs2(c.es[k]), abs2(c.ys[k])
@@ -389,8 +335,8 @@ func (c *echoCanceller) adapt(see, syy, sey, sxx float64) {
 	c.leak = c.pey / c.pyy
 
 	if !c.adapted {
-		// Until the leakage means something: a fixed rate, smaller the more
-		// the error outweighs the far end (someone talking at this end).
+		// Until the leakage means something, a fixed rate, smaller the more
+		// the error outweighs the far end: someone is talking at this one.
 		mu := min(aecInitRate*sxx, aecInitRate*see) / (see + 1)
 		if c.sumAdapt += mu; c.sumAdapt > aecAdaptedSum {
 			c.adapted = true
@@ -414,14 +360,14 @@ func (c *echoCanceller) adapt(see, syy, sey, sxx float64) {
 			wr[k] += complex(c.step[k], 0) * complex(real(x), -imag(x)) * c.es[k]
 		}
 	}
-	// The step's circular wrap trimmed off each partition's filter: the
-	// newest partition every block, the others one a block in turn.
+	// The newest partition is constrained every block, the others in turn.
 	c.constrain(0)
 	c.constrain(1 + c.rot)
 	c.rot = (c.rot + 1) % (aecParts - 1)
 }
 
-// constrain cuts partition m's filter back to aecBlock taps.
+// constrain cuts partition m's filter back to aecBlock taps: a step wraps
+// around.
 func (c *echoCanceller) constrain(m int) {
 	wr := c.w[m*aecBins : (m+1)*aecBins]
 	c.f.inverseReal(wr, c.tmp[:])
@@ -429,8 +375,7 @@ func (c *echoCanceller) constrain(m int) {
 	c.f.forwardReal(c.tmp[:], wr)
 }
 
-// resum recounts the running sums over the ring, so their rounding never
-// drifts.
+// resum recounts the running sums, so that their rounding never drifts.
 func (c *echoCanceller) resum() {
 	clear(c.xpow[:])
 	for m := 0; m < aecParts; m++ {
@@ -444,13 +389,6 @@ func (c *echoCanceller) resum() {
 	}
 }
 
-// clamp16 is a sample rounded back to 16 bits.
 func clamp16(v float64) int16 {
-	switch {
-	case v >= 32767:
-		return 32767
-	case v <= -32768:
-		return -32768
-	}
-	return int16(math.Round(v))
+	return int16(math.Round(min(max(v, -32768), 32767)))
 }

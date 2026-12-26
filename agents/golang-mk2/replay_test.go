@@ -6,8 +6,8 @@ import (
 	"time"
 )
 
-// The keep set with pins: a pinned game stays in the set out of both the
-// top N and the recent N, and the top set is unchanged by it.
+// A pinned game is kept beyond the top N and the recent N, and leaves the top
+// set as it is.
 func TestReplayKeepSetPins(t *testing.T) {
 	t0 := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 	var recs []replayRecord

@@ -2,11 +2,8 @@ package game
 
 import "testing"
 
-// TestSpawnLowestCellRowConsistent guards against the bug where the I-piece
-// spawned one row higher than every other piece, so it entered the visible area
-// one gravity tick later and a player hard-dropping each piece on sight would
-// drop the I before seeing it ("never get an I"). Every piece type must spawn
-// with its lowest cell at the same playfield row.
+// A piece shows once it falls past the headroom: all types must do so on the
+// same gravity step.
 func TestSpawnLowestCellRowConsistent(t *testing.T) {
 	want := -1
 	for pt := PieceI; pt <= PieceL; pt++ {

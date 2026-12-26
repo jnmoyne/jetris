@@ -1,5 +1,5 @@
-"""Time a plan, as golang-mk2's plan benchmarks do: a T on a 14x24 ragged
-stack, at each lookahead depth; and the route costs a coordinated plan adds.
+"""Time a plan of a T on a ragged 14x24 stack at each lookahead depth, and the route
+costs a coordinated plan adds, as golang-mk2's plan benchmarks do.
 
     uv run python bench_plan.py
 """
@@ -21,8 +21,6 @@ from python_mk2.wire import WireCell
 
 
 def bench_grid():
-    """A 14-wide crew's board with a ragged stack, the kind the planner sees
-    mid-game."""
     g = Grid(24, 14)
     for c, hc in enumerate([3, 4, 4, 2, 5, 3, 3, 6, 4, 2, 3, 5, 4, 3]):
         for r in range(24 - hc, 24):
@@ -43,19 +41,16 @@ def run(name, upcoming, proj=None, budget=2.0):
 
 
 class _Agent:
-    """What a Game reads of its agent to price a route."""
 
     name, pub, trace, soft_drop, well = "me", 0, False, False, "auto"
     tn = difficulty_tuning("hard")
 
 
 def run_routes(budget=2.0):
-    """The path-search floods a coordinated plan runs to price its
-    placements' walks (coord.route_costs), as golang-mk2's BenchmarkRouteCosts
-    has them: a four-seat board, three teammates' pieces in the air, a stack
-    a few rows high."""
+    """The route costs on a four-seat board with three teammates' pieces in the air, as
+    golang-mk2's BenchmarkRouteCosts."""
 
-    async def make():  # a Game holds asyncio primitives: it is built inside a loop
+    async def make():  # a Game's asyncio primitives need a loop
         g = Game(_Agent(), "g", 0)
         g.mode, g.player_count, g.seats_on_pf, g.extra = MODE_COOPERATIVE, 4, 4, MIN_EXTRA_COLUMNS
         g.w, g.h = shared_width(4, MIN_EXTRA_COLUMNS), shared_height(4, 0)

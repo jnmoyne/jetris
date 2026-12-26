@@ -5,115 +5,93 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/nats-io/nats.go"
 
 	"jetris/internal/config"
 )
 
-// waitListing polls one lobby's view of a game listing until pred holds.
-func waitListing(t *testing.T, lb *Lobby, gameID, desc string, pred func(GameListing) bool) GameListing {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		g, ok := lb.Games()[gameID]
-		if ok && pred(g) {
-			return g
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("game %s: waiting for %s, have %+v", gameID, desc, g)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-// SetReady sets the exact ready state (idempotently), unlike ToggleReady —
-// it's what clears readiness when a player goes back to the lobby.
+// SetReady is idempotent, unlike ToggleReady.
 func TestSetReady(t *testing.T) {
 	lbs := setupLobbies(t, 2)
 	a, b := lbs[0], lbs[1]
 	ctx := context.Background()
 
-	gameID, err := a.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, Rules: config.GameRules{Ghost: true}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.JoinGame(ctx, gameID, 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.JoinGame(ctx, gameID, 0); err != nil {
-		t.Fatal(err)
-	}
+	gameID := createGame(t, a, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2})
+	joinGame(t, a, gameID, 0)
+	joinGame(t, b, gameID, 0)
 
 	if _, err := a.ToggleReady(ctx, gameID); err != nil {
 		t.Fatal(err)
 	}
 	ready := func(g GameListing) bool {
-		for _, p := range g.Players {
-			if p.PlayerID == a.PlayerID() {
-				return p.Ready
-			}
-		}
-		return false
+		p, _ := g.SeatOf(a.PlayerID())
+		return p.Ready
 	}
 	waitListing(t, b, gameID, "A ready", ready)
 
-	// Clearing is exact and idempotent.
-	if err := a.SetReady(ctx, gameID, false); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.SetReady(ctx, gameID, false); err != nil {
-		t.Fatal(err)
+	for range 2 {
+		if err := a.SetReady(ctx, gameID, false); err != nil {
+			t.Fatal(err)
+		}
 	}
 	waitListing(t, b, gameID, "A not ready", func(g GameListing) bool { return !ready(g) })
 }
 
-// A player who joined and "went back to the lobby" keeps their roster seat and
-// can join again — JoinGame returns the same position instead of a second seat.
+// A player who went back to the lobby keeps their roster seat: joining again
+// returns the same position.
 func TestRejoinKeepsSeat(t *testing.T) {
 	lbs := setupLobbies(t, 2)
 	a, b := lbs[0], lbs[1]
 	ctx := context.Background()
 
-	gameID, err := a.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, Rules: config.GameRules{Ghost: true}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	first, err := b.JoinGame(ctx, gameID, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Back to the lobby (screen change only — the seat is kept)…
+	gameID := createGame(t, a, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2})
+	first := joinGame(t, b, gameID, 0)
 	if err := b.LeaveGame(ctx, gameID); err != nil {
 		t.Fatal(err)
 	}
-	waitListing(t, a, gameID, "B still on the roster", func(g GameListing) bool {
-		return len(g.Players) == 1 && g.Players[0].PlayerID == b.PlayerID()
-	})
-	// …and rejoining lands on the very same seat.
-	again, err := b.JoinGame(ctx, gameID, 0)
+	if again := joinGame(t, b, gameID, 0); again != first {
+		t.Fatalf("rejoin position = %+v, want the original %+v", again, first)
+	}
+	g, _, err := b.fetchListing(ctx, gameID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again != first {
-		t.Fatalf("rejoin position = %+v, want the original %+v", again, first)
-	}
-	g := waitListing(t, a, gameID, "roster still 1 seat", func(g GameListing) bool { return len(g.Players) == 1 })
-	if len(g.Players) != 1 {
-		t.Fatalf("roster grew on rejoin: %+v", g.Players)
+	if len(g.Players) != 1 || g.Players[0].PlayerID != b.PlayerID() {
+		t.Fatalf("roster after the rejoin = %+v, want b alone", g.Players)
 	}
 }
 
-// Lobby actions publish transient core NATS events (game created/joined/left,
-// invite sent/declined/retracted) that other peers can monitor in real time.
+// A rejoin returns the player's seat, not their place in a roster that has
+// since shrunk: b would otherwise play as player 0 beside c in that seat.
+func TestRejoinAfterDepartureKeepsSeat(t *testing.T) {
+	lbs := setupLobbies(t, 3)
+	a, b, c := lbs[0], lbs[1], lbs[2]
+	ctx := context.Background()
+
+	gameID := createGame(t, a, config.GameSpec{Mode: config.ModeCooperative, PlayerCount: 2})
+	joinGame(t, a, gameID, 0)
+	joinGame(t, b, gameID, 0)
+	if err := a.UnjoinGame(ctx, gameID); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.LeaveGame(ctx, gameID); err != nil {
+		t.Fatal(err)
+	}
+	if res := joinGame(t, b, gameID, 0); res.PlayerIdx != 1 {
+		t.Fatalf("b rejoined as player %d, want its seat 1", res.PlayerIdx)
+	}
+	if res := joinGame(t, c, gameID, 0); res.PlayerIdx != 0 {
+		t.Fatalf("c joined as player %d, want the freed seat 0", res.PlayerIdx)
+	}
+}
+
+// Lobby actions publish core NATS events other peers can follow.
 func TestLobbyEventsPublished(t *testing.T) {
 	lbs := setupLobbies(t, 2)
 	a, b := lbs[0], lbs[1]
 	ctx := context.Background()
 
-	// A raw core NATS listener on the events space (what an external monitor,
-	// or another lobby's listener, sees).
 	var mu sync.Mutex
 	seen := map[string]LobbyEvent{}
 	sub, err := a.GetJS().Conn().Subscribe(config.LobbyEventsFilter, func(msg *nats.Msg) {
@@ -130,13 +108,8 @@ func TestLobbyEventsPublished(t *testing.T) {
 	}
 	defer func() { _ = sub.Unsubscribe() }()
 
-	gameID, err := a.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, Rules: config.GameRules{Ghost: true}, InviteOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := a.Invite(ctx, b.PlayerID(), gameID, 0); err != nil {
-		t.Fatal(err)
-	}
+	gameID := createGame(t, a, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, InviteOnly: true})
+	sendInvite(t, a, b, gameID, 0)
 	waitInvites(t, b, 1)
 	if err := b.DeclineInvite(ctx, gameID); err != nil {
 		t.Fatal(err)
@@ -144,33 +117,18 @@ func TestLobbyEventsPublished(t *testing.T) {
 	if err := a.Uninvite(ctx, b.PlayerID(), gameID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.JoinGame(ctx, gameID, 0); err != nil {
-		t.Fatal(err)
-	}
+	joinGame(t, a, gameID, 0)
 	if err := a.UnjoinGame(ctx, gameID); err != nil {
 		t.Fatal(err)
 	}
 
-	want := []string{EventGameCreated, EventInviteSent, EventInviteDeclined,
-		EventInviteRetracted, EventGameJoined, EventGameLeft}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		mu.Lock()
-		missing := ""
-		for _, k := range want {
-			if _, ok := seen[k]; !ok {
-				missing = k
-				break
-			}
-		}
-		mu.Unlock()
-		if missing == "" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("event %q never seen (have %v)", missing, seen)
-		}
-		time.Sleep(20 * time.Millisecond)
+	for _, kind := range []string{EventGameCreated, EventInviteSent, EventInviteDeclined,
+		EventInviteRetracted, EventGameJoined, EventGameLeft} {
+		waitFor(t, "event "+kind, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return seen[kind].Kind != ""
+		})
 	}
 
 	mu.Lock()

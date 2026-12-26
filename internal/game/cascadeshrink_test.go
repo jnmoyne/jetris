@@ -1,9 +1,10 @@
 package game
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
-// cascadeAnchorFor returns the anchor row of playerIdx's active piece in rows,
-// or -1 if the piece is absent.
 func cascadeAnchorFor(rows []Row, playerIdx int) int {
 	for _, r := range rows {
 		for _, c := range r.Cells {
@@ -15,7 +16,6 @@ func cascadeAnchorFor(rows []Row, playerIdx int) int {
 	return -1
 }
 
-// cascadeActiveCount returns the number of active cells owned by playerIdx.
 func cascadeActiveCount(rows []Row, playerIdx int) int {
 	n := 0
 	for _, r := range rows {
@@ -31,7 +31,7 @@ func cascadeActiveCount(rows []Row, playerIdx int) int {
 func TestProjectShrinkCascade(t *testing.T) {
 	const causer = 7
 
-	// Small deterministic board: 10 wide, 12 rows (bottom row = 11).
+	// The bottom row is 11.
 	newBoard := func() *Playfield { return NewPlayfieldWithHeight(10, 12) }
 
 	t.Run("holes punched at the raise's columns on every row", func(t *testing.T) {
@@ -64,7 +64,7 @@ func TestProjectShrinkCascade(t *testing.T) {
 	t.Run("per-row holes land top to bottom, a missing entry is solid", func(t *testing.T) {
 		pf := newBoard()
 		out, _, _ := pf.ProjectShrinkCascade(3, causer, [][]int{{1}, {8}})
-		want := map[int]int{9: 1, 10: 8, 11: -1} // row -> hole column (-1 = solid)
+		want := map[int]int{9: 1, 10: 8, 11: -1} // row -> hole column, -1 for solid
 		for r, h := range want {
 			for c := 0; c < pf.Width; c++ {
 				g := out[r].Cells[c]
@@ -80,9 +80,8 @@ func TestProjectShrinkCascade(t *testing.T) {
 	})
 
 	t.Run("piece resting over the holes drops into them", func(t *testing.T) {
-		// An O resting on the floor, and a 1-row raise whose holes are exactly
-		// the O's columns: the garbage slides in around the piece, which holds
-		// its position — now sitting in the holes — instead of being lifted.
+		// The holes are exactly the O's columns: the garbage slides
+		// in around it.
 		pf := newBoard()
 		o := HardDropDestinationCoop(Piece{Type: PieceO, Row: 0, Col: 4}, pf, 0)
 		pf.SetActivePieceForPlayer(o, 0)
@@ -110,7 +109,6 @@ func TestProjectShrinkCascade(t *testing.T) {
 			}
 		}
 
-		// Holes elsewhere: the risen garbage overlaps the O, which lifts by 1.
 		out, topped, full = pf.ProjectShrinkCascade(1, causer, [][]int{{0, 1}})
 		if len(topped) != 0 || full {
 			t.Fatalf("expected clean shrink, got topped=%v full=%v", topped, full)
@@ -197,9 +195,9 @@ func TestProjectShrinkCascade(t *testing.T) {
 
 	t.Run("chained cascade lifts piece above", func(t *testing.T) {
 		pf := newBoard()
-		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 8, Col: 4}, 0) // rows 8-9
-		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 6, Col: 4}, 1) // rows 6-7, directly above
-		pf.Rows[10].Cells[4] = Cell{Occupied: true, PieceType: PieceT}     // floor under p0
+		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 8, Col: 4}, 0)
+		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 6, Col: 4}, 1) // directly above p0
+		pf.Rows[10].Cells[4] = Cell{Occupied: true, PieceType: PieceT}
 		pf.Rows[10].Cells[5] = Cell{Occupied: true, PieceType: PieceT}
 
 		out, topped, full := pf.ProjectShrinkCascade(1, causer, nil)
@@ -220,9 +218,9 @@ func TestProjectShrinkCascade(t *testing.T) {
 
 	t.Run("cascade pushes upper piece off the top", func(t *testing.T) {
 		pf := newBoard()
-		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 2, Col: 4}, 0) // rows 2-3
-		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 0, Col: 4}, 1) // rows 0-1, at the ceiling
-		pf.Rows[4].Cells[4] = Cell{Occupied: true, PieceType: PieceT}      // floor under p0
+		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 2, Col: 4}, 0)
+		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 0, Col: 4}, 1) // at the ceiling
+		pf.Rows[4].Cells[4] = Cell{Occupied: true, PieceType: PieceT}
 		pf.Rows[4].Cells[5] = Cell{Occupied: true, PieceType: PieceT}
 
 		out, topped, full := pf.ProjectShrinkCascade(1, causer, nil)
@@ -242,9 +240,8 @@ func TestProjectShrinkCascade(t *testing.T) {
 	})
 
 	t.Run("piece in a well is lifted out, never merged", func(t *testing.T) {
-		// The old shared-board "crush" scenario: a piece deep in a well while
-		// the stack rises through it must come out on top of the garbage with
-		// all four cells intact, and the garbage rows must stay solid.
+		// The piece comes out on top of the garbage, whole, and the
+		// garbage stays solid.
 		pf := newBoard()
 		for r := 8; r <= 11; r++ {
 			for c := 0; c < pf.Width; c++ {
@@ -253,7 +250,7 @@ func TestProjectShrinkCascade(t *testing.T) {
 				}
 			}
 		}
-		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 10, Col: 4}, 0) // in the well, rows 10-11
+		pf.SetActivePieceForPlayer(Piece{Type: PieceO, Row: 10, Col: 4}, 0)
 
 		out, topped, full := pf.ProjectShrinkCascade(2, causer, nil)
 
@@ -325,7 +322,7 @@ func TestProjectShrinkCascade(t *testing.T) {
 			t.Fatalf("expected no-op, got topped=%v full=%v", topped, full)
 		}
 		for r := range pf.Rows {
-			if !pf.Rows[r].Equal(out[r]) {
+			if !slices.Equal(pf.Rows[r].Cells, out[r].Cells) {
 				t.Fatalf("row %d changed on a zero-row shrink", r)
 			}
 		}

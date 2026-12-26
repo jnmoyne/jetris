@@ -1,21 +1,20 @@
 package nativeui
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"image"
+	"maps"
 	"net"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"gioui.org/io/event"
 	"gioui.org/io/key"
-	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
-	"gioui.org/op/clip"
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
@@ -24,118 +23,85 @@ import (
 	"jetris/internal/prefs"
 )
 
-// The connection page's two tabs.
 const (
-	connTabBrowser = "browser" // NATS server browser: favorites + contexts
+	connTabBrowser = "browser" // NATS server browser
 	connTabLAN     = "lan"     // LAN mode: host the embedded NATS server
 )
 
-// probeKeyLAN is the connProbes key of the embedded server's check result.
+// probeKeyLAN keys the embedded server's check in connProbes.
 const probeKeyLAN = "lan"
 
-// Browser section titles (also the keys of connSecClosed/connSecBtns).
+// Browser section titles, also the keys of connSecClosed and connSecBtns.
 const (
 	secFavorites = "FAVORITES"
 	secContexts  = "CONTEXTS"
 	secCLI       = "COMMAND LINE"
 )
 
-// outdatedHint is the readout of a favorite that was an official server of
-// an earlier release (prefs.Outdated), in place of its ping: the same in
-// both builds, unlike undialableHint.
+// outdatedHint replaces the ping of an outdated favorite (prefs.Outdated).
 const outdatedHint = "OUTDATED"
 
-// loginCardW is the width of the login card. connPanelH is the fixed height
-// of the connection page's panel — the same on both tabs, so switching never
-// moves the Play button.
+// connPanelH is fixed so that switching tabs never moves the Play button.
 const (
 	loginCardW = unit.Dp(560)
 	connPanelH = unit.Dp(326)
 )
 
-// probeResult is the outcome of one server probe (Refresh / Check embedded
-// server): the full ✓/✗ line for the detail row, plus the parts the browser
-// rows show inline.
+// probeResult is one server probe's outcome: msg is the full line for the
+// detail row, the rest feeds the browser rows.
 type probeResult struct {
 	ok      bool
 	msg     string
 	rtt     time.Duration
-	players int // human players in the server's lobby
-	agents  int // agent players in it
+	players int // humans in the server's lobby
+	agents  int // agents in it
 	lobby   bool
 }
 
-// connEntry is one selectable server row of the browser: a URL entry (a
-// favorite or the --server flag) or a NATS CLI context.
+// connEntry is one server row of the browser: a URL (a favorite or --server) or
+// a NATS CLI context.
 type connEntry struct {
-	key    string // selection/probe key: "url:<url>" or "ctx:<name>"
+	key    string // "url:<url>" or "ctx:<name>", also the probe key
 	label  string
-	detail string // muted second line (the URL; "" when unknown or same as label)
-	url    string // dial target for URL entries
-	ctx    string // context name for context entries
-	fav    int    // index into a.favorites for deletable rows, -1 otherwise
-	// named marks a row whose label is a name someone chose for the server —
-	// a favorite's, or the one a join link gave — rather than where the row
-	// came from. The lobby header shows those, "<name> (<url>)".
+	detail string // second line: the URL, "" when unknown or same as label
+	url    string
+	ctx    string
+	fav    int // index into a.favorites, -1 for other rows
+	// named: label is a name someone gave the server (a favorite, a join link),
+	// so the lobby header shows it.
 	named bool
-	// dialable is false for a URL this build cannot dial (a nats:// one in
-	// the browser): the row is listed greyed out and cannot be selected.
+	// dialable is false for a URL this build cannot dial: greyed out, not
+	// selectable.
 	dialable bool
-	// outdated marks a favorite that was an official server of an earlier
-	// release and is one no longer (prefs.Outdated): its readout says so,
-	// the automatic selection passes it over, and the FAVORITES section's
-	// cleanup row removes it.
+	// outdated marks a former official server (prefs.Outdated): never selected
+	// automatically, and removed by the cleanup row.
 	outdated bool
 }
 
-// connSection is one collapsible group of the browser tree.
 type connSection struct {
 	title   string
 	entries []connEntry
-	hint    string // shown in place of entries when there are none
-	addRow  bool   // FAVORITES: ends with the "+ Add a NATS URL…" and "Reset favorites…" rows (and, when there is anything to clean up, "Remove outdated servers")
+	hint    string // shown when there are no entries
+	addRow  bool   // FAVORITES: ends with the add, cleanup and reset rows
 }
 
 func urlKey(url string) string  { return "url:" + url }
 func ctxKey(name string) string { return "ctx:" + name }
 
 func (a *App) layoutLogin(gtx C) D {
-	// --- event handling ---
 	submitted := a.loginBtn.Clicked(gtx)
-	// A name that came with the connection (--name, or the join page's
-	// ?player=) plays this screen's Play button for it, once: the server was
-	// chosen by whoever wrote the link and the name is answered, so there is
-	// nothing here left to ask. Cleared before the submit, so a connect that
-	// fails leaves the player on this screen — error shown, name still in the
-	// field, every server in the browser one tap away — and quitting the
-	// lobby comes back here without rejoining.
+	// A name that came with the connection (--name or ?player=) presses Play
+	// once. Cleared first, so a failed connect stays here and quitting the
+	// lobby does not rejoin.
 	if a.autoLogin {
 		a.autoLogin = false
 		submitted = true
 	}
-	for {
-		ev, ok := a.loginEd.Update(gtx)
-		if !ok {
-			break
-		}
-		if _, ok := ev.(widget.SubmitEvent); ok {
-			submitted = true
-		}
-	}
-	for _, ed := range []*widget.Editor{&a.connNameEd, &a.connHostEd, &a.connPortEd, &a.connWSPortEd, &a.connHTTPPortEd} {
-		for {
-			ev, ok := ed.Update(gtx)
-			if !ok {
-				break
-			}
-			if _, ok := ev.(widget.SubmitEvent); ok {
-				submitted = true
-			}
-		}
+	if editorsSubmitted(gtx, &a.loginEd, &a.connNameEd, &a.connHostEd, &a.connPortEd, &a.connWSPortEd, &a.connHTTPPortEd) {
+		submitted = true
 	}
 	if a.pickerActive() {
-		// The page just opened (the app's start, or back from the lobby):
-		// size up every favorite at once, then sort them by ping.
+		// The page just opened: probe every favorite, then sort them by ping.
 		a.mu.Lock()
 		fresh := !a.connRefreshed
 		a.connRefreshed = true
@@ -170,69 +136,46 @@ func (a *App) layoutLogin(gtx C) D {
 		a.submitLogin()
 	}
 
-	// --- render ---
-	// The artwork fills the window behind the card; the reset-favorites
-	// confirmation, when up, scrims both and sits on top.
-	layers := []layout.StackChild{
-		layout.Expanded(a.loginBackdrop),
-		layout.Stacked(func(gtx C) D {
-			// The column — title, card, tagline — scrolls in the window: a
-			// phone with its keyboard up has a third of its height left,
-			// and a Flex clamped to that drew the card's frame at the
-			// window's foot with the server browser running on out of it,
-			// under the keyboard. In a list every row keeps its height and
-			// the rest is a swipe away, the name field at the top still.
-			// While the window has room for the whole column it is centred
-			// in it, as before: a list's row has no bottom to centre
-			// against, so the column is placed by its height of the frame
-			// before (loginColH), a frame behind on a resize.
-			gtx.Constraints.Min = gtx.Constraints.Max
-			winH := gtx.Constraints.Max.Y
-			return material.List(a.th, &a.loginList).Layout(gtx, 1, func(gtx C, _ int) D {
-				if a.loginColH == 0 {
-					// The first frame measures the column before placing it,
-					// into a recording that is thrown away, rather than draw
-					// it once at the wrong height: no input has arrived yet
-					// for the two layouts to share.
-					measure := op.Record(gtx.Ops)
-					a.loginColH = a.loginColumn(gtx, collision, loggingIn, loginErr).Size.Y
-					measure.Stop()
-				}
-				top := max(0, (winH-a.loginColH)/2)
-				defer op.Offset(image.Pt(0, top)).Push(gtx.Ops).Pop()
-				d := a.loginColumn(gtx, collision, loggingIn, loginErr)
-				if d.Size.Y != a.loginColH {
-					a.loginColH = d.Size.Y
-					gtx.Execute(op.InvalidateCmd{}) // placed by this height next frame
-				}
-				d.Size.Y += top
-				return d
-			})
-		}),
-	}
-	if a.connResetOpen {
-		layers = append(layers,
-			layout.Expanded(a.modalScrim),
+	screen := func(gtx C) D {
+		return layout.Stack{}.Layout(gtx,
+			layout.Expanded(a.loginBackdrop),
 			layout.Stacked(func(gtx C) D {
+				// The column scrolls, as a phone's keyboard leaves a third of the
+				// height. With room to spare it is centred by its height of the
+				// frame before (loginColH): a list row has no bottom to centre
+				// against.
 				gtx.Constraints.Min = gtx.Constraints.Max
-				return a.confirmResetOverlay(gtx)
+				winH := gtx.Constraints.Max.Y
+				return material.List(a.th, &a.loginList).Layout(gtx, 1, func(gtx C, _ int) D {
+					column := func(gtx C) D { return a.loginColumn(gtx, collision, loggingIn, loginErr) }
+					if a.loginColH == 0 {
+						// Measure the column before first placing it. No input has
+						// arrived yet for the two layouts to share.
+						a.loginColH = measureWidget(gtx, column).Y
+					}
+					top := max(0, (winH-a.loginColH)/2)
+					defer op.Offset(image.Pt(0, top)).Push(gtx.Ops).Pop()
+					d := column(gtx)
+					if d.Size.Y != a.loginColH {
+						a.loginColH = d.Size.Y
+						gtx.Execute(op.InvalidateCmd{})
+					}
+					d.Size.Y += top
+					return d
+				})
 			}),
 		)
 	}
-	return layout.Stack{Alignment: layout.Center}.Layout(gtx, layers...)
+	if a.connResetOpen {
+		return a.modalOver(gtx, screen, a.confirmResetOverlay)
+	}
+	return screen(gtx)
 }
 
-// loginColumn is the login screen's column: the marquee title, the card, the
-// tagline and the update notice, centred on each other.
+// loginColumn is the title, the card, the tagline and the update notice.
 func (a *App) loginColumn(gtx C, collision, loggingIn bool, loginErr string) D {
-	// The card is loginCardW wide, or the window's width where that
-	// is narrower — a phone's is. Pinned to 560 dp regardless, the
-	// name field and the server browser hang off both edges of the
-	// screen and the game cannot be reached at all.
-	// The column is centred across the window it scrolls in: a list draws
-	// its row at the left edge (its Alignment centres rows on the widest of
-	// them, and the column is the only row), so the row is the window's
-	// width and the column is offset within it.
+	// A list draws its row at the left edge, so the row spans the window and
+	// the column is offset within it.
 	winW := gtx.Constraints.Max.X
 	cardW := min(gtx.Dp(loginCardW), winW-gtx.Dp(12))
 	gtx.Constraints.Max.X = cardW
@@ -240,11 +183,8 @@ func (a *App) loginColumn(gtx C, collision, loggingIn bool, loginErr string) D {
 	defer op.Offset(image.Pt(max(0, (winW-cardW)/2), 0)).Push(gtx.Ops).Pop()
 	d := layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
 		layout.Rigid(func(gtx C) D {
-			// The title flanked by NATS "N" logos, arcade-marquee style,
-			// centered over the card. On a compact screen it centres in
-			// the room the version plate leaves it (versionBadge, the
-			// frame's top-right corner) rather than running its second
-			// logo under the plate.
+			// On a compact screen, leave room for the version plate
+			// (versionBadge).
 			inset := layout.Inset{}
 			if a.form.compact {
 				inset.Right = unit.Dp(96)
@@ -278,87 +218,45 @@ func (a *App) loginColumn(gtx C, collision, loggingIn bool, loginErr string) D {
 	return d
 }
 
-// modalScrim dims the screen under a modal and takes every press aimed at
-// what it covers: its window-sized pointer area is registered after the
-// screen's widgets, so it is the foremost handler under the pointer and Gio
-// hands it their presses; the modal's own buttons, laid out after it, stay
-// on top. The presses are drained and dropped.
-func (a *App) modalScrim(gtx C) D {
-	sz := gtx.Constraints.Max
-	fillRect(gtx.Ops, image.Rect(0, 0, sz.X, sz.Y), withAlpha(colBg, 0xc0))
-	defer clip.Rect{Max: sz}.Push(gtx.Ops).Pop()
-	event.Op(gtx.Ops, &a.scrimTag)
-	for {
-		if _, ok := gtx.Source.Event(pointer.Filter{Target: &a.scrimTag, Kinds: pointer.Press | pointer.Release}); !ok {
-			break
-		}
-	}
-	return D{Size: sz}
-}
-
-// confirmResetOverlay is the modal behind the FAVORITES section's "Reset
-// favorites…" row: it spells out that the current bookmarks go and the
-// fresh-install defaults come back, and asks before doing it.
 func (a *App) confirmResetOverlay(gtx C) D {
-	return layout.Center.Layout(gtx, func(gtx C) D {
-		gtx.Constraints.Max.X = modalW(gtx, 460)
-		return hardShadow(gtx, func(gtx C) D {
-			return widget.Border{Color: colErr, Width: unit.Dp(3)}.Layout(gtx, func(gtx C) D {
-				return background(gtx, colBg, func(gtx C) D {
-					return layout.UniformInset(unit.Dp(22)).Layout(gtx, func(gtx C) D {
-						return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
-							layout.Rigid(a.pixel(unit.Sp(13), "RESET FAVORITES?", colErr).Layout),
-							layout.Rigid(spacer(10)),
-							layout.Rigid(a.body("This will reset the favorites to the defaults", colFg)),
-							layout.Rigid(a.body("and delete all the current favorites.", colFg)),
-							layout.Rigid(spacer(6)),
-							layout.Rigid(a.body("Are you sure you want to do that?", colFg)),
-							layout.Rigid(spacer(16)),
-							layout.Rigid(func(gtx C) D {
-								return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-									layout.Rigid(func(gtx C) D { return a.dangerButton(gtx, &a.connResetYes, "Yes, reset") }),
-									layout.Rigid(hSpacer(10)),
-									layout.Rigid(func(gtx C) D { return a.secondaryButton(gtx, &a.connResetNo, "Cancel") }),
-								)
-							}),
-						)
-					})
-				})
-			})
-		})
+	return modalBox(gtx, 460, 22, colErr, func(gtx C) D {
+		return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(a.pixel(unit.Sp(13), "RESET FAVORITES?", colErr).Layout),
+			layout.Rigid(spacer(10)),
+			layout.Rigid(a.body("This will reset the favorites to the defaults", colFg)),
+			layout.Rigid(a.body("and delete all the current favorites.", colFg)),
+			layout.Rigid(spacer(6)),
+			layout.Rigid(a.body("Are you sure you want to do that?", colFg)),
+			layout.Rigid(spacer(16)),
+			layout.Rigid(hRow(10,
+				func(gtx C) D { return a.dangerButton(gtx, &a.connResetYes, "Yes, reset") },
+				func(gtx C) D { return a.secondaryButton(gtx, &a.connResetNo, "Cancel") },
+			)),
+		)
 	})
 }
 
-// updateNotice, under the tagline, tells the player a newer release exists and
-// where to download it — only once the startup check has found one (nothing is
-// laid out otherwise): a gold pixel headline with the new version, then the
-// release page's URL in plain type so it can be read off and typed.
+// updateNotice says a newer release exists and where to get it; nothing when
+// none is known.
 func (a *App) updateNotice(gtx C) D {
 	tag, url := a.update()
 	if tag == "" {
 		return D{}
 	}
 	return layout.Inset{Top: unit.Dp(12)}.Layout(gtx, func(gtx C) D {
-		// Shrink to the text so the card's column centers the block and the
-		// block centers its own two lines (a flex hands its full-width
-		// minimum down, which would left-align both).
+		// A flex hands its full-width minimum down, which would left-align both
+		// lines.
 		gtx.Constraints.Min.X = 0
 		return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
-			layout.Rigid(a.pixel(unit.Sp(9), "▲ UPDATE AVAILABLE · JETRIS "+strings.ToUpper(strings.TrimPrefix(tag, "v")), colGold).Layout),
+			layout.Rigid(a.pixel(unit.Sp(9), "▲ UPDATE AVAILABLE · JETRIS "+plainVersion(tag), colGold).Layout),
 			layout.Rigid(spacer(4)),
-			layout.Rigid(func(gtx C) D {
-				return layout.Flex{Alignment: layout.Baseline}.Layout(gtx,
-					layout.Rigid(a.body("Download it at ", colMuted)),
-					layout.Rigid(a.body(url, colFg)),
-				)
-			}),
+			layout.Rigid(a.urlLine("Download it at ", url, colFg)),
 		)
 	})
 }
 
-// loginCard frames the login form like the create-game wizard — accent
-// border over a hard shadow — on a near-opaque panel so the backdrop artwork
-// shows through only faintly.
+// loginCard frames the form on a near-opaque panel, the backdrop showing
+// faintly.
 func (a *App) loginCard(gtx C, content layout.Widget) D {
 	return hardShadow(gtx, func(gtx C) D {
 		return widget.Border{Color: colAccent, Width: unit.Dp(3)}.Layout(gtx, func(gtx C) D {
@@ -370,16 +268,11 @@ func (a *App) loginCard(gtx C, content layout.Widget) D {
 	})
 }
 
-// submitLogin validates the entered name and kicks off the async login: in
-// picker mode it first resolves the connection choice (the browser's selected
-// server, or the LAN-mode server) and dispatches doConnectAndLogin; otherwise
-// (already connected) plain doLogin. Runs on the UI goroutine.
+// submitLogin starts the async login, resolving the connection choice first in
+// picker mode. UI goroutine.
 func (a *App) submitLogin() {
 	name := strings.TrimSpace(a.loginEd.Text())
 	if name == "" {
-		// Play with the field blank deals a name rather than demanding one:
-		// Anonymous_, a listed handle and two digits, put in the field so the
-		// player sees who they are — and can retype it if the server has it.
 		name = dealName(anonymousPrefix)
 		a.loginEd.SetText(name)
 	}
@@ -388,10 +281,7 @@ func (a *App) submitLogin() {
 		return
 	}
 	if !a.pickerActive() {
-		a.setLoginErr("")
-		a.mu.Lock()
-		a.loggingIn = true
-		a.mu.Unlock()
+		a.beginLogin()
 		go a.doLogin(name, false)
 		return
 	}
@@ -401,63 +291,55 @@ func (a *App) submitLogin() {
 		a.setLoginErr(err.Error())
 		return
 	}
-	// A server that has a name — a favorite's, or the one a join link gave —
-	// keeps it for the lobby header.
+	// A named server keeps its name in the lobby header.
 	favorite := ""
 	if e, ok := a.connEntry(a.connSel); ok && !cfg.RunEmbedded && e.named {
 		favorite = e.label
 	}
-	a.setLoginErr("")
-	a.mu.Lock()
-	a.loggingIn = true
-	a.mu.Unlock()
+	a.beginLogin()
 	go a.doConnectAndLogin(name, cfg, favorite)
 }
 
-// pickerConfig resolves the connection page into a config: on the LAN tab the
-// embedded-server mark plus the entered name, IP and ports; on the browser tab the
-// selected row — a URL entry dials its URL, a context entry connects through
-// that NATS CLI context (errors when nothing is selected). The base is
-// connCfg, so --user/--password flags carry through to URL connects. Runs on
-// the UI goroutine (reads widgets).
-func (a *App) pickerConfig() (config.Config, error) {
-	cfg := a.connCfg
-	cfg.NATSURL, cfg.NATSContext, cfg.RunEmbedded = "", "", false
-	cfg.EmbeddedHost, cfg.EmbeddedPort, cfg.EmbeddedWSPort, cfg.EmbeddedHTTPPort, cfg.EmbeddedName = "", 0, 0, 0, ""
-	if a.connTab == connTabLAN {
-		cfg.RunEmbedded = true
-		name, err := a.pickerName()
-		if err != nil {
-			return cfg, err
-		}
-		cfg.EmbeddedName = name
-		host, err := a.pickerHost()
-		if err != nil {
-			return cfg, err
-		}
-		cfg.EmbeddedHost = host
-		cfg.EmbeddedPort, cfg.EmbeddedWSPort, cfg.EmbeddedHTTPPort, err = a.pickerPorts()
-		if err != nil {
-			return cfg, err
-		}
-		return cfg, nil
-	}
-	return a.entryConfig(a.connSel)
+// beginLogin clears the error line and shows the login as running.
+func (a *App) beginLogin() {
+	a.mu.Lock()
+	a.loginErr, a.loggingIn = "", true
+	a.mu.Unlock()
 }
 
-// entryConfig is the config that dials browser entry key — a favorite's or
-// the --server flag's URL (with any --user/--password), or a NATS CLI
-// context — the way Play and the probes dial it.
-func (a *App) entryConfig(key string) (config.Config, error) {
+// pickerConfig resolves the connection page into a config. UI goroutine.
+func (a *App) pickerConfig() (config.Config, error) {
+	if a.connTab != connTabLAN {
+		return a.entryConfig(a.connSel)
+	}
+	cfg := a.baseConfig()
+	cfg.RunEmbedded = true
+	var err error
+	if cfg.EmbeddedName, err = a.pickerName(); err != nil {
+		return cfg, err
+	}
+	if cfg.EmbeddedHost, err = a.pickerHost(); err != nil {
+		return cfg, err
+	}
+	cfg.EmbeddedPort, cfg.EmbeddedWSPort, cfg.EmbeddedHTTPPort, err = a.pickerPorts()
+	return cfg, err
+}
+
+// baseConfig is connCfg without its server: --user and --password carry over to
+// the server picked.
+func (a *App) baseConfig() config.Config {
 	cfg := a.connCfg
 	cfg.NATSURL, cfg.NATSContext, cfg.RunEmbedded = "", "", false
 	cfg.EmbeddedHost, cfg.EmbeddedPort, cfg.EmbeddedWSPort, cfg.EmbeddedHTTPPort, cfg.EmbeddedName = "", 0, 0, 0, ""
+	return cfg
+}
+
+// entryConfig is the config that dials browser entry key.
+func (a *App) entryConfig(key string) (config.Config, error) {
+	cfg := a.baseConfig()
 	e, ok := a.connEntry(key)
 	if !ok {
-		// Nothing selected. When a URL was handed to this build that it
-		// cannot dial — a nats:// one in a browser, a ws:// one on an https
-		// page — it was listed but never selected (NewWithPicker), and
-		// saying so beats sending the player back to a list to find out.
+		// A URL this build cannot dial is listed but never selected: say so.
 		if u := a.connCfg.NATSURL; u != "" && !dialable(u) {
 			return cfg, errors.New(u + ": " + undialableErr)
 		}
@@ -474,61 +356,33 @@ func (a *App) entryConfig(key string) (config.Config, error) {
 	return cfg, nil
 }
 
-// lanNameMax bounds the LAN party's server name: it heads every guest's lobby
-// bar and rides in the join link's QR code, and neither wants a paragraph.
+// lanNameMax bounds the LAN server's name, which rides in the join link's QR
+// code.
 const lanNameMax = 64
 
-// pickerName reads the LAN-mode Name field — what the server is called, in
-// the host's lobby header ("<you> @ <name>"), on the join page and in every
-// guest's header: empty means the default. Runs on the UI goroutine.
+// pickerName reads the LAN tab's Name field; "" means the default name.
 func (a *App) pickerName() (string, error) {
 	name := strings.TrimSpace(a.connNameEd.Text())
-	if name == "" {
-		return "", nil
-	}
 	if len(name) > lanNameMax {
 		return "", fmt.Errorf("keep the server name under %d characters", lanNameMax)
 	}
 	return name, nil
 }
 
-// pickerHost parses the LAN-mode IP field: empty means "detect the LAN
-// address again at connect time", anything else is the address Jetris
-// advertises and dials (the server itself still listens on every interface, so
-// any address that actually reaches this machine works — including a host name
-// or an IPv6 literal). Runs on the UI goroutine (reads the widget).
+// pickerHost reads the LAN tab's IP field, the address Jetris advertises and
+// dials (the server listens on every interface). "" means detect it at connect
+// time.
 func (a *App) pickerHost() (string, error) {
 	host := strings.TrimSpace(a.connHostEd.Text())
-	if host == "" {
-		return "", nil
-	}
-	// Colons are legal in an IPv6 literal and nowhere else here; the rest are
-	// the classic paste-the-whole-URL mistakes ("nats://host:4222").
+	// Catch a pasted URL. Colons are legal in an IPv6 literal only.
 	if net.ParseIP(host) == nil && strings.ContainsAny(host, " \t/:@") {
 		return "", errors.New("enter a valid IP address or host name (no scheme or port)")
 	}
 	return host, nil
 }
 
-// pickerPort parses the LAN-mode NATS port field: empty means the default,
-// anything else must be a valid TCP port. Runs on the UI goroutine (reads the
-// widget).
-func (a *App) pickerPort() (int, error) {
-	return portField(&a.connPortEd, config.DefaultEmbeddedPort, "NATS")
-}
-
-// pickerWSPort is pickerPort for the WebSocket listener's port.
-func (a *App) pickerWSPort() (int, error) {
-	return portField(&a.connWSPortEd, config.DefaultEmbeddedWSPort, "WebSocket")
-}
-
-// pickerHTTPPort is pickerPort for the browser build's HTTP port.
-func (a *App) pickerHTTPPort() (int, error) {
-	return portField(&a.connHTTPPortEd, config.DefaultEmbeddedHTTPPort, "HTTP")
-}
-
-// portField parses one port editor: empty means def, anything else must be a
-// valid TCP port; what names the port in the error.
+// portField parses one port editor: empty means def; what names the port in the
+// error.
 func portField(ed *widget.Editor, def int, what string) (int, error) {
 	text := strings.TrimSpace(ed.Text())
 	if text == "" {
@@ -541,25 +395,21 @@ func portField(ed *widget.Editor, def int, what string) (int, error) {
 	return port, nil
 }
 
-// pickerPorts is the LAN party's three ports — NATS, WebSocket, HTTP — each
-// parsed from its field, and checked against each other: three listeners
-// cannot share a port. Runs on the UI goroutine.
+// pickerPorts reads the LAN tab's three ports, which must differ.
 func (a *App) pickerPorts() (nats, ws, http int, err error) {
-	if nats, err = a.pickerPort(); err != nil {
+	if nats, err = portField(&a.connPortEd, config.DefaultEmbeddedPort, "NATS"); err != nil {
 		return
 	}
-	if ws, err = a.pickerWSPort(); err != nil {
+	if ws, err = portField(&a.connWSPortEd, config.DefaultEmbeddedWSPort, "WebSocket"); err != nil {
 		return
 	}
-	if http, err = a.pickerHTTPPort(); err != nil {
+	if http, err = portField(&a.connHTTPPortEd, config.DefaultEmbeddedHTTPPort, "HTTP"); err != nil {
 		return
 	}
 	err = distinctPorts(nats, ws, http)
 	return
 }
 
-// distinctPorts is the error for two of the LAN party's ports being the same,
-// nil when all three differ.
 func distinctPorts(nats, ws, http int) error {
 	if nats == ws || nats == http || ws == http {
 		return errors.New("the NATS, WebSocket and HTTP ports must all differ")
@@ -567,51 +417,39 @@ func distinctPorts(nats, ws, http int) error {
 	return nil
 }
 
-// pickerAddr is the "<ip>:<port>" the LAN-mode rows advertise for NATS: the
-// entered address and port, each falling back to its auto-detected/default
-// value while its field is empty or not (yet) valid — the line keeps showing
-// a usable address while the player is mid-edit. Runs on the UI goroutine.
-func (a *App) pickerAddr() string {
-	port, err := a.pickerPort()
-	if err != nil {
-		port = config.DefaultEmbeddedPort
-	}
-	return net.JoinHostPort(a.pickerHostOrDetected(), strconv.Itoa(port))
-}
+// pickerAddr is the NATS "<ip>:<port>" the LAN tab advertises.
+func (a *App) pickerAddr() string { return a.fieldsAddr(&a.connPortEd, config.DefaultEmbeddedPort) }
 
 // pickerHTTPAddr is pickerAddr for the browser build's page.
 func (a *App) pickerHTTPAddr() string {
-	port, err := a.pickerHTTPPort()
-	if err != nil {
-		port = config.DefaultEmbeddedHTTPPort
-	}
-	return net.JoinHostPort(a.pickerHostOrDetected(), strconv.Itoa(port))
+	return a.fieldsAddr(&a.connHTTPPortEd, config.DefaultEmbeddedHTTPPort)
 }
 
-// pickerHostOrDetected is the IP field, or the detected LAN address while the
-// field is empty or not (yet) valid.
-func (a *App) pickerHostOrDetected() string {
+// fieldsAddr joins the IP field and a port field. One that is empty or not yet
+// valid falls back to the detected address, or to the default port def.
+func (a *App) fieldsAddr(portEd *widget.Editor, def int) string {
 	host, err := a.pickerHost()
 	if err != nil || host == "" {
 		host = a.lanIP
 	}
-	return host
+	port, err := portField(portEd, def, "")
+	if err != nil {
+		port = def
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
-// setLoginErr sets (or clears) the login screen's error line.
 func (a *App) setLoginErr(msg string) {
 	a.mu.Lock()
 	a.loginErr = msg
 	a.mu.Unlock()
 }
 
-// loginNormalContent is the card's body: the name entry on top, the two-tab
-// connection page in the middle, the big Play button at the bottom.
+// loginNormalContent is the name entry, the connection page and Play.
 func (a *App) loginNormalContent(gtx C, loggingIn bool, loginErr string) D {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx C) D {
-			// A game's share link (share.go) with no name on it: the screen
-			// says which game Play joins before it asks who is playing.
+			// A share link without a name: say which game Play joins.
 			id := a.linkedJoinGame()
 			if id == "" {
 				return D{}
@@ -624,11 +462,8 @@ func (a *App) loginNormalContent(gtx C, loggingIn bool, loginErr string) D {
 		layout.Rigid(func(gtx C) D {
 			return a.editorBox(gtx, &a.loginEd, "Enter your name")
 		}),
-		layout.Rigid(func(gtx C) D {
-			l := material.Body2(a.th, "No spaces, dots, or wildcards; max 32 characters. Blank gets you a random one.")
-			l.Color = colMuted
-			return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, l.Layout)
-		}),
+		layout.Rigid(spacer(4)),
+		layout.Rigid(a.body("No spaces, dots, or wildcards; max 32 characters. Blank gets you a random one.", colMuted)),
 		layout.Rigid(spacer(14)),
 		layout.Rigid(func(gtx C) D {
 			if a.pickerActive() {
@@ -642,8 +477,6 @@ func (a *App) loginNormalContent(gtx C, loggingIn bool, loginErr string) D {
 			if loggingIn {
 				label = "CONNECTING…"
 			}
-			// Play is the action this whole screen is waiting on: the
-			// attract treatment, at marquee size, across the card.
 			gtx.Constraints.Min.X = gtx.Constraints.Max.X
 			return a.bigAttractButton(gtx, &a.loginBtn, label)
 		}),
@@ -651,9 +484,7 @@ func (a *App) loginNormalContent(gtx C, loggingIn bool, loginErr string) D {
 			if loginErr == "" {
 				return D{}
 			}
-			l := material.Body2(a.th, loginErr)
-			l.Color = colErr
-			return layout.Inset{Top: unit.Dp(10)}.Layout(gtx, l.Layout)
+			return layout.Inset{Top: unit.Dp(10)}.Layout(gtx, a.body(loginErr, colErr))
 		}),
 	)
 }
@@ -670,20 +501,14 @@ func (a *App) loginCollisionContent(gtx C) D {
 			return layout.Flex{}.Layout(gtx,
 				layout.Rigid(func(gtx C) D { return a.primaryButton(gtx, &a.collisionYes, "Yes, join") }),
 				layout.Rigid(hSpacer(10)),
-				layout.Rigid(func(gtx C) D {
-					return a.secondaryButton(gtx, &a.collisionNo, "Cancel")
-				}),
+				layout.Rigid(func(gtx C) D { return a.secondaryButton(gtx, &a.collisionNo, "Cancel") }),
 			)
 		}),
 	)
 }
 
-// --- the connection page: tabs, server browser, LAN mode ---
-
-// connSections builds the browser tree from the current state: FAVORITES
-// (always, with its add row), CONTEXTS (always — a hint when the machine has
-// none) and COMMAND LINE only while --server names a URL that isn't a
-// favorite. Built fresh every frame; rows are cheap.
+// connSections builds the browser tree. COMMAND LINE shows only while --server
+// names a URL that is not a favorite.
 func (a *App) connSections() []connSection {
 	favs := connSection{title: secFavorites, addRow: true, hint: "no favorites yet — add a NATS URL below"}
 	for _, i := range a.favoriteIndices() {
@@ -698,17 +523,15 @@ func (a *App) connSections() []connSection {
 	for _, name := range a.connContexts {
 		label := name
 		if name == a.connSelected {
-			// The nats CLI's own current context (nats context select) —
-			// worded so it is never confused with the browser's selection.
+			// Worded so it is not confused with the browser's selection.
 			label += " (nats CLI current)"
 		}
 		ctxs.entries = append(ctxs.entries, connEntry{key: ctxKey(name), label: label, detail: a.connCtxURLs[name], ctx: name, fav: -1, dialable: true})
 	}
 	sections := []connSection{favs, ctxs}
 	if url := a.connCfg.NATSURL; url != "" && !a.isFavorite(url) {
-		// Where the row came from is its label — unless the link that
-		// brought the URL also named the server (the page's ?name=), which
-		// is a better thing to show than "--server".
+		// The link that brought the URL may also have named the server
+		// (?name=).
 		label, named := "--server", false
 		if a.connCfg.ServerLabel != "" {
 			label, named = a.connCfg.ServerLabel, true
@@ -720,11 +543,7 @@ func (a *App) connSections() []connSection {
 	return sections
 }
 
-// connEntry finds the browser entry with the given key.
 func (a *App) connEntry(key string) (connEntry, bool) {
-	if key == "" {
-		return connEntry{}, false
-	}
 	for _, sec := range a.connSections() {
 		for _, e := range sec.entries {
 			if e.key == key {
@@ -735,17 +554,11 @@ func (a *App) connEntry(key string) (connEntry, bool) {
 	return connEntry{}, false
 }
 
-// isFavorite reports whether url is already bookmarked.
 func (a *App) isFavorite(url string) bool {
-	for _, f := range a.favorites {
-		if f.URL == url {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(a.favorites, func(f prefs.Favorite) bool { return f.URL == url })
 }
 
-// clickable returns the per-key widget from m, creating it on first use.
+// clickable returns key's widget from m, creating it on first use.
 func clickable(m map[string]*widget.Clickable, key string) *widget.Clickable {
 	b, ok := m[key]
 	if !ok {
@@ -755,10 +568,8 @@ func clickable(m map[string]*widget.Clickable, key string) *widget.Clickable {
 	return b
 }
 
-// handleConnPage dispatches every click on the connection page: tab
-// switches, section toggles, row selection (which also probes the row),
-// favorite add/delete, "Refresh all servers" and LAN mode's Check embedded
-// server. Runs on the UI goroutine, before the frame is drawn.
+// handleConnPage dispatches the connection page's clicks, before the frame is
+// drawn.
 func (a *App) handleConnPage(gtx C) {
 	a.applyRefreshRound()
 	if a.connTabBtns[0].Clicked(gtx) {
@@ -774,7 +585,7 @@ func (a *App) handleConnPage(gtx C) {
 		for _, e := range sec.entries {
 			if e.dialable && clickable(a.connRowBtns, e.key).Clicked(gtx) {
 				a.connSel = e.key
-				a.connPicked = true // the player's own pick: the refresh round leaves it be
+				a.connPicked = true // the refresh round leaves the player's own pick be
 				a.setLoginErr("")
 				a.probeRow(e.key)
 			}
@@ -790,18 +601,7 @@ func (a *App) handleConnPage(gtx C) {
 		gtx.Execute(key.FocusCmd{Tag: &a.connAddURLEd})
 	}
 	add := a.connAddBtn.Clicked(gtx)
-	for _, ed := range []*widget.Editor{&a.connAddLabelEd, &a.connAddURLEd} {
-		for {
-			ev, ok := ed.Update(gtx)
-			if !ok {
-				break
-			}
-			if _, ok := ev.(widget.SubmitEvent); ok {
-				add = true
-			}
-		}
-	}
-	if add {
+	if editorsSubmitted(gtx, &a.connAddLabelEd, &a.connAddURLEd) || add {
 		a.addFavorite()
 	}
 	if a.connAddCancel.Clicked(gtx) {
@@ -825,21 +625,13 @@ func (a *App) handleConnPage(gtx C) {
 		a.refreshAll()
 	}
 	if a.connCheckBtn.Clicked(gtx) && a.connTab == connTabLAN {
-		a.startProbe(probeKeyLAN)
+		a.probeRow(probeKeyLAN)
 	}
 }
 
-// probeRow probes a browser row the player just clicked, so a single click
-// both selects a server and sizes it up — clicking the selected row again is
-// how one server is re-checked, "Refresh all servers" how they all are.
-// Probes run several at once, one per server; a row already being probed
-// is left to finish. Runs on the UI goroutine.
-func (a *App) probeRow(key string) { a.startProbe(key) }
-
-// startProbe kicks off the probe of key — a browser row or the LAN-mode
-// server — unless that key is already being probed; the choice must resolve
-// to a config first (nothing selected, a bad port… land on the error line).
-func (a *App) startProbe(key string) {
+// probeRow probes key, a browser row or probeKeyLAN, unless a probe of it is
+// already running. UI goroutine.
+func (a *App) probeRow(key string) {
 	a.mu.Lock()
 	running := a.connProbing[key]
 	a.mu.Unlock()
@@ -867,10 +659,8 @@ func (a *App) startProbe(key string) {
 	go a.doCheckConn(key, cfg)
 }
 
-// refreshFavorites probes every favorite this build can dial, all at once —
-// their rows read "refreshing" meanwhile — as one round: when the last
-// result is in, applyRefreshRound sorts the favorites by ping and selects
-// the fastest. Runs on the UI goroutine, when the connection page opens.
+// refreshFavorites probes every dialable favorite as one round when the
+// connection page opens.
 func (a *App) refreshFavorites() {
 	var keys []string
 	for _, f := range a.favorites {
@@ -878,15 +668,12 @@ func (a *App) refreshFavorites() {
 			keys = append(keys, urlKey(f.URL))
 		}
 	}
-	a.connPicked = false // the page just opened: the round's fastest is the pick
+	a.connPicked = false // let the round select the fastest
 	a.startRound(keys)
 }
 
-// refreshAll is the browser's "Refresh all servers" row: one round over every
-// row this build can dial — the contexts and the --server row too, not just
-// the favorites — so the whole list's pings and head counts are current. The
-// player's own selection stands (only a round they never picked in, the
-// page-opening one, moves it). Runs on the UI goroutine.
+// refreshAll probes every dialable row as one round, leaving the player's
+// selection alone.
 func (a *App) refreshAll() {
 	var keys []string
 	for _, sec := range a.connSections() {
@@ -899,10 +686,8 @@ func (a *App) refreshAll() {
 	a.startRound(keys)
 }
 
-// startRound probes keys as one refresh round: their rows read "refreshing"
-// meanwhile, and doCheckConn flags the round done once the last result is in
-// (applyRefreshRound then sorts and selects). A key already being probed is
-// left to finish — its result closes the round all the same.
+// startRound probes keys as one refresh round; doCheckConn sets connRoundDone
+// on its last result. A key already being probed counts too.
 func (a *App) startRound(keys []string) {
 	a.mu.Lock()
 	a.connRound = make(map[string]bool, len(keys))
@@ -912,34 +697,25 @@ func (a *App) startRound(keys []string) {
 	a.connRoundDone = false
 	a.mu.Unlock()
 	for _, k := range keys {
-		a.startProbe(k)
+		a.probeRow(k)
 	}
 }
 
-// roundRunning reports whether a refresh round is still out.
 func (a *App) roundRunning() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return len(a.connRound) > 0
 }
 
-// applyRefreshRound acts on a finished refresh round (doCheckConn flags it):
-// the favorites are sorted by ping — the reachable ones fastest first, then
-// the ones that failed, then the outdated ones, then the ones this build
-// cannot dial, the list's own order breaking ties — and the fastest becomes
-// the selection, unless the player picked a row meanwhile or Play is set on
-// a context or the --server flag (their explicit choice stands). An
-// outdated server is never the automatic pick, reachable or not: right
-// after a move it may still answer, at the same ping as its successor.
-// Called every frame by handleConnPage, on the UI goroutine.
+// applyRefreshRound acts on a finished round, on the UI goroutine: it sorts the
+// favorites and selects the fastest, unless the player picked a row meanwhile
+// or the selection is a context or --server. An outdated server is never
+// picked: just after a move it may still answer, as fast as its successor.
 func (a *App) applyRefreshRound() {
 	a.mu.Lock()
 	done := a.connRoundDone
 	a.connRoundDone = false
-	probes := make(map[string]probeResult, len(a.connProbes))
-	for k, v := range a.connProbes {
-		probes[k] = v
-	}
+	probes := maps.Clone(a.connProbes)
 	a.mu.Unlock()
 	if !done {
 		return
@@ -960,12 +736,9 @@ func (a *App) applyRefreshRound() {
 	}
 }
 
-// favoriteOrder is the favorites' display order after a refresh round:
-// indices into favs, the reachable ones by ping ascending, then the ones
-// whose probe failed, then the outdated ones (prefs.Outdated — grouped at
-// the bottom, above the cleanup row that removes them, whether or not they
-// still answer), then the ones this build cannot dial — the list's own
-// order breaking ties, so the sort is stable and predictable.
+// favoriteOrder is the display order after a refresh round, as indices into
+// favs: reachable by ping, then failed, then outdated, then undialable. Ties
+// keep the list's order.
 func favoriteOrder(favs []prefs.Favorite, probes map[string]probeResult) []int {
 	rank := func(i int) (int, time.Duration) {
 		f := favs[i]
@@ -980,38 +753,35 @@ func favoriteOrder(favs []prefs.Favorite, probes map[string]probeResult) []int {
 		}
 		return 1, 0
 	}
-	order := make([]int, len(favs))
-	for i := range order {
-		order[i] = i
-	}
-	sort.SliceStable(order, func(x, y int) bool {
-		rx, tx := rank(order[x])
-		ry, ty := rank(order[y])
-		if rx != ry {
-			return rx < ry
-		}
-		return tx < ty
+	order := indices(len(favs))
+	slices.SortStableFunc(order, func(x, y int) int {
+		rx, tx := rank(x)
+		ry, ty := rank(y)
+		return cmp.Or(cmp.Compare(rx, ry), cmp.Compare(tx, ty))
 	})
 	return order
 }
 
-// favoriteIndices is the order the favorites are listed in: the last
-// refresh round's (favOrder) while it still fits the list, the list's own
-// otherwise.
+// indices is 0, 1, … n-1.
+func indices(n int) []int {
+	out := make([]int, n)
+	for i := range out {
+		out[i] = i
+	}
+	return out
+}
+
+// favoriteIndices is the last round's order while it still fits the list, the
+// list's own otherwise.
 func (a *App) favoriteIndices() []int {
 	if len(a.favOrder) == len(a.favorites) {
 		return a.favOrder
 	}
-	order := make([]int, len(a.favorites))
-	for i := range order {
-		order[i] = i
-	}
-	return order
+	return indices(len(a.favorites))
 }
 
-// addFavorite reads the add form, bookmarks the URL (label defaults to the
-// URL without its scheme), persists the list, selects the new row and closes
-// the form. A URL already bookmarked is selected instead of duplicated.
+// addFavorite bookmarks the add form's URL and selects it. A URL already
+// bookmarked is only selected.
 func (a *App) addFavorite() {
 	url := strings.TrimSpace(a.connAddURLEd.Text())
 	label := strings.TrimSpace(a.connAddLabelEd.Text())
@@ -1041,8 +811,6 @@ func (a *App) addFavorite() {
 	a.persistFavorites()
 }
 
-// deleteFavorite removes favorite i, moving the selection to the next best row
-// if it was selected, and persists the list.
 func (a *App) deleteFavorite(i int) {
 	if i < 0 || i >= len(a.favorites) {
 		return
@@ -1055,10 +823,8 @@ func (a *App) deleteFavorite(i int) {
 	a.persistFavorites()
 }
 
-// firstDialableEntry is the key of the first browser row this build can
-// dial, section by section, "" when there is none. An outdated favorite is
-// passed over, as by every automatic selection: it is listed for the player
-// to click or clean up, not chosen for them.
+// firstDialableEntry is the key of the first row that can be selected
+// automatically, or "".
 func (a *App) firstDialableEntry() string {
 	for _, sec := range a.connSections() {
 		for _, e := range sec.entries {
@@ -1070,8 +836,6 @@ func (a *App) firstDialableEntry() string {
 	return ""
 }
 
-// outdatedCount is how many favorites are outdated (prefs.Outdated): the
-// count the cleanup row shows, and whether it shows at all.
 func (a *App) outdatedCount() int {
 	n := 0
 	for _, f := range a.favorites {
@@ -1082,12 +846,8 @@ func (a *App) outdatedCount() int {
 	return n
 }
 
-// removeOutdatedFavorites is the FAVORITES section's "Remove outdated
-// servers" row: it drops every outdated favorite (prefs.RemoveOutdated) —
-// the player's own bookmarks and the current official servers stay, in
-// their order — moving the selection to the next best row if it was one of
-// them, and persists the list. The add form, if open, is left alone: it is
-// not about the rows that went.
+// removeOutdatedFavorites drops the outdated favorites, moving the selection if
+// it was one of them.
 func (a *App) removeOutdatedFavorites() {
 	var n int
 	a.favorites, n = prefs.RemoveOutdated(a.favorites)
@@ -1100,12 +860,8 @@ func (a *App) removeOutdatedFavorites() {
 	a.persistFavorites()
 }
 
-// resetFavorites replaces the bookmarks with the fresh-install defaults
-// (prefs.DefaultFavorites) and persists the list. The selection stays where
-// it is if that row still exists and can be dialed (a context, a default
-// server); otherwise it moves to the first default this build can dial, as
-// on a fresh install. The add form, if open, is dropped with the list it was
-// extending.
+// resetFavorites restores the fresh-install favorites. The selection stays if
+// its row still exists and can be dialed.
 func (a *App) resetFavorites() {
 	a.favorites = prefs.DefaultFavorites()
 	a.closeAddForm()
@@ -1115,26 +871,23 @@ func (a *App) resetFavorites() {
 	a.persistFavorites()
 }
 
-// persistFavorites saves the favorites; a failure is shown on the error line
-// (the in-memory list still works for this session).
+// persistFavorites saves the favorites. On failure the list still works for
+// this session.
 func (a *App) persistFavorites() {
-	a.favOrder = nil // the list changed: its own order until the next refresh round
+	a.favOrder = nil // back to the list's own order until the next round
 	if a.favSave == nil {
 		return
 	}
-	favs := make([]prefs.Favorite, len(a.favorites)) // never nil: an emptied list must save as []
-	copy(favs, a.favorites)
-	if err := a.favSave(favs); err != nil {
-		a.setLoginErr("couldn't save favorites: " + err.Error())
-	} else {
-		a.setLoginErr("")
+	msg := ""
+	// Never nil: an emptied list must save as [].
+	if err := a.favSave(append([]prefs.Favorite{}, a.favorites...)); err != nil {
+		msg = "couldn't save favorites: " + err.Error()
 	}
+	a.setLoginErr(msg)
 }
 
-// loginTagline is the branding line at the foot of the login card. It runs
-// along one line where the card holds it and breaks after "made with" where
-// it does not: squeezed, its last rigid child was left a few dp and split
-// "JetStream" across two lines mid-word.
+// loginTagline breaks after "made with" where the card cannot hold it on one
+// line, rather than let Gio split "JetStream" mid-word.
 func (a *App) loginTagline(gtx C) D {
 	const lead = "peer to peer · made with "
 	tag := func(gtx C) D {
@@ -1143,8 +896,7 @@ func (a *App) loginTagline(gtx C) D {
 			layout.Rigid(a.pixel(unit.Sp(9), " JetStream", colAccent).Layout),
 		)
 	}
-	// The lead, the "N" chip and the two words beside it, measured in the
-	// pixel face they are set in.
+	// 30 dp covers the "N" chip and the gaps.
 	want := a.pixelWidth(gtx, unit.Sp(9), lead+"NATS.io JetStream") + gtx.Dp(30)
 	return layout.Center.Layout(gtx, func(gtx C) D {
 		if want <= gtx.Constraints.Max.X {
@@ -1161,49 +913,36 @@ func (a *App) loginTagline(gtx C) D {
 	})
 }
 
-// closeAddForm collapses the add-favorite form and clears its fields.
 func (a *App) closeAddForm() {
 	a.connAddOpen = false
 	a.connAddLabelEd.SetText("")
 	a.connAddURLEd.SetText("")
 }
 
-// connPage renders the two-tab connection page: the tab chips on top and the
-// active tab's panel below, framed as one unit.
+// connPage is the two tabs over the active one's panel.
 func (a *App) connPage(gtx C) D {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(a.header("CONNECT TO")),
 		layout.Rigid(func(gtx C) D {
-			// The two tabs name themselves in full where the card is wide
-			// enough for both and in short where it is not: a chip squeezed
-			// under its label does not elide, it wraps the label into stacked
-			// lines and grows up over the tab beside it.
+			// Short names where the full ones do not fit: a squeezed chip wraps
+			// its label.
 			browser, lan := "NATS SERVER BROWSER", "LAN PARTY MODE (EMBEDDED NATS SERVER)"
 			if a.pixelWidth(gtx, unit.Sp(8), browser+lan)+gtx.Dp(52) > gtx.Constraints.Max.X {
 				browser, lan = "SERVER BROWSER", "LAN PARTY MODE"
 			}
-			return layout.Flex{Alignment: layout.End}.Layout(gtx,
-				layout.Rigid(func(gtx C) D {
-					return a.tabChip(gtx, &a.connTabBtns[0], browser, a.connTab == connTabBrowser)
-				}),
-				layout.Rigid(func(gtx C) D {
-					if !embeddedAvailable {
-						return D{} // no server to host in the browser build
-					}
-					return hSpacer(4)(gtx)
-				}),
-				layout.Rigid(func(gtx C) D {
-					if !embeddedAvailable {
-						return D{}
-					}
+			kids := []layout.FlexChild{layout.Rigid(func(gtx C) D {
+				return a.tabChip(gtx, &a.connTabBtns[0], browser, a.connTab == connTabBrowser)
+			})}
+			if embeddedAvailable {
+				kids = append(kids, layout.Rigid(hSpacer(4)), layout.Rigid(func(gtx C) D {
 					return a.tabChip(gtx, &a.connTabBtns[1], lan, a.connTab == connTabLAN)
-				}),
-			)
+				}))
+			}
+			return layout.Flex{Alignment: layout.End}.Layout(gtx, kids...)
 		}),
 		layout.Rigid(func(gtx C) D {
 			return widget.Border{Color: colAccent, Width: unit.Dp(2)}.Layout(gtx, func(gtx C) D {
 				return background(gtx, colPanel, func(gtx C) D {
-					// Exact height whichever tab is up (see connPanelH).
 					gtx.Constraints = layout.Exact(image.Pt(gtx.Constraints.Max.X, gtx.Dp(connPanelH)))
 					return layout.UniformInset(unit.Dp(10)).Layout(gtx, func(gtx C) D {
 						if a.connTab == connTabLAN {
@@ -1217,10 +956,8 @@ func (a *App) connPage(gtx C) D {
 	)
 }
 
-// tabChip is one tab: a pixel-face label on a chunky chip — accent-filled
-// while active, panel-colored with a muted label otherwise — sitting on the
-// panel's top border like a file-folder tab. The connection page's two tabs
-// and the lobby's (lobbyPanel) are the same chip.
+// tabChip is one tab, sitting on its panel's top border. The lobby's tabs use
+// it too.
 func (a *App) tabChip(gtx C, btn *widget.Clickable, label string, active bool) D {
 	bg, fg, border := colPanel, colMuted, colBorder
 	if active {
@@ -1236,24 +973,14 @@ func (a *App) tabChip(gtx C, btn *widget.Clickable, label string, active bool) D
 	})
 }
 
-// browserTab is the NATS server browser: the collapsible tree of servers in a
-// list filling the panel, the SELECTED line naming the row Play will use, and
-// that server's probe state on the line under it.
+// browserTab is the server list, the selected server and its probe state.
 func (a *App) browserTab(gtx C) D {
 	a.mu.Lock()
-	probes := make(map[string]probeResult, len(a.connProbes))
-	for k, v := range a.connProbes {
-		probes[k] = v
-	}
-	probing := make(map[string]bool, len(a.connProbing))
-	for k := range a.connProbing {
-		probing[k] = true
-	}
+	probes, probing := maps.Clone(a.connProbes), maps.Clone(a.connProbing)
 	a.mu.Unlock()
 
 	rows := []layout.Widget{a.refreshAllRow(a.roundRunning())}
 	for _, sec := range a.connSections() {
-		sec := sec
 		rows = append(rows, a.sectionRow(sec))
 		if a.connSecClosed[sec.title] {
 			continue
@@ -1262,25 +989,27 @@ func (a *App) browserTab(gtx C) D {
 			rows = append(rows, a.hintRow(sec.hint))
 		}
 		for _, e := range sec.entries {
-			e := e
 			rows = append(rows, a.entryRow(e, probes, probing))
 		}
 		if sec.addRow {
 			if n := a.outdatedCount(); n > 0 {
-				rows = append(rows, a.cleanupRow(n))
+				txt := fmt.Sprintf("Remove %d outdated servers", n)
+				if n == 1 {
+					txt = "Remove 1 outdated server"
+				}
+				rows = append(rows, a.actionRow(&a.connCleanupBtn, txt, colWarn, 6))
 			}
 			if a.connAddOpen {
 				if a.connAddScroll {
-					// Just opened: bring the form into view (it may sit
-					// below the list's visible window).
+					// The form just opened, perhaps below the visible window.
 					a.connBrowserLst.ScrollTo(len(rows))
 					a.connAddScroll = false
 				}
 				rows = append(rows, a.addForm)
 			} else {
-				rows = append(rows, a.addRow)
+				rows = append(rows, a.actionRow(&a.connAddRowBtn, "+ Add a NATS URL…", colNATSGreen, 6))
 			}
-			rows = append(rows, a.resetRow)
+			rows = append(rows, a.actionRow(&a.connResetRowBtn, "Reset favorites…", colMuted, 8))
 		}
 	}
 
@@ -1302,11 +1031,8 @@ func (a *App) browserTab(gtx C) D {
 	)
 }
 
-// connSelectedLine names the browser row Play will connect through — a
-// SELECTED chip in the accent, then the entry's name and URL (selectionCaption)
-// — so the choice stays in view even when its row is scrolled out of the list
-// or its section is collapsed. With nothing selected it says so, in the
-// warning color, since Play would only error.
+// connSelectedLine names the server Play will use, as its row may be scrolled
+// out of view or its section collapsed.
 func (a *App) connSelectedLine(gtx C) D {
 	tag, tagBg, label, labelCol, detail := "SELECTED", colAccent, "", colAccent, ""
 	if e, ok := a.connEntry(a.connSel); ok {
@@ -1327,8 +1053,6 @@ func (a *App) connSelectedLine(gtx C) D {
 			if detail == "" {
 				return D{}
 			}
-			// One line: a long URL ends in an ellipsis rather than wrapping
-			// under the chip.
 			l := material.Body2(a.th, " · "+detail)
 			l.Color = colMuted
 			l.MaxLines = 1
@@ -1337,10 +1061,7 @@ func (a *App) connSelectedLine(gtx C) D {
 	)
 }
 
-// selectionCaption words a browser entry for the SELECTED line: a favorite's
-// name and URL, and likewise a server a join link named; a context as
-// "context <name>" (without the row's nats-CLI marker) and its URL when
-// known; an unnamed --server row as its URL, attributed to the flag.
+// selectionCaption words e for the SELECTED line.
 func selectionCaption(e connEntry) (label, detail string) {
 	switch {
 	case e.ctx != "":
@@ -1351,8 +1072,6 @@ func selectionCaption(e connEntry) (label, detail string) {
 	return e.label, e.detail
 }
 
-// sectionRow is a collapsible section header: ▼/▶ plus the title in the
-// pixel face, full width, on a panel stripe.
 func (a *App) sectionRow(sec connSection) layout.Widget {
 	return func(gtx C) D {
 		arrow := "▼ "
@@ -1366,10 +1085,7 @@ func (a *App) sectionRow(sec connSection) layout.Widget {
 					return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 						layout.Rigid(a.body(arrow, colAccent)),
 						layout.Rigid(a.pixel(unit.Sp(9), sec.title, colAccent).Layout),
-						layout.Rigid(func(gtx C) D {
-							n := fmt.Sprintf("  (%d)", len(sec.entries))
-							return a.pixel(unit.Sp(8), n, colMuted).Layout(gtx)
-						}),
+						layout.Rigid(a.pixel(unit.Sp(8), fmt.Sprintf("  (%d)", len(sec.entries)), colMuted).Layout),
 					)
 				})
 			})
@@ -1377,14 +1093,8 @@ func (a *App) sectionRow(sec connSection) layout.Widget {
 	}
 }
 
-// entryRow is one selectable server. The selected row is a solid accent band
-// across the list with dark type — the same "this one is active" treatment as
-// the tab chips, unmistakable next to the plain rows. Every row shows its
-// label over the URL in a second line, the last probe's inline summary on the
-// right (on the selected row in a dark pill, so the green/red keeps reading
-// against the accent), and — for favorites — a ✕ to delete. Clicking a row
-// probes it, the selected one included, so no row needs a refresh chip of
-// its own.
+// entryRow is one server: its name over its URL, the last probe's readout, and
+// a delete button for favorites.
 func (a *App) entryRow(e connEntry, probes map[string]probeResult, probing map[string]bool) layout.Widget {
 	return func(gtx C) D {
 		selected := e.key == a.connSel
@@ -1393,11 +1103,9 @@ func (a *App) entryRow(e connEntry, probes map[string]probeResult, probing map[s
 			bg, labelCol, detailCol, delCol = colAccent, colBg, withAlpha(colBg, 0.7), colBg
 		}
 		if !e.dialable {
-			// Out of this build's reach: greyed out, and not a button at all
-			// (no hover, no click) — only its ✕ still works.
+			// Not a button at all: only its ✕ works.
 			labelCol, detailCol = colMuted, withAlpha(colMuted, 0.6)
 		}
-		// The row body is a button only when the row can be picked.
 		rowButton := func(gtx C, w layout.Widget) D {
 			if !e.dialable {
 				return w(gtx)
@@ -1418,9 +1126,6 @@ func (a *App) entryRow(e connEntry, probes map[string]probeResult, probing map[s
 										if e.detail == "" {
 											return D{}
 										}
-										// One line: a URL longer than the row
-										// ends in an ellipsis rather than
-										// growing the row a second line.
 										l := material.Caption(a.th, e.detail)
 										l.Color, l.MaxLines = detailCol, 1
 										return l.Layout(gtx)
@@ -1432,10 +1137,8 @@ func (a *App) entryRow(e connEntry, probes map[string]probeResult, probing map[s
 								txt, col = undialableHint, withAlpha(colMuted, 0.8)
 							}
 							if e.outdated {
-								// Why it is (probably) OFFLINE, and what the
-								// cleanup row below the list is about — worth
-								// more than its ping, even when it still has
-								// one.
+								// Explains why it is probably OFFLINE and what
+								// the cleanup row is about.
 								txt, col = outdatedHint, colWarn
 							}
 							if txt == "" {
@@ -1450,13 +1153,10 @@ func (a *App) entryRow(e connEntry, probes map[string]probeResult, probing map[s
 									return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(5), Right: unit.Dp(5)}.Layout(gtx, lbl)
 								})
 							}
-							// The readout gives way before the NAME does. It
-							// is a pixel-face line — "21 ms · 2 players · 3
-							// agents" is 200 dp of it — and as a rigid child
-							// beside a flexed name it took the row's width
-							// first, leaving "Jetris EU central" to come out
-							// one letter per line down the list. Beside the
-							// name where both fit, under it where they do not.
+							// The readout goes under the name where both do not
+							// fit on one line. Beside a flexed name it would
+							// take its width first and leave the name one
+							// letter per line.
 							if a.bodyWidth(gtx, e.label)+gtx.Dp(16)+a.pixelWidth(gtx, unit.Sp(8), txt) <= gtx.Constraints.Max.X {
 								return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 									layout.Flexed(1, nameCol),
@@ -1488,10 +1188,7 @@ func (a *App) entryRow(e connEntry, probes map[string]probeResult, probing map[s
 	}
 }
 
-// refreshAllRow heads the browser list: "↻ Refresh all servers" probes every
-// row this build can dial in one round (refreshAll). While the round is out —
-// the page-opening one included — it reads as refreshing, in muted type, and
-// is not a button at all.
+// refreshAllRow heads the list, and is not a button while a round is running.
 func (a *App) refreshAllRow(busy bool) layout.Widget {
 	return func(gtx C) D {
 		txt, col := "Refresh all servers", colNATSGreen
@@ -1515,72 +1212,28 @@ func (a *App) refreshAllRow(busy bool) layout.Widget {
 	}
 }
 
-// hintRow is a section's muted placeholder when it has no entries.
 func (a *App) hintRow(txt string) layout.Widget {
 	return func(gtx C) D {
 		return layout.Inset{Top: unit.Dp(5), Bottom: unit.Dp(5), Left: unit.Dp(28), Right: unit.Dp(8)}.Layout(gtx, a.body(txt, colMuted))
 	}
 }
 
-// addRow is the FAVORITES section's trailing "+ Add a NATS URL…" action.
-func (a *App) addRow(gtx C) D {
-	return material.Clickable(gtx, &a.connAddRowBtn, func(gtx C) D {
-		gtx.Constraints.Min.X = gtx.Constraints.Max.X
-		return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(28), Right: unit.Dp(8)}.Layout(gtx,
-			a.body("+ Add a NATS URL…", colNATSGreen))
-	})
-}
-
-// cleanupRow is the FAVORITES section's "Remove <n> outdated server(s)" row,
-// listed right under the favorites — and only while some are outdated
-// (prefs.Outdated, their readout the same warning color). One click removes
-// them (removeOutdatedFavorites): no dialog, since the rows it takes are the
-// tagged ones and nothing of the player's own.
-func (a *App) cleanupRow(n int) layout.Widget {
-	txt := fmt.Sprintf("Remove %d outdated servers", n)
-	if n == 1 {
-		txt = "Remove 1 outdated server"
-	}
+// actionRow is a line of the list that acts when clicked.
+func (a *App) actionRow(btn *widget.Clickable, txt string, col colorN, bottom unit.Dp) layout.Widget {
 	return func(gtx C) D {
-		return material.Clickable(gtx, &a.connCleanupBtn, func(gtx C) D {
+		return material.Clickable(gtx, btn, func(gtx C) D {
 			gtx.Constraints.Min.X = gtx.Constraints.Max.X
-			return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(28), Right: unit.Dp(8)}.Layout(gtx,
-				a.body(txt, colWarn))
+			return layout.Inset{Top: unit.Dp(6), Bottom: bottom, Left: unit.Dp(28), Right: unit.Dp(8)}.Layout(gtx, a.body(txt, col))
 		})
 	}
 }
 
-// resetRow is the FAVORITES section's last row, "Reset favorites…": it only
-// opens the confirmation (confirmResetOverlay), so it is kept quiet — muted
-// type, the ellipsis promising the dialog.
-func (a *App) resetRow(gtx C) D {
-	return material.Clickable(gtx, &a.connResetRowBtn, func(gtx C) D {
-		gtx.Constraints.Min.X = gtx.Constraints.Max.X
-		return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(8), Left: unit.Dp(28), Right: unit.Dp(8)}.Layout(gtx,
-			a.body("Reset favorites…", colMuted))
-	})
-}
-
-// addForm is the expanded add-favorite form: label + URL editors and
-// Add / Cancel, indented under the favorites.
 func (a *App) addForm(gtx C) D {
 	return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(8), Left: unit.Dp(28), Right: unit.Dp(10)}.Layout(gtx, func(gtx C) D {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-			layout.Rigid(func(gtx C) D {
-				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-					layout.Rigid(a.body("Label:", colMuted)),
-					layout.Rigid(hSpacer(6)),
-					layout.Flexed(1, func(gtx C) D { return a.editorBox(gtx, &a.connAddLabelEd, "optional") }),
-				)
-			}),
+			layout.Rigid(a.labeledEditor("Label:", colMuted, &a.connAddLabelEd, "optional")),
 			layout.Rigid(spacer(6)),
-			layout.Rigid(func(gtx C) D {
-				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-					layout.Rigid(a.body("URL:", colMuted)),
-					layout.Rigid(hSpacer(6)),
-					layout.Flexed(1, func(gtx C) D { return a.editorBox(gtx, &a.connAddURLEd, addURLHint) }),
-				)
-			}),
+			layout.Rigid(a.labeledEditor("URL:", colMuted, &a.connAddURLEd, addURLHint)),
 			layout.Rigid(spacer(8)),
 			layout.Rigid(func(gtx C) D {
 				return layout.Flex{}.Layout(gtx,
@@ -1593,10 +1246,8 @@ func (a *App) addForm(gtx C) D {
 	})
 }
 
-// probeSummary is a row's inline probe readout: "refreshing…" while
-// probing, the ping and head counts once it succeeded ("12 ms · 3 players ·
-// 1 agent"), OFFLINE if it failed (the detail row under the list carries the
-// error).
+// probeSummary is a row's inline readout, such as "12 ms · 3 players · 1
+// agent".
 func probeSummary(p probeResult, probing bool) (string, colorN) {
 	switch {
 	case probing:
@@ -1613,8 +1264,8 @@ func probeSummary(p probeResult, probing bool) (string, colorN) {
 	return formatRTT(p.rtt) + " · " + online, colGo
 }
 
-// headCount words a lobby's players and agents, apart: "3 players · 1
-// agent", "1 player", "0 players · 2 agents", "nobody" when it is empty.
+// headCount words a lobby's population: "3 players · 1 agent", "1 player",
+// "nobody".
 func headCount(players, agents int) string {
 	if players+agents == 0 {
 		return "nobody"
@@ -1631,7 +1282,6 @@ func headCount(players, agents int) string {
 	return plural(players, "player") + " · " + plural(agents, "agent")
 }
 
-// playersText words a probe's lobby head count for the detail line.
 func playersText(players, agents int, lobby bool) string {
 	if !lobby {
 		return "no lobby yet"
@@ -1639,49 +1289,27 @@ func playersText(players, agents int, lobby bool) string {
 	return headCount(players, agents) + " online"
 }
 
-// lanTab is LAN mode: what it does, the IP editor and the three port editors,
-// the shareable URLs, and the Check embedded server row.
 func (a *App) lanTab(gtx C) D {
 	portBox := func(ed *widget.Editor, def int) layout.Widget {
-		return func(gtx C) D {
-			gtx.Constraints.Max.X = gtx.Dp(64)
-			gtx.Constraints.Min.X = gtx.Constraints.Max.X
-			return a.editorBox(gtx, ed, strconv.Itoa(def))
-		}
+		return a.fixedEditor(64, ed, strconv.Itoa(def))
+	}
+	a.mu.Lock()
+	probing := a.connProbing[probeKeyLAN]
+	a.mu.Unlock()
+	checkLabel := "Check embedded server"
+	if probing {
+		checkLabel = "Checking…"
 	}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(a.body("Host a game on your own network: Jetris runs a JetStream-enabled NATS server inside this window, serves the browser version to the phones on it, and plays on it.", colMuted)),
 		layout.Rigid(spacer(8)),
-		layout.Rigid(func(gtx C) D {
-			// What the server is called: the lobby bar's "<you> @ <name>", and
-			// the name the join page — and so every guest's lobby bar —
-			// gives it.
-			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-				layout.Rigid(a.body("Name:", colFg)),
-				layout.Rigid(hSpacer(6)),
-				layout.Flexed(1, func(gtx C) D {
-					return a.editorBox(gtx, &a.connNameEd, config.DefaultEmbeddedName)
-				}),
-			)
-		}),
+		layout.Rigid(a.labeledEditor("Name:", colFg, &a.connNameEd, config.DefaultEmbeddedName)),
+		layout.Rigid(spacer(6)),
+		// Editable, as the detected IP may not be the one friends can reach on a
+		// multi-homed or VPN'd machine.
+		layout.Rigid(a.labeledEditor("IP:", colFg, &a.connHostEd, a.lanIP)),
 		layout.Rigid(spacer(6)),
 		layout.Rigid(func(gtx C) D {
-			// Editable: the IP is only auto-DETECTED, and on a multi-homed or
-			// VPN'd machine the detected one may not be the address friends
-			// can reach.
-			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-				layout.Rigid(a.body("IP:", colFg)),
-				layout.Rigid(hSpacer(6)),
-				layout.Flexed(1, func(gtx C) D {
-					return a.editorBox(gtx, &a.connHostEd, a.lanIP)
-				}),
-			)
-		}),
-		layout.Rigid(spacer(6)),
-		layout.Rigid(func(gtx C) D {
-			// The three listeners' ports: plain NATS for desktop builds and
-			// agents, WebSocket for the browser build, HTTP for the page the
-			// browser build is served from. Check tries all three.
 			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
 				layout.Rigid(a.body("Ports — NATS:", colFg)),
 				layout.Rigid(hSpacer(6)),
@@ -1697,52 +1325,29 @@ func (a *App) lanTab(gtx C) D {
 			)
 		}),
 		layout.Rigid(spacer(6)),
-		layout.Rigid(func(gtx C) D {
-			// The URLs other players use — built from the fields above — so
-			// the host can share them before even hitting Play: the page for
-			// the phones (the lobby shows it as a QR code as well), the NATS
-			// address for desktop builds and agents; plus where the server
-			// keeps its data.
-			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-				layout.Rigid(func(gtx C) D {
-					return layout.Flex{Alignment: layout.Baseline}.Layout(gtx,
-						layout.Rigid(a.body("Browsers open ", colMuted)),
-						layout.Rigid(a.body("https://"+a.pickerHTTPAddr(), colNATSGreen)),
-					)
-				}),
-				layout.Rigid(func(gtx C) D {
-					return layout.Flex{Alignment: layout.Baseline}.Layout(gtx,
-						layout.Rigid(a.body("Desktop builds and agents dial ", colMuted)),
-						layout.Rigid(a.body("nats://"+a.pickerAddr(), colNATSGreen)),
-					)
-				}),
-				layout.Rigid(a.body("The lobby shows the page as a QR code to scan · data in ./"+config.EmbeddedStoreDir, colMuted)),
-			)
-		}),
+		layout.Rigid(a.urlLine("Browsers open ", "https://"+a.pickerHTTPAddr(), colNATSGreen)),
+		layout.Rigid(a.urlLine("Desktop builds and agents dial ", "nats://"+a.pickerAddr(), colNATSGreen)),
+		layout.Rigid(a.body("The lobby shows the page as a QR code to scan · data in ./"+config.EmbeddedStoreDir, colMuted)),
 		layout.Flexed(1, func(gtx C) D { return D{Size: gtx.Constraints.Min} }),
-		layout.Rigid(func(gtx C) D {
-			a.mu.Lock()
-			probing := a.connProbing[probeKeyLAN]
-			a.mu.Unlock()
-			label := "Check embedded server"
-			if probing {
-				label = "Checking…"
-			}
-			// Nested row so the button keeps its content width instead of
-			// stretching to the panel like Play does.
-			return layout.Flex{}.Layout(gtx,
-				layout.Rigid(func(gtx C) D { return a.secondaryButton(gtx, &a.connCheckBtn, label) }),
-			)
-		}),
+		// The row keeps the button at its content width.
+		layout.Rigid(hRow(0, func(gtx C) D { return a.secondaryButton(gtx, &a.connCheckBtn, checkLabel) })),
 		layout.Rigid(spacer(6)),
 		layout.Rigid(func(gtx C) D { return a.connStatusLine(gtx, probeKeyLAN) }),
 	)
 }
 
-// connStatusLine is the probe state for key, on the panel's full width:
-// "Connecting…" while that key is being probed, then "✓ <server> · Core NATS
-// ping <rtt> · <n> players online" in green or "✗ <error>" in red — or a muted
-// hint when key was never probed.
+// urlLine is a URL after its muted label.
+func (a *App) urlLine(label, url string, col colorN) layout.Widget {
+	return func(gtx C) D {
+		return layout.Flex{Alignment: layout.Baseline}.Layout(gtx,
+			layout.Rigid(a.body(label, colMuted)),
+			layout.Rigid(a.body(url, col)),
+		)
+	}
+}
+
+// connStatusLine is key's probe state: running, the result, or a hint when it
+// was never probed.
 func (a *App) connStatusLine(gtx C, key string) D {
 	a.mu.Lock()
 	res, has := a.connProbes[key]
@@ -1751,7 +1356,7 @@ func (a *App) connStatusLine(gtx C, key string) D {
 
 	msg, col := "", colMuted
 	switch {
-	case probing && key != "":
+	case probing:
 		msg = "Connecting and measuring the core NATS ping…"
 	case has:
 		msg, col = res.msg, colErr
@@ -1763,12 +1368,29 @@ func (a *App) connStatusLine(gtx C, key string) D {
 	default:
 		msg = "Click a server (or Refresh all servers) to measure the core NATS ping and count who's in its lobby."
 	}
-	l := material.Body2(a.th, msg)
-	l.Color = col
-	return l.Layout(gtx)
+	return a.body(msg, col)(gtx)
 }
 
-// editorBox draws a bordered, padded box around a single-line editor.
+// labeledEditor is an editor across the row, after its label.
+func (a *App) labeledEditor(label string, col colorN, ed *widget.Editor, hint string) layout.Widget {
+	return func(gtx C) D {
+		return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(a.body(label, col)),
+			layout.Rigid(hSpacer(6)),
+			layout.Flexed(1, func(gtx C) D { return a.editorBox(gtx, ed, hint) }),
+		)
+	}
+}
+
+// fixedEditor is an editor w wide.
+func (a *App) fixedEditor(w unit.Dp, ed *widget.Editor, hint string) layout.Widget {
+	return func(gtx C) D {
+		gtx.Constraints.Max.X = gtx.Dp(w)
+		gtx.Constraints.Min.X = gtx.Constraints.Max.X
+		return a.editorBox(gtx, ed, hint)
+	}
+}
+
 func (a *App) editorBox(gtx C, ed *widget.Editor, hint string) D {
 	return widget.Border{Color: colBorder, Width: unit.Dp(2)}.Layout(gtx, func(gtx C) D {
 		return background(gtx, colPanel, func(gtx C) D {
@@ -1782,15 +1404,14 @@ func (a *App) editorBox(gtx C, ed *widget.Editor, hint string) D {
 	})
 }
 
-// spacer returns a rigid vertical spacer widget of n dp.
+// spacer is a vertical gap of n dp.
 func spacer(n int) layout.Widget {
 	return func(gtx C) D {
 		return layout.Spacer{Height: unit.Dp(n)}.Layout(gtx)
 	}
 }
 
-// hSpacer returns a rigid horizontal spacer widget of n dp (spacer is
-// height-only and adds NO width inside a horizontal flex).
+// hSpacer is a horizontal gap of n dp.
 func hSpacer(n int) layout.Widget {
 	return func(gtx C) D {
 		return layout.Spacer{Width: unit.Dp(n)}.Layout(gtx)

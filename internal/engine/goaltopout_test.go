@@ -10,49 +10,24 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"jetris/internal/config"
 	"jetris/internal/game"
 	natspkg "jetris/internal/nats"
-	"jetris/internal/testutil"
 )
 
-// A crew's top-out before its line goal is a loss, and a top-out ends the
-// game for everyone — whichever engine publishes the finish. Both were seen
-// missing in an open 6-seat co-op game with a 100-line goal on jetris-eu
-// (2026-09-09): the game-over screen crowned the whole crew, and the game
-// went on being listed and joinable for four more hours.
+// A crew's top-out before its line goal is a loss, and ends the game for everyone whichever
+// engine publishes the finish.
 
-// startCoopGame brings up an in-progress cooperative game of the given seat
-// count, line goal and scoring on a private server.
+// startCoopGame starts a cooperative game with a line goal.
 func startCoopGame(t *testing.T, seats, goal int, scoring config.Scoring) (jetstream.JetStream, string) {
 	t.Helper()
-	url, _ := testutil.StartServer(t)
-	nc, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
 	gameID := "goal-topout-game"
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
-		t.Fatal(err)
-	}
-	meta := config.GameMeta{
-		GameID: gameID, Mode: config.ModeCooperative, PlayerCount: seats, ExtraColumns: 4,
-		LineGoal: goal, Scoring: scoring, Seed: 42, Status: config.GameStatusInProgress,
-		CreatorID: "p0", CreatedAt: time.Now(), StartedAt: time.Now(),
-	}
-	data, _ := json.Marshal(meta)
-	if err := natspkg.PublishMeta(ctx, js, gameID, data, 0); err != nil {
-		t.Fatal(err)
-	}
+	js := newGame(t, gameID, config.GameMeta{
+		Mode: config.ModeCooperative, PlayerCount: seats, ExtraColumns: 4,
+		LineGoal: goal, Scoring: scoring, Seed: 42,
+	})
 	return js, gameID
 }
 
@@ -70,33 +45,23 @@ func waitMetaStatus(t *testing.T, js jetstream.JetStream, gameID string, want co
 	waitUntil(t, timeout, func() bool { return metaStatus(t, js, gameID) == want }, "meta status "+string(want))
 }
 
-// startPlayer starts one seated engine of the game and waits for its first
-// piece, so it is playing when the test acts.
+// startPlayer starts a seated engine and waits for its first piece.
 func startPlayer(t *testing.T, js jetstream.JetStream, gameID, id string, seat int, roster []Seat) *Engine {
 	t.Helper()
-	e := New(js, gameID, id, "", config.ModeCooperative, ModePlayer, seat, 0, 0)
-	if err := e.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(e.Stop)
+	e := start(t, New(js, gameID, id, "", config.ModeCooperative, ModePlayer, seat, 0, 0))
 	e.SetRoster(roster)
 	waitUntil(t, 5*time.Second, func() bool { return e.Playfield().ActivePieceForPlayer(seat) != nil }, id+"'s first piece")
 	return e
 }
 
-// The crew tops out at 0 of 100 lines: the topper's engine, a seated peer's
-// and a spectator's all decide the game — lost, nobody a winner, the goal not
-// reached — and the meta reaches finished.
+// The topper, a peer and a spectator all call it lost, with no winner, and the meta is
+// finished.
 func TestCoopGoalTopOutIsALoss(t *testing.T) {
 	js, gameID := startCoopGame(t, 4, 100, config.ScoringShared)
 	roster := []Seat{{PlayerID: "p0"}, {PlayerID: "p1", Seat: 1}, {PlayerID: "p2", Seat: 2}, {PlayerID: "p3", Seat: 3}}
 	a := startPlayer(t, js, gameID, "p0", 0, roster)
 	b := startPlayer(t, js, gameID, "p1", 1, roster)
-	s := New(js, gameID, "watcher", "", config.ModeCooperative, ModeSpectator, 0, 0, 0)
-	if err := s.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(s.Stop)
+	s := start(t, New(js, gameID, "watcher", "", config.ModeCooperative, ModeSpectator, 0, 0, 0))
 	s.SetRoster(roster)
 
 	a.handleTopOut(context.Background(), false)
@@ -119,10 +84,7 @@ func TestCoopGoalTopOutIsALoss(t *testing.T) {
 	waitMetaStatus(t, js, gameID, config.GameStatusFinished, 5*time.Second)
 }
 
-// A peer's top-out reaches a seated engine whose topper never finished the
-// game (its connection went with it): the peer moves the meta to finished
-// itself and its archive hook fires — on the crew's shared board and on one
-// scored per seat alike.
+// The topper is gone before finishing the game: a peer finishes it, and archives it.
 func TestCoopTopOutPeerFinishesTheGame(t *testing.T) {
 	for _, scoring := range []config.Scoring{config.ScoringShared, config.ScoringIndividual} {
 		t.Run(string("scoring="+scoring), func(t *testing.T) {
@@ -145,9 +107,7 @@ func TestCoopTopOutPeerFinishesTheGame(t *testing.T) {
 	}
 }
 
-// flakyJS fronts a JetStream handle and drops the next N event/meta
-// publishes and the next N stream lookups — a connection blip at the moment
-// of the top-out.
+// flakyJS drops the next N event and meta publishes, and the next N stream lookups.
 type flakyJS struct {
 	jetstream.JetStream
 	dropPublishes atomic.Int32
@@ -168,8 +128,6 @@ func (f *flakyJS) Stream(ctx context.Context, name string) (jetstream.Stream, er
 	return f.JetStream.Stream(ctx, name)
 }
 
-// The topper's game_over and finish ride out a blip: the first attempts
-// fail, and the announcement and the finish still land.
 func TestCoopTopOutFinishSurvivesTransientErrors(t *testing.T) {
 	js, gameID := startCoopGame(t, 2, 100, config.ScoringShared)
 	flaky := &flakyJS{JetStream: js}
@@ -191,10 +149,22 @@ func TestCoopTopOutFinishSurvivesTransientErrors(t *testing.T) {
 	waitMetaStatus(t, js, gameID, config.GameStatusFinished, 10*time.Second)
 }
 
-// blockSpawnDescent stacks the shared board up to the visible top — the two
-// rows under the headroom, every column but the last, so no row completes —
-// so a piece spawning in the headroom cannot fall: it locks where it
-// spawned and leaves the spawn cells taken for the piece after it.
+// A teams player's game_over rides out a blip too: no engine can end the game
+// without it.
+func TestTeamTopOutSurvivesTransientErrors(t *testing.T) {
+	gameID := "team-topout-blip-game"
+	js := newGame(t, gameID, config.GameMeta{Mode: config.ModeTeams, PlayerCount: 2, TeamSize: 1, Seed: 42})
+	flaky := &flakyJS{JetStream: js}
+	a := start(t, New(flaky, gameID, "p0", "", config.ModeTeams, ModePlayer, 0, 0, 0))
+	b := start(t, New(js, gameID, "p1", "", config.ModeTeams, ModePlayer, 1, 1, 0))
+	waitUntil(t, 5*time.Second, a.HasActivePiece, "p0's first piece")
+	flaky.dropPublishes.Store(1)
+	a.handleTopOut(context.Background(), false)
+	waitUntil(t, 5*time.Second, func() bool { won, over := b.GameOutcome(); return won && over }, "p1 to win")
+}
+
+// blockSpawnDescent stacks the board to the visible top but for the last column, so a piece
+// locks where it spawned and leaves the spawn cells taken.
 func blockSpawnDescent(t *testing.T, js jetstream.JetStream, gameID string, seats int) {
 	t.Helper()
 	width := config.SharedBoardWidth(seats, 4)
@@ -207,15 +177,8 @@ func blockSpawnDescent(t *testing.T, js jetstream.JetStream, gameID string, seat
 	}
 }
 
-// The crew's last piece locks where it spawned, and the spawn that follows
-// finds its cells taken: that top-out is called from the spawn, under the
-// engine's lock, and must decide and finish the game like any other. Seen
-// on jetris-eu (2026-09-11, game ebc93724, a 2-seat crew with a 40-line
-// goal): the stack reached the headroom, each player's last piece locked at
-// its spawn cells, and neither engine published a game_over or the finish —
-// each had deadlocked taking its own lock a second time, and the game
-// stayed listed in progress until it was abandoned. A one-seat crew (the
-// journal's lock-in) takes the same path.
+// A top-out called from the spawn, under e.mu, decides and finishes the game like any other:
+// it once deadlocked on the lock.
 func TestCoopGoalTopOutAtSpawnFinishesTheGame(t *testing.T) {
 	for _, seats := range []int{1, 2} {
 		t.Run("seats="+strconv.Itoa(seats), func(t *testing.T) {
@@ -229,7 +192,7 @@ func TestCoopGoalTopOutAtSpawnFinishesTheGame(t *testing.T) {
 			var finished atomic.Int32
 			a.OnGameFinished = func() { finished.Add(1) }
 
-			a.HardDrop() // nowhere to fall: the piece locks at its spawn cells
+			a.HardDrop() // locks at its spawn cells
 
 			waitMetaStatus(t, js, gameID, config.GameStatusFinished, 10*time.Second)
 			stream, err := js.Stream(context.Background(), config.GameStream(gameID))
@@ -247,7 +210,7 @@ func TestCoopGoalTopOutAtSpawnFinishesTheGame(t *testing.T) {
 				t.Fatalf("GameOutcome() = won %v over %v, want a loss", won, over)
 			}
 			waitUntil(t, 5*time.Second, func() bool { return finished.Load() == 1 }, "the topper's archive hook")
-			// A deadlocked engine never answers for its board again.
+			// A deadlocked engine never answers.
 			if a.Playfield() == nil {
 				t.Fatal("Playfield() = nil")
 			}

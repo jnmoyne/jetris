@@ -13,17 +13,14 @@ import (
 	"gioui.org/unit"
 )
 
-// msgSectionFrame lays out the NATS message section through a real Gio input
-// router (so the divider's drag gesture sees genuinely routed pointer events)
-// and returns the height the message strip settled on.
+// msgSectionFrame lays the NATS message section out through a real input router,
+// for the divider's drag, and returns the strip's height.
 func msgSectionFrame(a *App, r *input.Router, h int, queue ...pointer.Event) int {
 	var ops op.Ops
 	gtx := layout.Context{
-		Ops:    &ops,
-		Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1},
-		Source: r.Source(),
-		// A Rigid child of the game screen's Flex: free to be as short as it
-		// likes, bounded by what the board and chat leave over.
+		Ops:         &ops,
+		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		Source:      r.Source(),
 		Constraints: layout.Constraints{Max: image.Pt(900, h)},
 	}
 	dims := a.natsMsgSection(gtx)
@@ -34,10 +31,6 @@ func msgSectionFrame(a *App, r *input.Router, h int, queue ...pointer.Event) int
 	return dims.Size.Y - gtx.Dp(unit.Dp(msgDividerH))
 }
 
-// TestMsgPanelDividerDrag proves the divider resizes the message strip: it
-// starts at the window-reactive default, dragging up makes it taller by the
-// dragged distance, and dragging far down stops at the floor instead of
-// collapsing.
 func TestMsgPanelDividerDrag(t *testing.T) {
 	a := newTestApp()
 	var r input.Router
@@ -61,30 +54,26 @@ func TestMsgPanelDividerDrag(t *testing.T) {
 		}
 	}
 
-	// Default: the reactive height (20% of the window, floored at msgPanelHeight).
+	// By default 20% of the window, at least msgPanelHeight.
 	base := msgSectionFrame(a, &r, winH, press(6))
 	if want := max(msgPanelHeight, winH*20/100); base != want {
 		t.Fatalf("default strip height = %d, want %d", base, want)
 	}
 
-	// Grab the divider at y=6 and pull it 100px up: the strip grows by 100.
+	// Grabbed at y=6 and pulled 100px up.
 	msgSectionFrame(a, &r, winH, drag(-94))
 	if got := msgSectionFrame(a, &r, winH); got != base+100 {
 		t.Errorf("after dragging up 100px: strip height = %d, want %d", got, base+100)
 	}
 
-	// Pull it far past the bottom of the window: it stops at the floor.
 	msgSectionFrame(a, &r, winH, drag(2000), release(2000))
 	if got := msgSectionFrame(a, &r, winH); got != msgPanelMinH {
 		t.Errorf("after dragging down past the window: strip height = %d, want the %d floor", got, msgPanelMinH)
 	}
 }
 
-// TestMsgGroupOrdinals checks the transaction grouping behind the row tints:
-// every message of one atomic batch shares an ordinal (even when another
-// consumer's message interleaves), successive batches get successive ordinals
-// so neighbours never share a color, and un-batched publishes never join a
-// transaction.
+// The rows of one atomic batch share an ordinal, and so a tint, that its
+// neighbours do not have.
 func TestMsgGroupOrdinals(t *testing.T) {
 	a := newTestApp()
 	a.msgShow = true
@@ -93,7 +82,7 @@ func TestMsgGroupOrdinals(t *testing.T) {
 	}
 	rec("batch-A")
 	rec("batch-A")
-	rec("") // a meta publish interleaving between two cells of the same batch
+	rec("") // a publish of its own between two cells of the batch
 	rec("batch-A")
 	rec("batch-B")
 
@@ -117,7 +106,6 @@ func TestMsgGroupOrdinals(t *testing.T) {
 		t.Errorf("batch-A and batch-B both tint with palette slot %d", c0)
 	}
 
-	// The id itself is kept, so the row that opens a batch can name it.
 	if a.msgLog[0].batch != "batch-A" {
 		t.Errorf("row 0 kept batch id %q, want %q", a.msgLog[0].batch, "batch-A")
 	}
@@ -129,11 +117,23 @@ func TestMsgGroupOrdinals(t *testing.T) {
 			"ab", got, len(got), msgBatchIDLen)
 	}
 
-	// The id → ordinal map stays bounded as batches scroll by.
 	for i := 0; i < msgGroupCap*2; i++ {
 		rec(string(rune('a'+i%26)) + string(rune('a'+i/26)))
 	}
 	if len(a.msgGroupOf) > msgGroupCap {
 		t.Errorf("batch ordinal map grew to %d entries, cap is %d", len(a.msgGroupOf), msgGroupCap)
+	}
+}
+
+// A payload that is not JSON (a link note) keeps its multi-byte characters.
+func TestJSONSpansKeepsTheText(t *testing.T) {
+	for _, s := range []string{`{"id":"né","n":-1.5,"ok":true}`, "reconnected — after 3s", ""} {
+		got := ""
+		for _, span := range jsonSpans(s) {
+			got += span.text
+		}
+		if got != s {
+			t.Errorf("jsonSpans(%q) draws %q", s, got)
+		}
 	}
 }

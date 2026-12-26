@@ -1,19 +1,13 @@
 package nativeui
 
-// Renders the login screen's backdrop (backdrop.go, login-backdrop.jpg): Team
-// A's cyan-framed well and Team B's magenta one, each drawn by the game's own
-// board drawer — the NATS palette, the four-panel cells — then stood up in
-// perspective over the NATS "N" mark lying on the floor, with a neon glow
-// around each frame and a soft shadow under it. Skipped unless
-// FW_SNAPSHOT_DIR is set (needs a GPU):
+// Renders the login screen's backdrop (login-backdrop.jpg): two wells drawn by
+// the game's own board drawer, stood up in perspective over the NATS mark.
+// Everything but the boards is plain image arithmetic, so the artwork can be
+// redone when the look of the cells changes. Skipped unless FW_SNAPSHOT_DIR is
+// set (needs a GPU):
 //
 //	FW_SNAPSHOT_DIR=/tmp go test ./internal/nativeui/ -run TestRenderLoginBackdrop
 //	cp /tmp/login-backdrop.jpg internal/nativeui/
-//
-// The boards are rendered flat through the headless window; the composition
-// — the floor, the perspective warps, the glow, the shadows, the JPEG — is
-// plain image arithmetic below, so the artwork is reproducible from the code
-// whenever the look of the cells changes.
 
 import (
 	"bytes"
@@ -37,27 +31,22 @@ import (
 	"jetris/internal/render"
 )
 
-// The backdrop's size (the original artwork's) and the flat board render.
 const (
 	backdropW, backdropH = 1672, 941
-	bdCols, bdRows       = 20, 20 // the wells: a teams board with company, square
+	bdCols, bdRows       = 20, 20 // the wells are square
 	bdCell               = 28
-	bdFlatW, bdFlatH     = 700, 720 // the flat render's window: the board, its label, room for the glow
+	bdFlatW, bdFlatH     = 700, 720 // the flat render's window: the board, its label and the glow
 	bdGlowRadius         = 26
 )
 
-// bdPiece is one piece on a backdrop board: falling (drawn active, its ghost
-// at the bottom) or landed.
+// bdPiece is one piece on a backdrop board, falling or landed.
 type bdPiece struct {
 	p       game.Piece
 	falling bool
 }
 
-// backdropBoard lays the pieces on an empty bdCols×bdRows board: the landed
-// ones dropped from the top of their column and locked where they rest, in
-// order, the falling ones active where they are given, with their hard-drop
-// ghost where they would land. The falling pieces are the team's (their
-// outline is its colour).
+// backdropBoard drops the landed pieces in order onto an empty board, and puts
+// the falling ones where they are given, with their ghosts.
 func backdropBoard(team int, pieces []bdPiece) (engine.BoardSnapshot, map[[2]int]game.PieceType) {
 	rows := make([]game.Row, bdRows)
 	for r := range rows {
@@ -105,9 +94,8 @@ func backdropBoard(team int, pieces []bdPiece) (engine.BoardSnapshot, map[[2]int
 // bdKey is the flat render's background, turned transparent after capture.
 var bdKey = color.NRGBA{R: 1, G: 2, B: 3, A: 0xff}
 
-// renderFlatBoard draws one labelled, neon-framed well through the headless
-// window and returns it over a transparent background, the neon glow added,
-// with the rectangle of the well's frame inside the image.
+// renderFlatBoard draws one labelled well with its glow on a transparent
+// background, and returns it with the rectangle of its frame.
 func renderFlatBoard(t *testing.T, w *headless.Window, a *App, label string, team int, pieces []bdPiece) (*image.NRGBA, image.Rectangle) {
 	t.Helper()
 	snap, ghost := backdropBoard(team, pieces)
@@ -134,7 +122,6 @@ func renderFlatBoard(t *testing.T, w *headless.Window, a *App, label string, tea
 	if err := w.Screenshot(rgba); err != nil {
 		t.Fatalf("screenshot %s: %v", label, err)
 	}
-	// Key out the background; find what was drawn.
 	img := image.NewNRGBA(rgba.Bounds())
 	bbox := image.Rectangle{}
 	for y := 0; y < bdFlatH; y++ {
@@ -152,16 +139,14 @@ func renderFlatBoard(t *testing.T, w *headless.Window, a *App, label string, tea
 			}
 		}
 	}
-	// The well is the square at the bottom of what was drawn (the label sits
-	// above it, narrower).
+	// The well is the square at the bottom of what was drawn, under its label.
 	side := bdCols*bdCell + 2*max(bdCell/8, 2)
 	frame := image.Rect(bbox.Min.X, bbox.Max.Y-side, bbox.Min.X+side, bbox.Max.Y)
 	addGlow(img, frame, col, bdGlowRadius, 0.85)
 	return img, frame
 }
 
-// addGlow lays a neon halo of col around r: the farther from the frame the
-// fainter, quadratically, gone at radius px.
+// addGlow lays a halo of col around r that fades quadratically over radius px.
 func addGlow(img *image.NRGBA, r image.Rectangle, col color.NRGBA, radius int, strength float64) {
 	b := img.Bounds()
 	for y := max(b.Min.Y, r.Min.Y-radius); y < min(b.Max.Y, r.Max.Y+radius); y++ {
@@ -201,16 +186,14 @@ func blendOver(img *image.NRGBA, x, y int, col color.NRGBA, a float64) {
 	img.SetNRGBA(x, y, color.NRGBA{R: mix(col.R, d.R), G: mix(col.G, d.G), B: mix(col.B, d.B), A: uint8(math.Round(oa * 255))})
 }
 
-// quad is a destination quadrilateral: top-left, top-right, bottom-right,
-// bottom-left, in canvas pixels.
+// quad is top-left, top-right, bottom-right, bottom-left, in canvas pixels.
 type quad [4][2]float64
 
 // hmat is a projective map: h[0..7] with h[8] = 1, so (x, y) ↦
 // ((h0 x + h1 y + h2) / (h6 x + h7 y + 1), (h3 x + h4 y + h5) / (h6 x + h7 y + 1)).
 type hmat [9]float64
 
-// homography solves the projective map taking the four src points to the
-// four dst points.
+// homography solves the map taking src's points to dst's.
 func homography(src, dst quad) hmat {
 	var m [8][9]float64
 	for i := 0; i < 4; i++ {
@@ -251,7 +234,6 @@ func (h *hmat) apply(x, y float64) (float64, float64) {
 	return (h[0]*x + h[1]*y + h[2]) / w, (h[3]*x + h[4]*y + h[5]) / w
 }
 
-// shifted is q moved by (dx, dy).
 func (q quad) shifted(dx, dy float64) quad {
 	for i := range q {
 		q[i][0] += dx
@@ -260,13 +242,12 @@ func (q quad) shifted(dx, dy float64) quad {
 	return q
 }
 
-// rectQuad is r's corners as a quad.
 func rectQuad(r image.Rectangle) quad {
 	return quad{{float64(r.Min.X), float64(r.Min.Y)}, {float64(r.Max.X), float64(r.Min.Y)}, {float64(r.Max.X), float64(r.Max.Y)}, {float64(r.Min.X), float64(r.Max.Y)}}
 }
 
-// sampleNRGBA reads src bilinearly at (x, y), premultiplied, 0..1; outside
-// the image it is transparent.
+// sampleNRGBA reads src bilinearly at (x, y), premultiplied, 0..1, transparent
+// outside the image.
 func sampleNRGBA(src *image.NRGBA, x, y float64) (r, g, b, a float64) {
 	x0, y0 := math.Floor(x), math.Floor(y)
 	fx, fy := x-x0, y-y0
@@ -289,13 +270,12 @@ func sampleNRGBA(src *image.NRGBA, x, y float64) (r, g, b, a float64) {
 	return lerp2(r00, r10, r01, r11), lerp2(g00, g10, g01, g11), lerp2(b00, b10, b01, b11), lerp2(a00, a10, a01, a11)
 }
 
-// warpOnto composites src onto dst so that srcRect lands on dstQuad (the rest
-// of src rides along in the same plane), supersampled 3×3 per pixel, alpha
-// scaled by opacity.
+// warpOnto composites src onto dst so that srcRect lands on dstQuad and the
+// rest of src follows in the same plane, supersampled 3×3.
 func warpOnto(dst *image.NRGBA, src *image.NRGBA, srcRect image.Rectangle, dstQuad quad, opacity float64) {
 	fwd := homography(rectQuad(srcRect), dstQuad)
 	inv := homography(dstQuad, rectQuad(srcRect))
-	// The destination footprint of the whole source image.
+	// The footprint of the whole source image.
 	bb := image.Rectangle{}
 	for _, c := range rectQuad(src.Bounds()) {
 		u, v := fwd.apply(c[0], c[1])
@@ -328,8 +308,8 @@ func warpOnto(dst *image.NRGBA, src *image.NRGBA, srcRect image.Rectangle, dstQu
 	}
 }
 
-// slab gives dstQuad a thickness: a solid card of col warped to the quad
-// shifted by (dx, dy), to be drawn under the face.
+// slab draws a solid card under dstQuad, shifted by (dx, dy), to give it a
+// thickness.
 func slab(dst *image.NRGBA, dstQuad quad, dx, dy float64, col color.NRGBA) {
 	shifted := dstQuad
 	for i := range shifted {
@@ -358,15 +338,13 @@ func darkened(img *image.NRGBA, f float64) *image.NRGBA {
 	return out
 }
 
-// dropShadow lays a soft dark shadow under dstQuad, offset by (dx, dy) and
-// blurred by blur px.
+// dropShadow lays a blurred dark shadow under dstQuad, offset by (dx, dy).
 func dropShadow(dst *image.NRGBA, dstQuad quad, dx, dy float64, blur int, strength float64) {
 	shifted := dstQuad
 	for i := range shifted {
 		shifted[i][0] += dx
 		shifted[i][1] += dy
 	}
-	// A black card warped to the shifted quad, on its own layer.
 	card := image.NewNRGBA(image.Rect(0, 0, 8, 8))
 	for i := range card.Pix {
 		card.Pix[i] = 0
@@ -376,7 +354,7 @@ func dropShadow(dst *image.NRGBA, dstQuad quad, dx, dy float64, blur int, streng
 	}
 	layer := image.NewNRGBA(dst.Bounds())
 	warpOnto(layer, card, card.Bounds(), shifted, 1)
-	// Box-blur the layer's alpha, twice, then lay black at that alpha.
+	// Blur the layer's alpha twice, then lay black at that alpha.
 	b := dst.Bounds()
 	alpha := make([]float64, b.Dx()*b.Dy())
 	for y := 0; y < b.Dy(); y++ {
@@ -436,8 +414,8 @@ func boxBlur(src []float64, w, h, r int) []float64 {
 	return out
 }
 
-// paintBackdropFloor fills the canvas: near-black, a faint pool of light in
-// the middle and the neon's colour cast on each side.
+// paintBackdropFloor fills the canvas: near-black, a pool of light in the
+// middle and a neon cast on each side.
 func paintBackdropFloor(dst *image.NRGBA) {
 	b := dst.Bounds()
 	base := [3]float64{6, 7, 11}
@@ -468,11 +446,9 @@ func paintBackdropFloor(dst *image.NRGBA) {
 	}
 }
 
-// The scene. The two wells stand side by side on one plane — a wall bdWallGap
-// px wide between them, wallQuad where that wall lands on the canvas, each
-// well's own quad the projection of its place on the wall through the same
-// homography — and the mark's four panels lie on the floor under them (the
-// logo's square, its tail riding along below).
+// The scene. The two wells stand side by side on one plane, a wall bdWallGap px
+// wide between them that lands on wallQuad, and the mark lies on the floor
+// under them.
 const bdWallGap = 56
 
 var (
@@ -480,8 +456,7 @@ var (
 	bdQuadLogo = quad{{405, 405}, {1235, 560}, {1235, 800}, {375, 745}}
 )
 
-// wellQuads projects the two wells' places on the wall — side px square
-// each, bdWallGap apart — onto the canvas.
+// wellQuads projects the two wells, side px square each, onto the canvas.
 func wellQuads(side int) (a, b quad) {
 	wall := image.Rect(0, 0, 2*side+bdWallGap, side)
 	h := homography(rectQuad(wall), bdWallQuad)
@@ -539,21 +514,19 @@ func TestRenderLoginBackdrop(t *testing.T) {
 			logo.Set(x, y, logoImg.At(x, y))
 		}
 	}
-	// The logo's four panels sit inside its square (nats-icon.png: the tail
-	// hangs below them).
+	// The logo's four panels fill its square; the tail hangs below.
 	lb := logo.Bounds()
 	panels := image.Rect(lb.Min.X+lb.Dx()*35/1201, lb.Min.Y+lb.Dy()*20/1200, lb.Min.X+lb.Dx()*1165/1201, lb.Min.Y+lb.Dy()*930/1200)
 
 	bdQuadA, bdQuadB := wellQuads(frameA.Dx())
 	canvas := image.NewNRGBA(image.Rect(0, 0, backdropW, backdropH))
 	paintBackdropFloor(canvas)
-	// The mark lies on the floor as a slab: its darkened self a little lower
-	// for the thickness, then its face.
+	// The mark: a shadow, its darkened self a little lower for the thickness,
+	// then its face.
 	dropShadow(canvas, bdQuadLogo, 10, 22, 18, 0.6)
 	warpOnto(canvas, darkened(logo, 0.42), panels, bdQuadLogo.shifted(0, 14), 1)
 	warpOnto(canvas, logo, panels, bdQuadLogo, 0.94)
-	// The wells stand on it: a shadow on the floor, a dark slab edge, the
-	// neon face.
+	// The wells: a shadow, a dark slab edge, the face.
 	wellSlab := color.NRGBA{R: 0x12, G: 0x14, B: 0x1e, A: 0xff}
 	dropShadow(canvas, bdQuadB, 28, 40, 16, 0.75)
 	slab(canvas, bdQuadB, 7, 9, wellSlab)

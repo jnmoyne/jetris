@@ -1,6 +1,7 @@
 package nativeui
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,33 +29,21 @@ import (
 	"jetris/internal/webdist"
 )
 
-// doConnectAndLogin dials NATS per the player's connection-picker choice (cfg
-// holds either a context name or a URL; favorite is the label of the
-// favorite the URL came from, "" otherwise — it only decorates the lobby
-// header), provisions the streams/KV, then continues into the normal login
-// flow. Runs off the UI goroutine; loggingIn was already set by the submit
-// handler. On failure the player stays on the login screen with the error
-// shown and can retry with a different choice.
+// doConnectAndLogin dials the connection picker's choice (a context name or a
+// URL; favorite is the favorite's label, if it came from one), provisions the
+// streams and KV, and logs in. Runs off the UI goroutine, loggingIn already
+// set. A failure leaves the player on the login screen with the error shown.
 func (a *App) doConnectAndLogin(name string, cfg config.Config, favorite string) {
-	// A previous Play may have connected without reaching the lobby (name
-	// collision cancelled, lobby init failed) — drop that connection first so
-	// every attempt connects fresh per the current picker choice.
+	// An earlier Play may have connected without reaching the lobby (name
+	// taken, lobby init failed).
 	a.disconnect()
 
 	if cfg.RunEmbedded {
-		// "LAN party mode (embedded NATS server)": bring up (or reuse) the
-		// in-process server and the page server beside it, then connect to
-		// the former via the same LAN address other players dial. (Not
-		// loopback: another NATS server holding a 127.0.0.1:4222-specific
-		// bind would intercept a loopback dial even though our 0.0.0.0 bind
-		// succeeded — a real setup on NATS developer machines.)
+		// Dialed by its LAN address, not loopback: another nats-server bound
+		// to 127.0.0.1:4222 would take a loopback dial from our 0.0.0.0 bind.
 		addr, err := a.ensureLANServers(cfg)
 		if err != nil {
-			a.mu.Lock()
-			a.loginErr = err.Error()
-			a.loggingIn = false
-			a.mu.Unlock()
-			a.invalidate()
+			a.loginFailed(err.Error())
 			return
 		}
 		cfg.NATSURL = "nats://" + addr
@@ -63,11 +53,7 @@ func (a *App) doConnectAndLogin(name string, cfg config.Config, favorite string)
 	nc, js, kv, err := natspkg.Bootstrap(connCtx, cfg)
 	cancel()
 	if err != nil {
-		a.mu.Lock()
-		a.loginErr = "connect failed: " + err.Error()
-		a.loggingIn = false
-		a.mu.Unlock()
-		a.invalidate()
+		a.loginFailed("connect failed: " + err.Error())
 		return
 	}
 	if a.ctx.Err() != nil {
@@ -75,19 +61,9 @@ func (a *App) doConnectAndLogin(name string, cfg config.Config, favorite string)
 		return
 	}
 	if cfg.RunEmbedded {
-		// Belt and braces for the interception case above: make sure the
-		// server we reached is OUR embedded server, not a stranger on the
-		// same port.
-		a.mu.Lock()
-		srv := a.embSrv
-		a.mu.Unlock()
-		if srv != nil && nc.ConnectedServerId() != srv.ID() {
+		if err := a.checkOurServer(cfg, nc.ConnectedServerId()); err != nil {
 			nc.Close()
-			a.mu.Lock()
-			a.loginErr = fmt.Sprintf("another NATS server is already using port %d — connect to it through the server browser instead, or stop it", embeddedPortOrDefault(cfg.EmbeddedPort))
-			a.loggingIn = false
-			a.mu.Unlock()
-			a.invalidate()
+			a.loginFailed(err.Error())
 			return
 		}
 	}
@@ -101,80 +77,87 @@ func (a *App) doConnectAndLogin(name string, cfg config.Config, favorite string)
 	a.doLogin(name, false)
 }
 
-// embeddedPortOrDefault maps the picker's port choice (0 = unset) to the port
-// the embedded server actually listens on.
-func embeddedPortOrDefault(port int) int { return portOrDefault(port, config.DefaultEmbeddedPort) }
+// loginFailed ends a login attempt, showing why.
+func (a *App) loginFailed(msg string) {
+	a.mu.Lock()
+	a.loginErr = msg
+	a.loggingIn = false
+	a.mu.Unlock()
+	a.invalidate()
+}
 
-// embeddedNameOrDefault maps the picker's Name field ("" = unset) to what the
-// LAN party's server is called.
 func embeddedNameOrDefault(name string) string {
-	if name == "" {
-		return config.DefaultEmbeddedName
-	}
-	return name
+	return cmp.Or(name, config.DefaultEmbeddedName)
 }
 
-// portOrDefault maps a picker port (0 = unset) to def.
-func portOrDefault(port, def int) int {
-	if port <= 0 {
-		return def
-	}
-	return port
-}
-
-// lanPorts are the three ports a LAN party config asks for — NATS, WebSocket,
-// HTTP — with the defaults filled in.
+// lanPorts are the three ports a LAN party config asks for, defaults filled in.
 func lanPorts(cfg config.Config) (nats, ws, http int) {
-	return portOrDefault(cfg.EmbeddedPort, config.DefaultEmbeddedPort),
-		portOrDefault(cfg.EmbeddedWSPort, config.DefaultEmbeddedWSPort),
-		portOrDefault(cfg.EmbeddedHTTPPort, config.DefaultEmbeddedHTTPPort)
+	return cmp.Or(cfg.EmbeddedPort, config.DefaultEmbeddedPort),
+		cmp.Or(cfg.EmbeddedWSPort, config.DefaultEmbeddedWSPort),
+		cmp.Or(cfg.EmbeddedHTTPPort, config.DefaultEmbeddedHTTPPort)
 }
 
-// ensureLANServers brings the LAN party up per cfg — the embedded
-// nats-server with its WebSocket listener, and the browser build's HTTP
-// server beside it — or finds them already running there, and returns the
-// NATS address to dial. Both run until the window closes, so friends stay
-// connected across the host's lobby exits; a server whose port the player
-// changed on a fresh login is restarted on the new one, and only that one.
+// lanServers are the LAN party's servers, nil while not running.
+func (a *App) lanServers() (natspkg.EmbeddedServer, *webdist.Server) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.embSrv, a.webSrv
+}
+
+// ensureLANServers brings up the LAN party's nats-server (with its WebSocket
+// listener) and the browser build's page server, on every interface, and
+// returns the NATS address to dial. They run until the window closes, so
+// friends stay connected across the host's lobby exits; only a server whose
+// port changed is restarted.
 //
-// Before starting anything it checks that the three ports differ and that
-// each port not already held by one of our own servers is free to listen
-// on: a port another program holds is named at once — "port 4222 (NATS) is
-// already in use" — rather than found five seconds later by a server that
-// could not bind and does not say which listener failed.
+// cfg.EmbeddedHost changes only the address advertised and dialed, never the
+// bind. Every port is checked free first, so that the error can name the one
+// that is taken.
 func (a *App) ensureLANServers(cfg config.Config) (string, error) {
 	natsPort, wsPort, httpPort := lanPorts(cfg)
 	if err := distinctPorts(natsPort, wsPort, httpPort); err != nil {
 		return "", err
 	}
+	// The check button and Play can both be here at once.
+	a.lanMu.Lock()
+	defer a.lanMu.Unlock()
 	a.stopLANServersNotOn(natsPort, wsPort, httpPort)
-	held := a.heldPorts()
+	srv, web := a.lanServers()
 	for _, p := range []struct {
 		port int
 		what string
-	}{{natsPort, "NATS"}, {wsPort, "WebSocket"}, {httpPort, "HTTP"}} {
-		if held[p.port] {
-			continue
-		}
-		if err := portFree(p.port); err != nil {
+		ours bool
+	}{{natsPort, "NATS", srv != nil}, {wsPort, "WebSocket", srv != nil}, {httpPort, "HTTP", web != nil}} {
+		if !p.ours && portFree(p.port) != nil {
 			return "", fmt.Errorf("port %d (%s) is already in use — pick another, or stop what is using it", p.port, p.what)
 		}
 	}
-	addr, err := a.ensureEmbeddedServer(cfg.EmbeddedHost, natsPort, wsPort)
-	if err != nil {
-		return "", err
+	host := cfg.EmbeddedHost
+	if host == "" {
+		host = natspkg.LanIP()
 	}
-	if err := a.ensureWebServer(cfg.EmbeddedHost, httpPort); err != nil {
-		return "", err
+	addr, wsAddr := net.JoinHostPort(host, strconv.Itoa(natsPort)), net.JoinHostPort(host, strconv.Itoa(wsPort))
+	if srv == nil {
+		started, err := natspkg.StartEmbeddedServer(config.EmbeddedStoreDir, natsPort, wsPort)
+		if err != nil {
+			return "", err
+		}
+		a.mu.Lock()
+		a.embSrv = started
+		a.mu.Unlock()
 	}
 	a.mu.Lock()
+	a.embAddr, a.embWSAddr = addr, wsAddr
 	a.embName = embeddedNameOrDefault(cfg.EmbeddedName)
 	a.mu.Unlock()
+	log.Printf("embedded nats-server serving on %s, websocket on %s (JetStream data in ./%s)", addr, wsAddr, config.EmbeddedStoreDir)
+	if err := a.ensureWebServer(host, httpPort, wsPort); err != nil {
+		return "", err
+	}
 	return addr, nil
 }
 
-// portFree reports whether TCP port can be listened on, on every interface,
-// right now — by listening on it and letting go.
+// portFree is nil if a TCP port can be listened on, on every interface.
 func portFree(port int) error {
 	l, err := net.Listen("tcp", net.JoinHostPort("0.0.0.0", strconv.Itoa(port)))
 	if err != nil {
@@ -183,26 +166,7 @@ func portFree(port int) error {
 	return l.Close()
 }
 
-// heldPorts is the set of ports our own LAN party servers listen on right
-// now — the ones a free-port check must skip, since we are what holds them.
-func (a *App) heldPorts() map[int]bool {
-	a.mu.Lock()
-	srv, web := a.embSrv, a.webSrv
-	a.mu.Unlock()
-	held := map[int]bool{}
-	if srv != nil {
-		held[serverPort(srv)] = true
-		held[serverWSPort(srv)] = true
-	}
-	if web != nil {
-		held[web.Port()] = true
-	}
-	delete(held, 0)
-	return held
-}
-
-// serverPort is the port the embedded server's NATS listener has (0 when it
-// cannot be told).
+// serverPort is the embedded server's NATS port, 0 when it cannot be told.
 func serverPort(srv natspkg.EmbeddedServer) int {
 	if tcp, ok := srv.Addr().(*net.TCPAddr); ok {
 		return tcp.Port
@@ -210,8 +174,7 @@ func serverPort(srv natspkg.EmbeddedServer) int {
 	return 0
 }
 
-// serverWSPort is the port of the embedded server's WebSocket listener (0
-// when it has none).
+// serverWSPort is the embedded server's WebSocket port, 0 when it has none.
 func serverWSPort(srv natspkg.EmbeddedServer) int {
 	u, err := url.Parse(srv.WebsocketURL())
 	if err != nil {
@@ -221,116 +184,48 @@ func serverWSPort(srv natspkg.EmbeddedServer) int {
 	return port
 }
 
-// stopLANServersNotOn shuts down whichever of our LAN party servers is not
-// on the ports wanted — the embedded server if either of its two moved, the
-// page server if its one did — so ensureLANServers starts it afresh there.
-// A server whose ports are the wanted ones is left running, its friends
-// still connected.
+// stopLANServersNotOn shuts down whichever LAN party server is not on the
+// ports wanted. a.lanMu held.
 func (a *App) stopLANServersNotOn(natsPort, wsPort, httpPort int) {
-	a.mu.Lock()
-	srv, web := a.embSrv, a.webSrv
-	a.mu.Unlock()
-	natsMoved := false
-	if srv != nil && (serverPort(srv) != natsPort || serverWSPort(srv) != wsPort) {
+	srv, web := a.lanServers()
+	natsMoved := srv != nil && (serverPort(srv) != natsPort || serverWSPort(srv) != wsPort)
+	if natsMoved {
 		log.Printf("embedded nats-server moving from ports %d/%d to %d/%d", serverPort(srv), serverWSPort(srv), natsPort, wsPort)
 		srv.Shutdown()
 		a.mu.Lock()
-		if a.embSrv == srv {
-			a.embSrv = nil
-		}
+		a.embSrv = nil
 		a.mu.Unlock()
-		natsMoved = true
 	}
-	// The page proxies the browser build's WebSocket to the nats-server's
-	// listener, so a server on new ports wants a new page too.
+	// The page proxies the browser build's WebSocket to the nats-server's.
 	if web != nil && (web.Port() != httpPort || natsMoved) {
 		log.Printf("browser build server moving from port %d to %d", web.Port(), httpPort)
 		web.Close()
 		a.mu.Lock()
-		if a.webSrv == web {
-			a.webSrv = nil
-		}
+		a.webSrv = nil
 		a.mu.Unlock()
 	}
 }
 
-// ensureEmbeddedServer starts the in-process JetStream-enabled nats-server on
-// the given NATS and WebSocket ports on all interfaces, storage in
-// ./config.EmbeddedStoreDir, and records its shareable "<ip>:<port>"
-// addresses — unless it is already running (ensureLANServers stops one on
-// the wrong ports first). Returns the NATS address — which is also the one
-// the app connects through (see doConnectAndLogin on why not loopback).
-//
-// wantHost is the picker's IP field: it changes only the address advertised
-// and dialed, never the bind (which stays every interface), so overriding a
-// mis-detected LAN IP costs nothing and needs no restart. Empty re-detects.
-func (a *App) ensureEmbeddedServer(wantHost string, natsPort, wsPort int) (string, error) {
-	if wantHost == "" {
-		wantHost = natspkg.LanIP()
-	}
-	a.mu.Lock()
-	srv := a.embSrv
-	a.mu.Unlock()
-	if srv == nil {
-		var err error
-		srv, err = natspkg.StartEmbeddedServer(config.EmbeddedStoreDir, natsPort, wsPort)
-		if err != nil {
-			return "", err
-		}
-		a.mu.Lock()
-		a.embSrv = srv
-		a.mu.Unlock()
-	}
-	if p := serverPort(srv); p != 0 {
-		natsPort = p
-	}
-	if p := serverWSPort(srv); p != 0 {
-		wsPort = p
-	}
-	addr := net.JoinHostPort(wantHost, strconv.Itoa(natsPort))
-	wsAddr := net.JoinHostPort(wantHost, strconv.Itoa(wsPort))
-	a.mu.Lock()
-	a.embAddr, a.embWSAddr = addr, wsAddr
-	a.mu.Unlock()
-	log.Printf("embedded nats-server serving on %s, websocket on %s (JetStream data in ./%s)", addr, wsAddr, config.EmbeddedStoreDir)
-	return addr, nil
-}
-
-// ensureWebServer starts the browser build's HTTP server (webdist) on the
-// given port on all interfaces, unless it is already running, and records
-// the "<ip>:<port>" the phones open. Its bare "/" redirects to the party's
-// join link (lanJoinLink), asked per request so it follows the host's name.
-func (a *App) ensureWebServer(wantHost string, wantPort int) error {
-	if wantHost == "" {
-		wantHost = natspkg.LanIP()
-	}
-	a.mu.Lock()
-	web := a.webSrv
-	a.mu.Unlock()
+// ensureWebServer starts the browser build's page server unless it is running,
+// and records the address the phones open. Its bare "/" redirects to the
+// party's join link (lanJoinLink), asked per request. a.lanMu held.
+func (a *App) ensureWebServer(host string, port, wsPort int) error {
+	_, web := a.lanServers()
 	if web == nil {
-		// The page is https, with a certificate of Jetris's own kept with
-		// the preferences (webdist.LoadOrCreateCert): a browser gives a page
-		// its microphone — the voice chat — only over https or localhost,
-		// and a phone on the LAN is neither. Its WebSocket is proxied to the
-		// embedded server's, so the guest's one accepted certificate covers
-		// the socket too. No config directory means plain http: the party
-		// still plays, its browser players listen only.
-		opts := webdist.Options{Hosts: []string{wantHost, natspkg.LanIP()}}
-		a.mu.Lock()
-		srv := a.embSrv
-		a.mu.Unlock()
-		if srv != nil {
-			if p := serverWSPort(srv); p > 0 {
-				opts.WSBackend = net.JoinHostPort("127.0.0.1", strconv.Itoa(p))
-			}
+		// Browsers give a page its microphone only over https or localhost,
+		// hence our own certificate, kept beside the preferences. The page
+		// server proxies the WebSocket, so that the one certificate a guest
+		// accepts covers it too.
+		opts := webdist.Options{
+			Hosts:     []string{host, natspkg.LanIP()},
+			WSBackend: net.JoinHostPort("127.0.0.1", strconv.Itoa(wsPort)),
 		}
-		if dir, err := prefs.ConfigDir(); err == nil {
-			opts.CertDir = dir
-		} else {
+		dir, err := prefs.ConfigDir()
+		if err != nil {
 			log.Printf("LAN party page: no config directory for its certificate (%v): serving plain http, where browsers give no microphone", err)
 		}
-		var err error
-		web, err = webdist.Serve(wantPort, a.lanJoinLink, opts)
+		opts.CertDir = dir
+		web, err = webdist.Serve(port, a.lanJoinLink, opts)
 		if err != nil {
 			return err
 		}
@@ -338,7 +233,7 @@ func (a *App) ensureWebServer(wantHost string, wantPort int) error {
 		a.webSrv = web
 		a.mu.Unlock()
 	}
-	addr := net.JoinHostPort(wantHost, strconv.Itoa(web.Port()))
+	addr := net.JoinHostPort(host, strconv.Itoa(web.Port()))
 	a.mu.Lock()
 	a.embHTTPAddr, a.embHTTPScheme = addr, web.Scheme()
 	a.mu.Unlock()
@@ -350,17 +245,28 @@ func (a *App) ensureWebServer(wantHost string, wantPort int) error {
 	return nil
 }
 
-// doCheckConn probes a connection-page choice without committing to it and
-// files the outcome under key (a browser entry key, or probeKeyLAN). Runs off
-// the UI goroutine; connProbing was already set by the click handler.
+// checkOurServer errs when the server reached on the LAN party's port is not
+// our embedded one: a stranger bound to that very address takes the dial from
+// our 0.0.0.0 bind.
+func (a *App) checkOurServer(cfg config.Config, serverID string) error {
+	if srv, _ := a.lanServers(); srv == nil || serverID == srv.ID() {
+		return nil
+	}
+	port, _, _ := lanPorts(cfg)
+	return fmt.Errorf("another NATS server is already using port %d — connect to it through the server browser instead, or stop it", port)
+}
+
+// doCheckConn probes a connection-page choice and files the outcome under key
+// (a browser entry key, or probeKeyLAN). Runs off the UI goroutine;
+// connProbing was already set.
 func (a *App) doCheckConn(key string, cfg config.Config) {
 	res := a.checkConn(cfg)
 	a.mu.Lock()
 	delete(a.connProbing, key)
 	a.connProbes[key] = res
 	if a.connRound[key] {
-		// Part of the page-opening refresh: the last result in completes
-		// the round, and the UI goroutine sorts and selects (applyRefreshRound).
+		// The last result in completes the page-opening refresh; the frame
+		// then sorts and selects (applyRefreshRound).
 		delete(a.connRound, key)
 		if len(a.connRound) == 0 {
 			a.connRoundDone = true
@@ -370,45 +276,32 @@ func (a *App) doCheckConn(key string, cfg config.Config) {
 	a.invalidate()
 }
 
-// checkConn performs the actual probe: every choice — context, URL and LAN
-// mode alike — really dials NATS, really measures a core NATS ping, and
-// counts the players in that server's lobby, so the check exercises the same
-// path Play will take; the probe connection is closed again and provisions
-// nothing. LAN mode additionally starts the servers first (that IS what it
-// is checking — the three ports are checked free before anything binds
-// them), then dials the embedded server over its LAN address exactly as
-// doConnectAndLogin does, including the "is this actually OUR server on that
-// port?" identity check, and then the other two listeners the same way: a
-// NATS connection over the WebSocket one, an HTTP GET of the page. The
-// result's msg is the ✓/✗ line to show.
+// checkConn takes the path Play would: dial, a core NATS ping, a count of the
+// players in the lobby. It provisions nothing and closes the connection again.
+// LAN mode starts the servers first, then checks all three listeners.
 func (a *App) checkConn(cfg config.Config) probeResult {
-	embedded := cfg.RunEmbedded
-	if embedded {
+	fail := func(err error) probeResult { return probeResult{msg: "✗ " + err.Error()} }
+	if cfg.RunEmbedded {
 		addr, err := a.ensureLANServers(cfg)
 		if err != nil {
-			return probeResult{msg: "✗ " + err.Error()}
+			return fail(err)
 		}
 		cfg.NATSURL = "nats://" + addr
 	}
 	res, err := natspkg.CheckConnection(cfg)
 	if err != nil {
-		return probeResult{msg: "✗ " + err.Error()}
-	}
-	if embedded {
-		a.mu.Lock()
-		srv := a.embSrv
-		a.mu.Unlock()
-		if srv != nil && res.ServerID != srv.ID() {
-			return probeResult{msg: fmt.Sprintf("✗ another NATS server is already using port %d — connect to it through the server browser instead, or stop it", embeddedPortOrDefault(cfg.EmbeddedPort))}
-		}
+		return fail(err)
 	}
 	server := res.ServerURL
-	if embedded {
+	if cfg.RunEmbedded {
+		if err := a.checkOurServer(cfg, res.ServerID); err != nil {
+			return fail(err)
+		}
 		a.mu.Lock()
 		wsAddr, httpAddr, httpScheme := a.embWSAddr, a.embHTTPAddr, a.embHTTPScheme
 		a.mu.Unlock()
 		if err := checkLANListeners(wsAddr, httpAddr, httpScheme, res.ServerID); err != nil {
-			return probeResult{msg: "✗ " + err.Error()}
+			return fail(err)
 		}
 		server = fmt.Sprintf("serving on %s · ws://%s · %s://%s", server, wsAddr, httpScheme, httpAddr)
 		if !webdist.Ready() {
@@ -425,11 +318,9 @@ func (a *App) checkConn(cfg config.Config) probeResult {
 	}
 }
 
-// checkLANListeners really dials the LAN party's other two listeners: a NATS
-// connection over the WebSocket one (nats.go speaks ws:// natively), which
-// must reach the server with serverID — the same stranger-on-our-port check
-// the NATS listener gets — and an HTTP GET of the page, which must answer
-// 200 (its bare "/" redirects to the join page; the client follows).
+// checkLANListeners dials the LAN party's other two listeners: the WebSocket
+// one, which must reach the server with serverID, and the page, which must
+// answer 200.
 func checkLANListeners(wsAddr, httpAddr, httpScheme, serverID string) error {
 	const timeout = 5 * time.Second
 	nc, err := nats.Connect("ws://"+wsAddr, nats.Timeout(timeout))
@@ -441,8 +332,7 @@ func checkLANListeners(wsAddr, httpAddr, httpScheme, serverID string) error {
 	if serverID != "" && id != serverID {
 		return fmt.Errorf("another NATS server answers on ws://%s — pick another WebSocket port, or stop it", wsAddr)
 	}
-	// Our own self-signed page: a liveness check, with nothing to verify
-	// the certificate against.
+	// Unverified: our own self-signed page, and only a liveness check.
 	client := &http.Client{Timeout: timeout, Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
 	page := httpScheme + "://" + httpAddr + "/"
 	resp, err := client.Get(page)
@@ -456,11 +346,8 @@ func checkLANListeners(wsAddr, httpAddr, httpScheme, serverID string) error {
 	return nil
 }
 
-// disconnect drops the app-owned NATS connection and clears the handles.
-// Called with no lobby or engine running (from quit, or at the top of a fresh
-// connect attempt), off the UI goroutine — Drain blocks. An embedded server
-// keeps running (friends may be connected to it); only the usingEmbedded mark
-// is cleared until the next embedded login.
+// disconnect drops the app's NATS connection. Called with no lobby or engine
+// running. The embedded server keeps running: friends may be connected to it.
 func (a *App) disconnect() {
 	a.mu.Lock()
 	nc := a.nc
@@ -469,30 +356,21 @@ func (a *App) disconnect() {
 	a.connName, a.connURL = "", ""
 	a.mu.Unlock()
 	if nc != nil {
+		// The drain ends in the background, maybe after the next login: its
+		// close must not mark the new connection's link lost (watchLink).
+		nc.SetDisconnectErrHandler(nil)
+		nc.SetClosedHandler(nil)
 		nc.Drain()
 	}
 }
 
-// connectionParts describes a connection for the screens that say where this
-// session is, after the player's name and the @: the server's NAME as the
-// player knows it — the favorite's label, "context <name>" for a NATS CLI
-// context, the name the LAN party's host gave its server — and separately the URL
-// actually reached, which for a context or a clustered URL can differ from
-// what was configured. connectedURL is nc.ConnectedUrl(); when it is empty
-// the configured URL stands in. A plain URL with no name to go by is its own
-// name, and the url return is empty — there is nothing to add in parentheses
-// that the name does not already say. Any user:password in the URL is dropped
-// so credentials never reach the screen.
-//
-// The two are returned apart because they are shown apart: the lobby header
-// puts the name first and the URL after it in parentheses, cutting the URL
-// when the window is narrow; the game HUD's column has room for the name
-// alone (connectionLabel joins them where one string is wanted).
+// connectionParts is what the screens call the server: its name as the player
+// knows it (the favorite's label, "context <name>", the LAN party's name) and
+// the URL reached, never with credentials. connectedURL is nc.ConnectedUrl();
+// empty, the configured URL stands in. A plain URL is its own name, the url
+// return then empty.
 func connectionParts(cfg config.Config, connectedURL, favorite string) (name, url string) {
-	u := stripURLUserinfo(connectedURL)
-	if u == "" {
-		u = stripURLUserinfo(cfg.NATSURL)
-	}
+	u := stripURLUserinfo(cmp.Or(connectedURL, cfg.NATSURL))
 	switch {
 	case cfg.RunEmbedded:
 		return embeddedNameOrDefault(cfg.EmbeddedName), u
@@ -504,27 +382,9 @@ func connectionParts(cfg config.Config, connectedURL, favorite string) (name, ur
 	return u, ""
 }
 
-// connectionLabel is connectionParts joined the lobby's way: "<name> (<url>)",
-// or the name alone when there is no URL to add.
-func connectionLabel(cfg config.Config, connectedURL, favorite string) string {
-	return joinLabel(connectionParts(cfg, connectedURL, favorite))
-}
-
-// joinLabel is "<name> (<url>)", or the name alone when no URL is known.
-func joinLabel(name, u string) string {
-	if u == "" {
-		return name
-	}
-	return name + " (" + u + ")"
-}
-
-// stripURLUserinfo returns raw without any user:password@ part. A string that
-// doesn't parse as a URL is returned as is (nc.ConnectedUrl() always parses;
-// this only guards typed-in URLs).
+// stripURLUserinfo drops any user:password@ from a URL; a string that does not
+// parse as one comes back as is.
 func stripURLUserinfo(raw string) string {
-	if raw == "" {
-		return ""
-	}
 	u, err := url.Parse(raw)
 	if err != nil || u.User == nil {
 		return raw
@@ -533,8 +393,8 @@ func stripURLUserinfo(raw string) string {
 	return u.String()
 }
 
-// doLogin runs the (blocking) name-collision check and lobby bring-up off the UI
-// goroutine, then transitions to the lobby screen.
+// doLogin checks the name is free (unless force) and enters the lobby. It
+// blocks: off the UI goroutine.
 func (a *App) doLogin(name string, force bool) {
 	if !force {
 		ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
@@ -553,11 +413,7 @@ func (a *App) doLogin(name string, force bool) {
 		}
 	}
 	if err := a.initLobby(name); err != nil {
-		a.mu.Lock()
-		a.loginErr = err.Error()
-		a.loggingIn = false
-		a.mu.Unlock()
-		a.invalidate()
+		a.loginFailed(err.Error())
 		return
 	}
 	a.mu.Lock()
@@ -566,9 +422,7 @@ func (a *App) doLogin(name string, force bool) {
 	a.screen = screenLobby
 	a.mu.Unlock()
 	a.invalidate()
-	// A share link's landing (share.go): the replay it named opens as soon
-	// as the lobby holds the game's record; the open game it named is
-	// joined as soon as the lobby lists it.
+	// What a share link asked for (share.go).
 	if id := a.takeLinkedReplay(); id != "" {
 		go a.openLinkedReplay(id)
 	} else if id := a.takeLinkedJoin(); id != "" {
@@ -576,8 +430,8 @@ func (a *App) doLogin(name string, force bool) {
 	}
 }
 
-// initLobby mirrors ui.Server.initLobby: create the lobby, start it, wait for the
-// initial KV load, run cleanup, then pump its updates.
+// initLobby starts the lobby, waits for the KV's initial load, runs the
+// cleanup, and starts pumping the lobby's updates.
 func (a *App) initLobby(name string) error {
 	lobbyCtx, lobbyCancel := context.WithCancel(a.ctx)
 	lb := lobby.New(a.js, a.kv, name, name)
@@ -598,53 +452,37 @@ func (a *App) initLobby(name string) error {
 	}
 	cleanCancel()
 
-	// Seed the chat log from the lobby's snapshot rather than starting empty:
-	// the chat consumer replayed the stream's backlog while nothing was
-	// draining lb.Updates (the pump starts below), so those messages' pings
-	// may have been dropped — and without a seed the log would stay empty
-	// until the next live message.
 	a.mu.Lock()
 	a.lobby = lb
 	a.lobbyCancel = lobbyCancel
+	// The backlog's updates may have been dropped: nothing drained lb.Updates
+	// until the pump below.
 	a.chatLog = lb.ChatLog()
-	// A fresh connection starts with the microphone muted, whatever the last
-	// visit ended on (voice.go): from here the mic button's answer follows
-	// the player from the lobby into games and back.
-	a.micOn = false
+	a.micOn = false // a fresh connection starts muted
 	a.mu.Unlock()
 
 	go a.pumpLobby(lobbyCtx, lb)
 	return nil
 }
 
-// createGame creates a game from the wizard's spec (config.GameSpec — the
-// game's shape, its length, the play rules, the agent policy and whether it
-// is invite-only; lobby.CreateGame normalizes it for the mode) and returns
-// its ID; an empty ID means the create failed and lobbyErr says why.
+// createGame creates a game and returns its ID, or "" with lobbyErr saying why
+// it failed.
 func (a *App) createGame(spec config.GameSpec) string {
 	lb := a.getLobby()
 	if lb == nil {
 		return ""
 	}
 	gameID, err := lb.CreateGame(context.Background(), spec)
-	a.mu.Lock()
-	if err != nil {
-		a.lobbyErr = "Couldn't create the game: " + err.Error()
-	} else {
-		a.lobbyErr = ""
-	}
-	a.mu.Unlock()
 	if err != nil {
 		log.Printf("create game: %v", err)
-		a.invalidate()
+		a.setLobbyErr("Couldn't create the game: " + err.Error())
 		return ""
 	}
+	a.setLobbyErr("")
 	return gameID
 }
 
-// deleteGame removes an abandoned game and all its NATS state (game stream,
-// game chat messages, lobby KV listing). Dispatched from the lobby row's
-// Delete button after the player confirms the "Are you sure?" prompt.
+// deleteGame removes an abandoned game and all its NATS state.
 func (a *App) deleteGame(gameID string) {
 	lb := a.getLobby()
 	if lb == nil {
@@ -656,48 +494,38 @@ func (a *App) deleteGame(gameID string) {
 	a.invalidate()
 }
 
-// selfSeat applies the invite picker's "You" row: sel is "" (host without
-// playing — free the seat) or the team index as a string ("0", "1", …;
-// non-teams games always pass "0"). Moving between teams frees the old seat
-// first. Only roster
-// membership changes here — the engine and game screen come later, when the
-// picker sees the game fill and hands the creator over via joinGame.
+// selfSeat applies the invite picker's "You" row: sel is "" to free our seat
+// (host without playing) or the team index, "0" outside teams mode. Only the
+// roster changes here; joinGame follows once the game is full.
 func (a *App) selfSeat(gameID, sel string) {
 	lb := a.getLobby()
 	if lb == nil {
 		return
 	}
+	defer a.invalidate()
 	ctx := context.Background()
 	if sel == "" {
 		if err := lb.UnjoinGame(ctx, gameID); err != nil {
 			log.Printf("free own seat: %v", err)
 		}
-		a.invalidate()
 		return
 	}
 	team, err := strconv.Atoi(sel)
 	if err != nil {
 		return
 	}
-	if g, ok := lb.Games()[gameID]; ok {
-		for _, p := range g.Players {
-			if p.PlayerID == lb.PlayerID() && p.Team != team {
-				if err := lb.UnjoinGame(ctx, gameID); err != nil {
-					log.Printf("move own seat: %v", err)
-					a.invalidate()
-					return
-				}
-			}
+	if p, ok := lb.Games()[gameID].SeatOf(lb.PlayerID()); ok && p.Team != team {
+		if err := lb.UnjoinGame(ctx, gameID); err != nil {
+			log.Printf("move own seat: %v", err)
+			return
 		}
 	}
 	if _, err := lb.JoinGame(ctx, gameID, team); err != nil {
 		log.Printf("take own seat: %v", err)
 	}
-	a.invalidate()
 }
 
-// uninvite retracts a pending invitation (the invitee's pop-up disappears) or
-// dismisses a declined one. Dispatched from the creator's invite-status rows.
+// uninvite retracts a pending invitation or dismisses a declined one.
 func (a *App) uninvite(gameID, inviteeID string) {
 	lb := a.getLobby()
 	if lb == nil {
@@ -709,14 +537,13 @@ func (a *App) uninvite(gameID, inviteeID string) {
 	a.invalidate()
 }
 
-// joinGame mirrors ui.Server.handleJoinGame: join to get our player index, build
-// and start the engine, wire archive-on-finish, and switch to the game screen.
-// team selects which team to join in teams mode (ignored otherwise). A seat
-// refused is logged and returned (ErrTeamFull in particular: someone else
-// grabbed the last one first); the row's Join ignores the return, a game
-// link's landing reports it (openLinkedGame).
+// joinGame takes (or retakes) a seat and opens the game screen on it. team is
+// ignored outside teams mode. The error is only for a game link's landing
+// (openLinkedGame) to report.
 func (a *App) joinGame(gameID string, team int) error {
-	lb := a.getLobby()
+	a.mu.Lock()
+	lb, kv := a.lobby, a.kv
+	a.mu.Unlock()
 	if lb == nil {
 		return errors.New("not in a lobby")
 	}
@@ -740,35 +567,21 @@ func (a *App) joinGame(gameID string, team int) error {
 	}
 
 	e := engine.New(lb.GetJS(), gameID, lb.PlayerID(), opponentID, g.Mode, engine.ModePlayer, res.PlayerIdx, res.Team, res.TeamSlot)
-	e.OnStreamMsg = a.recordStreamMsg // feeds the "Show NATS messages" panel
-	engCtx, engCancel := context.WithCancel(a.ctx)
+	// Only the engine that decided the finish calls this. Its player stays on
+	// the game-over screen like everyone else.
 	e.OnGameFinished = func() {
-		// Archive/clean up the finished game's stream + KV. Do NOT return to the
-		// lobby here: this callback only fires on the player who triggers the
-		// finish (the winner in competitive, the topper in coop), so returning to
-		// the lobby would yank just that one player out while everyone else sits
-		// on the game-over screen. Every player stays on YOU WON!/YOU LOST until
-		// they click Back; only the engine is detached here.
-		archive.ArchiveAndCleanup(context.Background(), a.js, a.kv, e, a.getLobby(), a.snapshotGamePlayers())
+		archive.ArchiveAndCleanup(context.Background(), lb.GetJS(), kv, e, lb, a.snapshotGamePlayers())
 	}
 
-	// Refresh roster after joining so the legend includes us (see handleJoinGame).
+	// The roster read again: it has us now.
 	players := g.NormalizedSeats()
 	if g2, ok := lb.Games()[gameID]; ok {
 		players = g2.NormalizedSeats()
 	}
-
-	a.startGameScreen(e, engCtx, engCancel, players, string(g.Status))
-	e.SetRoster(engineSeats(players))
-	go a.pumpEngine(engCtx, e)
-	if err := e.Start(); err != nil {
-		log.Printf("engine start: %v", err)
-	}
-	a.invalidate()
+	a.runEngine(e, players, string(g.Status))
 	return nil
 }
 
-// spectateGame mirrors ui.Server.handleSpectateGame.
 func (a *App) spectateGame(gameID string) {
 	lb := a.getLobby()
 	if lb == nil {
@@ -779,68 +592,82 @@ func (a *App) spectateGame(gameID string) {
 		return
 	}
 	e := engine.New(lb.GetJS(), gameID, lb.PlayerID(), "", g.Mode, engine.ModeSpectator, 0, 0, 0)
-	e.OnStreamMsg = a.recordStreamMsg // feeds the "Show NATS messages" panel
-	engCtx, engCancel := context.WithCancel(a.ctx)
+	a.runEngine(e, g.NormalizedSeats(), string(g.Status))
+}
 
-	a.startGameScreen(e, engCtx, engCancel, g.NormalizedSeats(), string(g.Status))
-	e.SetRoster(engineSeats(g.NormalizedSeats()))
-	go a.pumpEngine(engCtx, e)
+// runEngine puts a new engine on the game screen and starts it.
+func (a *App) runEngine(e *engine.Engine, players []lobby.PlayerSummary, status string) {
+	e.OnStreamMsg = a.recordStreamMsg
+	// Before the screen has e: pumpLobby pushes it newer rosters from then on.
+	e.SetRoster(engineSeats(players))
+	ctx, cancel := context.WithCancel(a.ctx)
+	a.startGameScreen(e, ctx, cancel, players, status)
+	go a.pumpEngine(ctx, e)
 	if err := e.Start(); err != nil {
-		log.Printf("spectate engine start: %v", err)
+		log.Printf("engine start: %v", err)
+	}
+	if ctx.Err() != nil {
+		e.Stop() // the screen was left before Start: its Stop had nothing to stop
 	}
 	a.invalidate()
 }
 
+// stopEngine stops a game screen's update pump and its engine, if it has one.
+func stopEngine(e *engine.Engine, engCancel context.CancelFunc) {
+	if engCancel != nil {
+		engCancel()
+	}
+	if e != nil {
+		e.Stop()
+	}
+}
+
+// startGameScreen switches to the game screen on e, replacing (and stopping)
+// any engine a double click left there.
 func (a *App) startGameScreen(e *engine.Engine, engCtx context.Context, engCancel context.CancelFunc, players []lobby.PlayerSummary, status string) {
 	a.mu.Lock()
+	oldEng, oldCancel := a.eng, a.engCancel
+	a.resetGame()
 	a.eng = e
 	a.engCancel = engCancel
 	a.gamePlayers = players
 	a.readyPlayers = players
 	a.readyNote = ""
-	if lb := a.lobby; lb != nil {
-		if g, ok := lb.Games()[e.GameID()]; ok {
+	if a.lobby != nil {
+		if g, ok := a.lobby.Games()[e.GameID()]; ok {
 			a.readyNote = g.ReadyBlocker()
 		}
 	}
+	a.gameStatus = status
+	// A rejoin may find our mark still set.
+	a.myReady = slices.ContainsFunc(players, func(p lobby.PlayerSummary) bool { return p.PlayerID == e.PlayerID() && p.Ready })
+	a.screen = screenGame
+	nc := a.nc
+	a.mu.Unlock()
+	stopEngine(oldEng, oldCancel)
+	a.startVoice(e, engCtx, nc) // not under a.mu: it opens the speakers
+}
+
+// resetGame clears what the game screen shows of a game, its log of messages
+// and its board effects included. The rosters stay: an archiver still running
+// reads them (snapshotGamePlayers). a.mu held.
+func (a *App) resetGame() {
 	a.score = 0
 	a.level = game.MinLevel
 	a.teamScores, a.teamLevels = nil, nil
 	a.rtt = 0
-	a.gameStatus = status
+	a.gameStatus = ""
 	a.countdown = -1
-	a.gameOver = false
-	a.gameOverNote = ""
-	a.won = false
+	a.gameOver, a.gameOverNote, a.won = false, "", false
 	a.fireworks = nil
 	a.decidedAt, a.liveRank, a.liveOf, a.liveRankFinal = time.Time{}, 0, 0, false
 	a.confirmLeave = false
-	// Rejoin: our ready mark may still be set from an earlier visit to this
-	// game (leaveCurrentGame clears it, but stay roster-accurate regardless).
-	a.myReady = false
-	if a.lobby != nil {
-		for _, p := range players {
-			if p.PlayerID == a.lobby.PlayerID() {
-				a.myReady = p.Ready
-				break
-			}
-		}
-	}
 	a.resetBoardFX()
 	a.msgLog = nil
 	a.resetMsgGroups()
-	a.screen = screenGame
-	nc := a.nc
-	a.mu.Unlock()
-	// The screen's voice session (voice.go): muted, on the seat's team room
-	// if it has one, torn down with the screen. After the lock — it opens
-	// the speakers.
-	a.startVoice(e, engCtx, nc)
 }
 
-// resetBoardFX clears every client-local board overlay (CAS flashes and the
-// recoil, row strobes, garbage tracking, shake) for a fresh game screen.
-// Caller holds a.mu.
+// resetBoardFX clears every client-local board effect. a.mu held.
 func (a *App) resetBoardFX() {
 	a.flash = map[[2]int]time.Time{}
 	a.casWant = map[[2]int]time.Time{}
@@ -871,32 +698,31 @@ func (a *App) toggleReady() {
 	a.readyPlayers = res.Players
 	a.mu.Unlock()
 	if res.AllReady {
-		go a.runCountdown(eng.GameID())
+		go runCountdown(lb, eng.GameID())
 	}
 	a.invalidate()
 }
 
-// runCountdown mirrors ui.Server.runCountdown: publish 5..0 to the countdown
-// subject then transition the game to in-progress.
-func (a *App) runCountdown(gameID string) {
+// runCountdown publishes 5..0 to the game's countdown subject, then starts it.
+// It outlives the screen it was started from, so it keeps to lb's connection:
+// the app's may be gone, or another server's, by then.
+func runCountdown(lb *lobby.Lobby, gameID string) {
 	ctx := context.Background()
+	publish := func(seconds int) {
+		data, _ := json.Marshal(map[string]int{"seconds": seconds})
+		_, _ = lb.GetJS().Publish(ctx, config.CountdownSubject(gameID), data)
+	}
 	for i := 5; i > 0; i-- {
-		data, _ := json.Marshal(map[string]int{"seconds": i})
-		_, _ = a.js.Publish(ctx, config.CountdownSubject(gameID), data)
+		publish(i)
 		time.Sleep(1 * time.Second)
 	}
-	data, _ := json.Marshal(map[string]int{"seconds": 0})
-	_, _ = a.js.Publish(ctx, config.CountdownSubject(gameID), data)
+	publish(0)
 	time.Sleep(700 * time.Millisecond) // hold "GO!" on screen before the game starts
-
-	lb := a.getLobby()
-	if lb != nil {
-		lb.StartGame(ctx, gameID)
-	}
+	lb.StartGame(ctx, gameID)
 }
 
-// gameAlive reports whether a listing's status still describes a game that can
-// be (re)joined — anything before finished/archived/cancelled.
+// gameAlive reports whether a listing's status is of a game that can still be
+// (re)joined.
 func gameAlive(s config.GameStatus) bool {
 	switch s {
 	case config.GameStatusCreated, config.GameStatusStarting, config.GameStatusInProgress:
@@ -905,65 +731,47 @@ func gameAlive(s config.GameStatus) bool {
 	return false
 }
 
-// rosterHas reports whether the player holds a seat in the listing's roster.
 func rosterHas(g lobby.GameListing, playerID string) bool {
-	for _, p := range g.Players {
-		if p.PlayerID == playerID {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(g.Players, func(p lobby.PlayerSummary) bool { return p.PlayerID == playerID })
 }
 
-// leaveCurrentGame is the "Back to Lobby" action for a seated player: clear
-// our ready mark (leaving the game screen revokes readiness), release presence
-// if the game is over or gone, then return to the lobby screen. The roster
-// seat is KEPT while the game is alive — the lobby row shows it as
-// joined/playing and its Rejoin button comes back in.
+// leaveCurrentGame is a seated player's Back to Lobby. It clears our ready
+// mark, and keeps the seat of a game still alive (the lobby row then offers
+// Rejoin), except in a running open game, whose seats are anyone's.
 //
-// Gates on InitialMode, not Mode: a topped-out player's engine has already
-// transitioned to spectating, but they still hold a seat (and a presence
-// status) that leaving must settle — Mode would skip them and strand their
-// presence on "in game" forever.
+// It asks InitialMode, not Mode: a topped-out player's engine is spectating
+// already, but still holds a seat to settle.
 func (a *App) leaveCurrentGame() {
 	lb := a.getLobby()
 	eng := a.getEngine()
 	if lb != nil && eng != nil && eng.InitialMode() != engine.ModeSpectator {
+		ctx := context.Background()
 		gameID := eng.GameID()
 		a.mu.Lock()
 		wasReady := a.myReady
 		metaStatus := config.GameStatus(a.gameStatus)
 		a.mu.Unlock()
 		if wasReady {
-			if err := lb.SetReady(context.Background(), gameID, false); err != nil {
+			if err := lb.SetReady(ctx, gameID, false); err != nil {
 				log.Printf("clear ready on leave: %v", err)
 			}
 		}
 		g, ok := lb.Games()[gameID]
 		if ok && g.Dynamic() && metaStatus == config.GameStatusInProgress && rosterHas(g, lb.PlayerID()) {
-			// Out of a running OPEN game: the falling piece comes off the
-			// board first (CAS with retry — it is ours, nothing else moves
-			// it), then the seat is freed for anyone. The lobby lists the
-			// game to join again, not to rejoin.
-			eng.VacateOwnPiece(context.Background())
-			if err := lb.UnjoinGame(context.Background(), gameID); err != nil {
+			// The falling piece comes off the board before the seat is freed.
+			eng.VacateOwnPiece(ctx)
+			if err := lb.UnjoinGame(ctx, gameID); err != nil {
 				log.Printf("leave open game: %v", err)
 			}
-			a.returnToLobby()
-			return
-		}
-		// Presence: while we still hold a seat in a live game we stay marked
-		// in-game (and thus un-invitable); once the game is done or gone we are
-		// back to a plain lobby player.
-		if releaseSeatOnLeave(g, ok, metaStatus, lb.PlayerID()) {
-			_ = lb.LeaveGame(context.Background(), gameID)
+		} else if releaseSeatOnLeave(g, ok, metaStatus, lb.PlayerID()) {
+			_ = lb.LeaveGame(ctx, gameID)
 		}
 	}
 	a.returnToLobby()
 }
 
-// currentGameOpen reports whether the game on screen is an open one — its
-// seats anyone's at any time, so leaving frees ours.
+// currentGameOpen reports whether the game on screen is an open one: leaving
+// it frees our seat.
 func (a *App) currentGameOpen() bool {
 	lb := a.getLobby()
 	eng := a.getEngine()
@@ -974,13 +782,10 @@ func (a *App) currentGameOpen() bool {
 	return ok && g.Dynamic()
 }
 
-// releaseSeatOnLeave decides whether leaving the game screen releases lobby
-// presence (back to "in lobby") rather than keeping the in-game seat marker.
-// The KV listing alone cannot answer it: its status never advances past
-// created/starting (the game meta carries the live status), so a just-finished
-// game still looks alive there until the archiver deletes the listing seconds
-// later. The engine-reported meta status closes that gap — every client's meta
-// consumer sees "finished" the moment the finish transition lands.
+// releaseSeatOnLeave decides whether leaving the game screen puts our presence
+// back to "in lobby", or keeps us marked in-game (and un-invitable). A game
+// just finished still looks alive in the listing until the archiver deletes
+// it, hence the game meta's own status as well.
 func releaseSeatOnLeave(g lobby.GameListing, found bool, metaStatus config.GameStatus, playerID string) bool {
 	switch metaStatus {
 	case config.GameStatusFinished, config.GameStatusArchived, config.GameStatusCancelled:
@@ -989,31 +794,14 @@ func releaseSeatOnLeave(g lobby.GameListing, found bool, metaStatus config.GameS
 	return !found || !gameAlive(g.Status) || !rosterHas(g, playerID)
 }
 
-// returnToLobby stops the active engine and returns to the lobby screen. Safe to
-// call more than once.
+// returnToLobby stops the game screen's engine and voice and goes back to the
+// lobby. Safe to call more than once.
 func (a *App) returnToLobby() {
 	a.mu.Lock()
-	eng := a.eng
-	cancel := a.engCancel
-	v := a.voice
-	a.eng = nil
-	a.engCancel = nil
+	eng, cancel, v := a.eng, a.engCancel, a.voice
+	a.eng, a.engCancel = nil, nil
 	a.voice, a.voiceRoom = nil, ""
-	a.gameOver = false
-	a.gameOverNote = ""
-	a.won = false
-	a.fireworks = nil
-	a.decidedAt, a.liveRank, a.liveOf, a.liveRankFinal = time.Time{}, 0, 0, false
-	a.confirmLeave = false
-	a.countdown = -1
-	a.score = 0
-	a.level = game.MinLevel
-	a.teamScores, a.teamLevels = nil, nil
-	a.rtt = 0
-	a.gameStatus = ""
-	a.resetBoardFX()
-	a.msgLog = nil
-	a.resetMsgGroups()
+	a.resetGame()
 	if a.lobby != nil {
 		a.screen = screenLobby
 	} else {
@@ -1021,51 +809,40 @@ func (a *App) returnToLobby() {
 	}
 	a.mu.Unlock()
 
-	if cancel != nil {
-		cancel()
-	}
-	if eng != nil {
-		eng.Stop()
-	}
+	stopEngine(eng, cancel)
 	if v != nil {
 		v.Stop()
 	}
 	a.invalidate()
 }
 
-// quit leaves the lobby and returns to the combined login screen. The
-// app-owned NATS connection is dropped too, so the player lands back on the
-// connection picker and can log in to a different server (runs off the UI
-// goroutine — the quit button dispatches with `go a.quit()`).
+// quit leaves the lobby and its server for the login screen. It blocks: off
+// the UI goroutine.
 func (a *App) quit() {
 	a.mu.Lock()
-	lb := a.lobby
-	lobbyCancel := a.lobbyCancel
-	v := a.voice
-	a.lobby = nil
-	a.lobbyCancel = nil
-	a.voice = nil
-	a.voiceRoom = ""
+	lb, lobbyCancel := a.lobby, a.lobbyCancel
+	a.lobby, a.lobbyCancel = nil, nil
 	a.screen = screenLogin
-	a.connRefreshed = false // the connection page opens afresh: refresh the favorites again
+	a.connRefreshed = false // the connection page refreshes the favorites again
 	a.mu.Unlock()
-	if v != nil {
-		v.Stop() // the lobby's voice, before the connection it publishes on is drained
-	}
+	a.stopVoice()
+	leaveLobby(lb, lobbyCancel)
+	a.disconnect()
+	a.invalidate()
+}
 
+// leaveLobby stops a lobby, if there is one, deleting our presence first so
+// that the others see us go now rather than at its TTL.
+func leaveLobby(lb *lobby.Lobby, lobbyCancel context.CancelFunc) {
 	if lb != nil {
-		// Delete our presence NOW (connection still up) so other clients get an
-		// immediate KV delete event, rather than waiting for the presence TTL.
-		leaveCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		lb.Leave(leaveCtx)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		lb.Leave(ctx)
 		cancel()
 		lb.Stop()
 	}
 	if lobbyCancel != nil {
 		lobbyCancel()
 	}
-	a.disconnect()
-	a.invalidate()
 }
 
 func (a *App) sendChat(text string) {
@@ -1078,9 +855,8 @@ func (a *App) sendChat(text string) {
 	}
 }
 
-// sendGameChat routes one game-screen chat line: a leading "@lobby" sends the
-// rest to the lobby chat (visible to everyone), anything else to this game's
-// chat subject (visible only to the game's players and spectators).
+// sendGameChat sends a game screen's chat line to that game's chat, or to the
+// lobby's if it starts with "@lobby".
 func (a *App) sendGameChat(eng *engine.Engine, text string) {
 	lb := a.getLobby()
 	if lb == nil {
@@ -1088,9 +864,7 @@ func (a *App) sendGameChat(eng *engine.Engine, text string) {
 	}
 	if rest, ok := strings.CutPrefix(text, "@lobby"); ok {
 		if rest = strings.TrimSpace(rest); rest != "" {
-			if err := lb.SendChat(context.Background(), rest); err != nil {
-				log.Printf("send lobby chat: %v", err)
-			}
+			a.sendChat(rest)
 		}
 		return
 	}
@@ -1100,49 +874,22 @@ func (a *App) sendGameChat(eng *engine.Engine, text string) {
 	}
 }
 
-// teardown stops the engine and lobby when the window closes, and drains the
-// NATS connection if the app dialed it itself (picker path).
+// teardown stops everything when the window closes.
 func (a *App) teardown() {
 	a.mu.Lock()
-	eng := a.eng
-	engCancel := a.engCancel
-	lb := a.lobby
-	lobbyCancel := a.lobbyCancel
-	nc := a.nc
-	srv := a.embSrv
-	web := a.webSrv
-	v := a.voice
-	gp := a.gamepad // kept, not cleared: the frame reads it unlocked, and Stop is idempotent
-	a.eng = nil
-	a.lobby = nil
-	a.nc = nil
-	a.embSrv = nil
-	a.webSrv = nil
-	a.voice = nil
+	eng, engCancel := a.eng, a.engCancel
+	lb, lobbyCancel := a.lobby, a.lobbyCancel
+	nc, srv, web := a.nc, a.embSrv, a.webSrv
+	gp := a.gamepad // not cleared: the frame reads it unlocked, and Stop is idempotent
+	a.eng, a.lobby, a.nc, a.embSrv, a.webSrv = nil, nil, nil, nil, nil
 	a.mu.Unlock()
 
-	if engCancel != nil {
-		engCancel()
-	}
-	if eng != nil {
-		eng.Stop()
-	}
-	if v != nil {
-		v.Stop()
-	}
+	stopEngine(eng, engCancel)
+	a.stopVoice()
 	if gp != nil {
 		gp.Stop()
 	}
-	if lb != nil {
-		// Remove our presence before draining so watchers see us leave at once.
-		leaveCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		lb.Leave(leaveCtx)
-		cancel()
-		lb.Stop()
-	}
-	if lobbyCancel != nil {
-		lobbyCancel()
-	}
+	leaveLobby(lb, lobbyCancel)
 	if nc != nil {
 		nc.Drain()
 	}

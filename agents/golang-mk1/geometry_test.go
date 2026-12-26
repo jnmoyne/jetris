@@ -2,10 +2,7 @@ package main
 
 import "testing"
 
-// TestSharedHeight pins the shared board's height rule the agent plays on:
-// the standard 24 rows (4 of headroom over 20 visible) for one seat and the
-// game's extra_rows more for every seat after it, clamped like the engine
-// clamps it; a Game that never read a meta answers the standard board.
+// 24 rows for one seat, extra_rows more for every seat after it, clamped.
 func TestSharedHeight(t *testing.T) {
 	for _, tc := range []struct{ seats, extra, want int }{
 		{1, 0, 24}, {1, 10, 24}, {2, 0, 24}, {2, 5, 29}, {3, 5, 34}, {4, 4, 36},

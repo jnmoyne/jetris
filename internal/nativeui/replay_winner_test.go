@@ -1,8 +1,5 @@
 package nativeui
 
-// The replay ending: the winner reveal that crowns the winning board and
-// the summary line that keeps the ending back until then.
-
 import (
 	"image"
 	"strings"
@@ -24,7 +21,7 @@ func TestTrophyTierFor(t *testing.T) {
 			t.Errorf("rank %d: tier %d, want %d", rank, got, tier)
 		}
 	}
-	// Every tier has a look; only the plain cup goes uncaptioned.
+	// Only the plain cup has no caption.
 	for tier := tierPlain; tier <= tierLegendary; tier++ {
 		st := tier.style()
 		if st.metal.A == 0 || st.caption.A == 0 {
@@ -37,7 +34,7 @@ func TestTrophyTierFor(t *testing.T) {
 }
 
 func TestReplayWinnersAndVerdict(t *testing.T) {
-	// Competitive: the surviving player's board (boards are in sorted-ID order).
+	// Competitive.
 	rv := newReplayView(sampleReplayRecord())
 	won, banner := replayWinners(rv)
 	if !won[rv.byPlayer["alice"]] || len(won) != 1 || banner != "WINNER" {
@@ -46,7 +43,7 @@ func TestReplayWinnersAndVerdict(t *testing.T) {
 	if v := replayVerdict(rv.rec); v != "ALICE WINS!" {
 		t.Errorf("competitive verdict %q", v)
 	}
-	// Teams: the winning team's board.
+	// Teams.
 	rv = newReplayView(sampleTeamsReplayRecord())
 	won, banner = replayWinners(rv)
 	if !won[1] || len(won) != 1 || banner != "WINNERS" {
@@ -55,7 +52,7 @@ func TestReplayWinnersAndVerdict(t *testing.T) {
 	if v := replayVerdict(rv.rec); v != "TEAM B WINS!" {
 		t.Errorf("teams verdict %q", v)
 	}
-	// Cooperative: the one shared board, the run's score as the verdict.
+	// Cooperative.
 	rv = newReplayView(sampleCoopReplayRecord())
 	won, banner = replayWinners(rv)
 	if !won[0] || len(won) != 1 || banner != "GAME OVER" {
@@ -83,7 +80,7 @@ func TestReplayWinnersAndVerdict(t *testing.T) {
 	if v := replayVerdict(rec); v != "DRAW" {
 		t.Errorf("teams draw verdict %q", v)
 	}
-	// Two survivors (a simultaneous finish that still names winners) share the verdict.
+	// Two winners.
 	rec = sampleReplayRecord()
 	rec.Players[1].Winner = true
 	if v := replayVerdict(rec); v != "ALICE & BOB WIN!" {
@@ -91,7 +88,6 @@ func TestReplayWinnersAndVerdict(t *testing.T) {
 	}
 }
 
-// joinSpans flattens a summary line's text for substring checks.
 func joinSpans(spans []span) string {
 	var b strings.Builder
 	for _, s := range spans {
@@ -112,7 +108,7 @@ func findSpan(spans []span, sub string) (span, bool) {
 func TestReplaySummaryKeepsTheEndingBack(t *testing.T) {
 	rec := sampleReplayRecord()
 
-	// Before the reveal: the players in their board colors, no scores, no trophy.
+	// Before the reveal.
 	hidden := replaySummary(rec, false)
 	txt := joinSpans(hidden)
 	if strings.Contains(txt, winnerMark) || strings.Contains(txt, "4200") || strings.Contains(txt, "lvl") {
@@ -130,8 +126,7 @@ func TestReplaySummaryKeepsTheEndingBack(t *testing.T) {
 		t.Errorf("bob before the reveal = %+v, want his board color", bob)
 	}
 
-	// Revealed: the winner gold, bold italic and trophied with the scores
-	// out; the beaten player keeps their color.
+	// Revealed.
 	shown := replaySummary(rec, true)
 	alice, _ = findSpan(shown, "alice")
 	if !strings.HasPrefix(alice.text, winnerMark) || !strings.Contains(alice.text, "4200 (lvl 4)") || alice.col != colGold || !alice.emph {
@@ -142,7 +137,7 @@ func TestReplaySummaryKeepsTheEndingBack(t *testing.T) {
 		t.Errorf("bob revealed = %+v, want his board color, plain, with his score", bob)
 	}
 
-	// Teams: the team headers carry the reveal; members ride their team's color.
+	// Teams: the headers carry the reveal.
 	teams := sampleTeamsReplayRecord()
 	txt = joinSpans(replaySummary(teams, false))
 	if strings.Contains(txt, winnerMark) || strings.Contains(txt, "4200") {
@@ -161,8 +156,7 @@ func TestReplaySummaryKeepsTheEndingBack(t *testing.T) {
 	}
 }
 
-// renderAt lays the app out at a given frame time (renderOnce leaves the
-// clock at zero, which parks the show before its first frame).
+// renderAt is renderOnce at a given frame time, for the show's clock.
 func renderAt(t *testing.T, a *App, now time.Time) {
 	t.Helper()
 	var ops op.Ops
@@ -177,8 +171,8 @@ func renderAt(t *testing.T, a *App, now time.Time) {
 	}
 }
 
-// The ending renders through every tier and mode — including a draw, and
-// the frame before the show starts — without panicking.
+// The ending renders in every tier and mode, a draw and the time before the show
+// starts included.
 func TestReplayEndingRenders(t *testing.T) {
 	draw := sampleTeamsReplayRecord()
 	draw.WinningTeam = -1

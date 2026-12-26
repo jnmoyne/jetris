@@ -16,12 +16,30 @@ import (
 	"jetris/internal/testutil"
 )
 
-// End to end over a real server, against a real game: a competitive engine
-// plays a countdown, a piece and a line clear onto its stream; the stream is
-// copied into the replay stream the way the archiver copies it; and the replay
-// screen loads that copy whole. What the player then holds must be the game
-// itself — the countdown it opens on, a marker where the line went, and, at
-// the end of the timeline, the very board the engine finished with.
+// loadReplay loads a game's replay as the screen does.
+func loadReplay(t *testing.T, js jetstream.JetStream, rec config.ArchiveRecord) *replayView {
+	t.Helper()
+	a := newTestApp()
+	a.js = js
+	rv := newReplayView(rec)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	rv.cancel = cancel
+	go a.runReplayLoad(ctx, rv)
+	waitUntil(t, time.Minute, func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if rv.err != "" {
+			t.Fatalf("load failed: %s", rv.err)
+		}
+		return rv.tl != nil
+	}, "the replay to load")
+	return rv
+}
+
+// A real engine plays a countdown, a piece and a line clear, the game is copied
+// to the replay stream as the archiver does, and the screen's load gives back the
+// same game.
 func TestReplayLoadsRealGame(t *testing.T) {
 	const gameID = "g-replay-load"
 	url, _ := testutil.StartServer(t)
@@ -35,7 +53,7 @@ func TestReplayLoadsRealGame(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := natspkg.CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -47,13 +65,10 @@ func TestReplayLoadsRealGame(t *testing.T) {
 	if err := natspkg.PublishMeta(ctx, js, gameID, data, 0); err != nil {
 		t.Fatal(err)
 	}
-	// The board the game will start on: the bottom row filled everywhere but
-	// the I piece's landing columns, so one hard drop completes it. Written
-	// before the countdown, as the pre-game setup it stands in for.
 	bottom := config.TotalRows - 1
 	for c := 0; c < config.StandardWidth; c++ {
 		if c >= 3 && c <= 6 {
-			continue // the I piece's landing columns
+			continue
 		}
 		payload, _ := game.Cell{Occupied: true, PieceType: game.PieceL, PlayerIdx: 0}.Marshal()
 		if _, err := natspkg.PublishCellsAtomicallyNoCAS(ctx, js, []natspkg.CellUpdate{{
@@ -62,9 +77,7 @@ func TestReplayLoadsRealGame(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// The countdown, at a fifth of its real pace so the test is not five
-	// seconds of waiting for it.
-	const gap = 200 * time.Millisecond
+	const gap = 200 * time.Millisecond // a fifth of the countdown's real pace
 	for _, n := range []int{3, 2, 1, 0} {
 		payload, _ := json.Marshal(map[string]int{"seconds": n})
 		if _, err := js.Publish(ctx, config.CountdownSubject(gameID), payload); err != nil {
@@ -72,7 +85,6 @@ func TestReplayLoadsRealGame(t *testing.T) {
 		}
 		time.Sleep(gap)
 	}
-	// The game starts, and is played: one hard drop, one line.
 	_, metaSeq, err := natspkg.FetchGameMeta(ctx, js, gameID)
 	if err != nil {
 		t.Fatal(err)
@@ -99,25 +111,9 @@ func TestReplayLoadsRealGame(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The load, exactly as the screen runs it.
-	a := newTestApp()
-	a.js = js
-	rec := config.ArchiveRecord{GameID: gameID, Mode: config.ModeCompetitive, PlayerCount: 2,
+	rv := loadReplay(t, js, config.ArchiveRecord{GameID: gameID, Mode: config.ModeCompetitive, PlayerCount: 2,
 		StartedAt: meta.StartedAt, FinishedAt: time.Now(), WinningTeam: -1,
-		Players: []config.PlayerResult{{PlayerID: "p1", Winner: true}, {PlayerID: "p2"}}}
-	rv := newReplayView(rec)
-	loadCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	rv.cancel = cancel
-	go a.runReplayLoad(loadCtx, rv)
-	waitUntil(t, 20*time.Second, func() bool {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if rv.err != "" {
-			t.Fatalf("load failed: %s", rv.err)
-		}
-		return rv.tl != nil
-	}, "the replay to load")
+		Players: []config.PlayerResult{{PlayerID: "p1", Winner: true}, {PlayerID: "p2"}}})
 
 	tl := rv.tl
 	if rv.total == 0 || rv.loaded != rv.total {
@@ -127,11 +123,8 @@ func TestReplayLoadsRealGame(t *testing.T) {
 		t.Error("a loaded replay does not start playing")
 	}
 
-	// Every message of the copy is in the timeline, cut into transactions
-	// on the batch ids the copy carries: the engine's lock is a batch of
-	// several cells under one id, and the clear's event a publish of its
-	// own.
-	if len(tl.msgs) != rv.total { // the marker counts the copy, itself excluded
+	// Every message is there, cut into transactions by the copy's batch ids.
+	if len(tl.msgs) != rv.total {
 		t.Errorf("%d messages kept, want the copy's %d", len(tl.msgs), rv.total)
 	}
 	batches := 0
@@ -144,8 +137,6 @@ func TestReplayLoadsRealGame(t *testing.T) {
 		t.Errorf("no multi-message transaction with a batch id among %d transactions: the copy lost the ids", len(tl.txns))
 	}
 
-	// The countdown it opens on: four numbers, ≈gap apart, ending before the
-	// game does.
 	if len(tl.counts) != 4 {
 		t.Fatalf("countdown = %+v, want 3-2-1-GO", tl.counts)
 	}
@@ -167,7 +158,6 @@ func TestReplayLoadsRealGame(t *testing.T) {
 		t.Error("the countdown is still showing at the end of the replay")
 	}
 
-	// The clear the game actually made, on the board that made it.
 	if len(tl.marks) != 1 {
 		t.Fatalf("clear markers = %+v, want the one line the hard drop cleared", tl.marks)
 	}
@@ -175,21 +165,18 @@ func TestReplayLoadsRealGame(t *testing.T) {
 		t.Errorf("marker = %+v, want one line on board 0 inside the game", m)
 	}
 
-	// And the boards themselves: seeked to the end, the replay holds the
-	// locked cells the engine finished with, cell for cell.
+	// At the end the replay has the board the engine finished with.
 	rv.seek(tl.dur)
 	for r := 0; r < final.Height; r++ {
 		for c := 0; c < final.Width; c++ {
 			want := final.Rows[r].Cells[c]
 			got := rv.boards[0].rows[r].Cells[c]
-			if lockedEq(want, got) {
-				continue
+			if !lockedEq(want, got) {
+				t.Fatalf("replayed board differs from the engine's at row %d col %d: %+v, want %+v", r, c, got, want)
 			}
-			t.Fatalf("replayed board differs from the engine's at row %d col %d: %+v, want %+v", r, c, got, want)
 		}
 	}
-	// Rewinding puts the opening board back: the row as it was pre-filled,
-	// before the piece that completed it ever fell.
+	// Rewound, it has the pre-filled row back.
 	rv.seek(0)
 	for r := 0; r < final.Height; r++ {
 		for c := 0; c < final.Width; c++ {
@@ -201,17 +188,15 @@ func TestReplayLoadsRealGame(t *testing.T) {
 	}
 }
 
-// lockedEq compares two cells by what a settled board is made of — a piece
-// still falling when the recording ended is the engine's business, not the
-// replay's.
-func lockedEq(a, b game.Cell) bool {
-	if a.Occupied && a.Active {
+// lockedEq compares two cells of a settled board. Where want is still falling,
+// anything goes: the recording had ended.
+func lockedEq(want, got game.Cell) bool {
+	if want.Occupied && want.Active {
 		return true
 	}
-	return a.Occupied == b.Occupied && a.PieceType == b.PieceType && a.Adversarial == b.Adversarial
+	return want.Occupied == got.Occupied && want.PieceType == got.PieceType && want.Adversarial == got.Adversarial
 }
 
-// waitUntil polls cond until it holds or the deadline passes.
 func waitUntil(t *testing.T, d time.Duration, cond func() bool, what string) {
 	t.Helper()
 	deadline := time.Now().Add(d)
@@ -224,13 +209,8 @@ func waitUntil(t *testing.T, d time.Duration, cond func() bool, what string) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// A game is replayed on the board it was PLAYED on, and the recording is what
-// says how tall that was — not the roster. Here a two-player game's stream
-// holds cells down to row 32, on a board taller than today's and taller than
-// any rule of thumb from its player count would give; its record carries no
-// height at all. The load measures the boards off the replay stream first, so
-// every one of those rows is there when the cells arrive, and the deepest
-// cell lands where it was written.
+// The boards are as tall as the recording says: here a two-player game's cells go
+// down to row 32, taller than today's boards, and its record says nothing.
 func TestReplayBoardHeightComesFromTheStream(t *testing.T) {
 	const gameID = "g-replay-tall"
 	const bottom = 32 // the last row the game wrote: a 33-row board
@@ -245,7 +225,7 @@ func TestReplayBoardHeightComesFromTheStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := natspkg.CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 	meta := config.GameMeta{GameID: gameID, Mode: config.ModeCompetitive, PlayerCount: 2,
@@ -266,24 +246,9 @@ func TestReplayBoardHeightComesFromTheStream(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a := newTestApp()
-	a.js = js
-	rec := config.ArchiveRecord{GameID: gameID, Mode: config.ModeCompetitive, PlayerCount: 2,
+	rv := loadReplay(t, js, config.ArchiveRecord{GameID: gameID, Mode: config.ModeCompetitive, PlayerCount: 2,
 		StartedAt: meta.StartedAt, FinishedAt: time.Now(), WinningTeam: -1,
-		Players: []config.PlayerResult{{PlayerID: "p1", Winner: true}, {PlayerID: "p2"}}}
-	rv := newReplayView(rec)
-	loadCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	rv.cancel = cancel
-	go a.runReplayLoad(loadCtx, rv)
-	waitUntil(t, 20*time.Second, func() bool {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if rv.err != "" {
-			t.Fatalf("load failed: %s", rv.err)
-		}
-		return rv.tl != nil
-	}, "the replay to load")
+		Players: []config.PlayerResult{{PlayerID: "p1", Winner: true}, {PlayerID: "p2"}}})
 
 	if len(rv.boards) != 2 {
 		t.Fatalf("boards = %d, want one per player", len(rv.boards))

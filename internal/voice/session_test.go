@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"math/rand"
+	"slices"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,24 +15,21 @@ import (
 	"jetris/internal/testutil"
 )
 
-// A session on a real server, on a fake device, for the tests below.
+// rig is a session on a real server and a fake device.
 type rig struct {
-	t    *testing.T
 	nc   *nats.Conn
 	dev  *FakeDevice
 	sess *Session
 }
 
-func startRig(t *testing.T, url string, cfg Config, dev *FakeDevice) *rig {
+func startRig(t *testing.T, url string, cfg Config) *rig {
 	t.Helper()
 	nc, err := nats.Connect(url)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	if dev == nil {
-		dev = &FakeDevice{}
-	}
+	dev := &FakeDevice{}
 	s := New(cfg, dev)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -43,11 +40,11 @@ func startRig(t *testing.T, url string, cfg Config, dev *FakeDevice) *rig {
 	if err := nc.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	return &rig{t: t, nc: nc, dev: dev, sess: s}
+	return &rig{nc: nc, dev: dev, sess: s}
 }
 
-// speak feeds n frames of a tone through the rig's microphone, a frame
-// every few milliseconds so the far side's jitter buffer sees a stream.
+// speak feeds the frames to the microphone, paced: the far side's jitter buffer
+// has to see a stream.
 func (r *rig) speak(frames [][]int16) {
 	for _, f := range frames {
 		r.dev.Feed(f)
@@ -55,8 +52,7 @@ func (r *rig) speak(frames [][]int16) {
 	}
 }
 
-// hears reports whether pulling n frames from the rig's speakers yields
-// anything above -40 dBFS.
+// hears reports whether n frames of the speakers hold any sound.
 func (r *rig) hears(n int) bool {
 	for i := 0; i < n; i++ {
 		if LevelDb(r.dev.Pull()) > -40 {
@@ -87,34 +83,13 @@ func speakerIDs(s Snapshot) []string {
 	return ids
 }
 
-// Alice talks with an open microphone; bob hears her, lists her as speaking,
-// and alice never lists herself. Every packet but the first carries no start
-// flag.
 func TestSessionAliceToBob(t *testing.T) {
 	url, _ := testutil.StartServer(t)
 	game := "game-1"
-	alice := startRig(t, url, Config{GameID: game, PlayerID: "alice", Team: -1, GateDb: 0, Listen: true}, nil)
-	bob := startRig(t, url, Config{GameID: game, PlayerID: "bob", Team: -1, GateDb: 12, Listen: true}, nil)
+	alice := startRig(t, url, Config{GameID: game, PlayerID: "alice", Team: -1, GateDb: 0, Listen: true})
+	bob := startRig(t, url, Config{GameID: game, PlayerID: "bob", Team: -1, GateDb: 12, Listen: true})
 
-	var packets, starts atomic.Int32
-	tap, err := bob.nc.Subscribe(config.VoiceAnySubjectFilter(game), func(m *nats.Msg) {
-		p, err := Unmarshal(m.Data)
-		if err != nil {
-			t.Errorf("bad packet on %s: %v", m.Subject, err)
-			return
-		}
-		packets.Add(1)
-		if p.Flags&FlagStart != 0 {
-			starts.Add(1)
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tap.Unsubscribe()
-	if err := bob.nc.Flush(); err != nil {
-		t.Fatal(err)
-	}
+	sent := tap(t, bob.nc, config.VoiceAnySubjectFilter(game))
 
 	alice.sess.SetMuted(false)
 	if alice.sess.Muted() || !alice.dev.Capturing() {
@@ -122,9 +97,11 @@ func TestSessionAliceToBob(t *testing.T) {
 	}
 	alice.speak(SineFrames(440, -20, 50))
 
-	eventually(t, "bob to receive alice's packets", func() bool { return packets.Load() >= 50 })
-	if got := starts.Load(); got != 1 {
-		t.Fatalf("%d packets carried the start flag, want exactly the first", got)
+	eventually(t, "bob to receive alice's packets", func() bool { return len(sent.all()) >= 50 })
+	for i, p := range sent.all() {
+		if (p.Flags&FlagStart != 0) != (i == 0) {
+			t.Fatalf("packet %d has flags %#x, want the start flag on the first alone", i, p.Flags)
+		}
 	}
 	if !bob.hears(60) {
 		t.Fatal("bob's speakers stayed silent while alice talked")
@@ -144,47 +121,30 @@ func TestSessionAliceToBob(t *testing.T) {
 	eventually(t, "the speaker mark to expire", func() bool { return len(bob.sess.Snapshot().Speakers) == 0 })
 }
 
-// With the gate up, silence publishes nothing; the onset goes out with the
-// two frames before it (the pre-roll), the first of them opening the spurt.
+// Silence publishes nothing; an onset goes out after the two frames before it.
 func TestSessionGateAndPreRoll(t *testing.T) {
 	url, _ := testutil.StartServer(t)
 	game := "game-2"
-	alice := startRig(t, url, Config{GameID: game, PlayerID: "alice", Team: -1, GateDb: 12, Listen: true}, nil)
+	alice := startRig(t, url, Config{GameID: game, PlayerID: "alice", Team: -1, GateDb: 12, Listen: true})
 
-	var mu chanPackets
-	tap, err := alice.nc.Subscribe(config.VoiceSubjectFilter(game), func(m *nats.Msg) {
-		p, err := Unmarshal(m.Data)
-		if err != nil {
-			return
-		}
-		mu.add(p)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tap.Unsubscribe()
-	if err := alice.nc.Flush(); err != nil {
-		t.Fatal(err)
-	}
+	sent := tap(t, alice.nc, config.VoiceSubjectFilter(game))
 
 	alice.sess.SetMuted(false)
 	// A quiet room, long enough for the floor to settle; then a voice.
 	alice.speak(SineFrames(200, -70, 40))
 	time.Sleep(50 * time.Millisecond)
-	if n := mu.count(); n != 0 {
+	if n := len(sent.all()); n != 0 {
 		t.Fatalf("%d packets published from a quiet room", n)
 	}
 	if alice.sess.Snapshot().Talking {
 		t.Fatal("the gate opened on room noise")
 	}
 	alice.speak(SineFrames(440, -20, 20))
-	eventually(t, "the onset to publish", func() bool { return mu.count() >= 20 })
-	got := mu.all()
+	eventually(t, "the onset to publish", func() bool { return len(sent.all()) >= 20 })
+	got := sent.all()
 	if got[0].Flags&FlagStart == 0 {
 		t.Fatal("the first published packet does not open the spurt")
 	}
-	// The first packet is a pre-roll frame: two sequence numbers before the
-	// loud frame's, and quiet.
 	if got[2].Seq != got[0].Seq+2 {
 		t.Fatalf("pre-roll seqs %d,%d,%d are not consecutive", got[0].Seq, got[1].Seq, got[2].Seq)
 	}
@@ -204,15 +164,14 @@ func TestSessionGateAndPreRoll(t *testing.T) {
 	}
 }
 
-// Teams: alice on team 0 in her team's room reaches her teammate carol and
-// the spectator dave, not bob on team 1 — until she switches to everyone.
+// A team's room reaches teammates and spectators, not the other team.
 func TestSessionTeamRooms(t *testing.T) {
 	url, _ := testutil.StartServer(t)
 	game := "game-3"
-	alice := startRig(t, url, Config{GameID: game, PlayerID: "alice", Team: 0, GateDb: 0, Listen: true}, nil)
-	bob := startRig(t, url, Config{GameID: game, PlayerID: "bob", Team: 1, GateDb: 0, Listen: true}, nil)
-	carol := startRig(t, url, Config{GameID: game, PlayerID: "carol", Team: 0, GateDb: 0, Listen: true}, nil)
-	dave := startRig(t, url, Config{GameID: game, PlayerID: "dave", Team: -1, Spectator: true, GateDb: 0, Listen: true}, nil)
+	alice := startRig(t, url, Config{GameID: game, PlayerID: "alice", Team: 0, GateDb: 0, Listen: true})
+	bob := startRig(t, url, Config{GameID: game, PlayerID: "bob", Team: 1, GateDb: 0, Listen: true})
+	carol := startRig(t, url, Config{GameID: game, PlayerID: "carol", Team: 0, GateDb: 0, Listen: true})
+	dave := startRig(t, url, Config{GameID: game, PlayerID: "dave", Team: -1, Spectator: true, GateDb: 0, Listen: true})
 
 	if alice.sess.Snapshot().Channel != ChannelTeam {
 		t.Fatal("a seated player in a teams game does not start in the team room")
@@ -240,7 +199,7 @@ func TestSessionTeamRooms(t *testing.T) {
 	if !bob.hears(40) {
 		t.Fatal("bob's speakers stayed silent on the all room")
 	}
-	// A spectator's own frames go to everyone.
+	// A spectator talks to everyone.
 	dave.sess.SetMuted(false)
 	dave.speak(SineFrames(440, -20, 30))
 	eventually(t, "alice to hear the spectator", func() bool {
@@ -249,10 +208,8 @@ func TestSessionTeamRooms(t *testing.T) {
 	})
 }
 
-// Offline (no connection): a microphone that will not open leaves the player
-// muted with the reason; "Play voice" off silences the speakers but keeps
-// the mark; a device that will not open at all is reported and the rest
-// still works.
+// Without a connection: a refused microphone, "Play voice" off, and a device
+// that does not open.
 func TestSessionOffline(t *testing.T) {
 	dev := &FakeDevice{CaptureErr: errors.New("microphone permission denied")}
 	s := New(Config{GameID: "g", PlayerID: "alice", Team: -1, GateDb: 12, Listen: true}, dev)
@@ -271,7 +228,6 @@ func TestSessionOffline(t *testing.T) {
 		t.Fatalf("snapshot after a refusal = %+v", snap)
 	}
 
-	// A packet handed in by hand: heard, marked, and silenced by Listen.
 	var p Packet
 	p.Header = Header{VerCodec: VerCodec, Flags: FlagStart}
 	tone := SineFrames(440, -12, 4)
@@ -330,7 +286,7 @@ func TestSessionOffline(t *testing.T) {
 	}
 }
 
-// Stopping is idempotent, and the context it was started under stops it too.
+// Stopping is idempotent, and so is the context's end.
 func TestSessionStop(t *testing.T) {
 	dev := &FakeDevice{}
 	s := New(Config{GameID: "g", PlayerID: "alice", Team: -1}, dev)
@@ -349,31 +305,46 @@ func TestSessionStop(t *testing.T) {
 	}
 }
 
-// chanPackets collects packets under a lock, in arrival order.
-type chanPackets struct {
+type packets struct {
 	mu   sync.Mutex
 	pkts []Packet
 }
 
-func (c *chanPackets) add(p Packet) { c.mu.Lock(); c.pkts = append(c.pkts, p); c.mu.Unlock() }
-func (c *chanPackets) count() int   { c.mu.Lock(); defer c.mu.Unlock(); return len(c.pkts) }
-func (c *chanPackets) all() []Packet {
+func (c *packets) all() []Packet {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return append([]Packet(nil), c.pkts...)
+	return slices.Clone(c.pkts)
 }
 
-// The lobby's room and a game's are different rooms: alice talking in the
-// lobby is heard by carol, who is in the lobby too, and not by bob, who is
-// on a game screen — nor listed there as speaking. The subjects keep them
-// apart (config.VoiceSubject); the UI keeps to one session at a time on top
-// of that (nativeui/voice.go).
+// tap collects the packets sent to filter, in order.
+func tap(t *testing.T, nc *nats.Conn, filter string) *packets {
+	t.Helper()
+	var c packets
+	if _, err := nc.Subscribe(filter, func(m *nats.Msg) {
+		p, err := Unmarshal(m.Data)
+		if err != nil {
+			t.Errorf("bad packet on %s: %v", m.Subject, err)
+			return
+		}
+		c.mu.Lock()
+		c.pkts = append(c.pkts, p)
+		c.mu.Unlock()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	return &c
+}
+
+// Alice, in the lobby's room, is neither heard nor listed in a game's.
 func TestVoiceRoomsDoNotLeak(t *testing.T) {
 	url, _ := testutil.StartServer(t)
-	alice := startRig(t, url, Config{GameID: config.LobbyVoiceRoom, PlayerID: "alice", Team: -1, GateDb: 0, Listen: true}, nil)
-	carol := startRig(t, url, Config{GameID: config.LobbyVoiceRoom, PlayerID: "carol", Team: -1, GateDb: 0, Listen: true}, nil)
-	bob := startRig(t, url, Config{GameID: "game-7", PlayerID: "bob", Team: -1, GateDb: 0, Listen: true}, nil)
-	spec := startRig(t, url, Config{GameID: "game-7", PlayerID: "spec", Spectator: true, Team: -1, GateDb: 0, Listen: true}, nil)
+	alice := startRig(t, url, Config{GameID: config.LobbyVoiceRoom, PlayerID: "alice", Team: -1, GateDb: 0, Listen: true})
+	carol := startRig(t, url, Config{GameID: config.LobbyVoiceRoom, PlayerID: "carol", Team: -1, GateDb: 0, Listen: true})
+	bob := startRig(t, url, Config{GameID: "game-7", PlayerID: "bob", Team: -1, GateDb: 0, Listen: true})
+	spec := startRig(t, url, Config{GameID: "game-7", PlayerID: "spec", Spectator: true, Team: -1, GateDb: 0, Listen: true})
 
 	alice.sess.SetMuted(false)
 	alice.speak(SineFrames(440, -20, 50))
@@ -396,12 +367,10 @@ func TestVoiceRoomsDoNotLeak(t *testing.T) {
 	}
 }
 
-// echoRoom is a desktop on speakers: bob's voice (far) arrives as packets,
-// the session's speakers play it (Pull), and the room hands it back to the
-// microphone 60 ms late through a decaying tail at -6 dB, with whatever
-// the player says (near) and a little hiss — one frame at a time, each
-// through the encode loop before the next. It reports, frame by frame,
-// whether the gate was open.
+// echoRoom is a desktop on speakers: bob's voice (far) arrives as packets, and
+// the room hands what is played back to the microphone 60 ms late, with the
+// player's own voice (near). It reports, frame by frame, whether the gate was
+// open.
 func echoRoom(t *testing.T, s *Session, dev *FakeDevice, far, near []float64) []bool {
 	t.Helper()
 	rng := rand.New(rand.NewSource(11))
@@ -443,12 +412,8 @@ func echoRoom(t *testing.T, s *Session, dev *FakeDevice, far, near []float64) []
 	return talking
 }
 
-// A desktop's raw microphone on speakers: the session cancels the room's
-// echo itself. With the gate at its default, bob's voice coming back alone
-// opens it at most once while the canceller learns the room and never
-// after — where a session that takes the device to have cancelled it
-// already has it open most of the time — and the player's own voice, over
-// bob's, still goes out.
+// On a raw microphone the session cancels the room's echo: bob's voice coming
+// back does not open the gate, and the player's own, over it, does.
 func TestSessionCancelsTheRoomsEcho(t *testing.T) {
 	rng := rand.New(rand.NewSource(12))
 	n := 7 * SampleRate
@@ -494,8 +459,7 @@ func TestSessionCancelsTheRoomsEcho(t *testing.T) {
 	if got := open(trusted, 1, 5); got < 0.3 {
 		t.Fatalf("with nothing cancelled the echo opened the gate on %.0f%% of frames: the room is too quiet to test anything", 100*got)
 	}
-	// While it learns the room, the first second or two, a faint blip may
-	// get through; after that, nothing.
+	// A faint blip may get through while it learns the room.
 	if got := openings(cancelled, 0, 2); got > 1 {
 		t.Errorf("while the canceller learned the room bob's echo opened the gate %d times, want at most once", got)
 	}

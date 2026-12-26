@@ -2,24 +2,15 @@
 
 package gamepad
 
-// The macOS backend: Apple's GameController framework — Xbox, PlayStation
-// and Switch pads over Bluetooth or USB, and MFi ones, on macOS 11 and
-// later. Everything the framework calls us on happens on queues of its
-// choosing: the connect/disconnect notifications on the main queue, which
-// Gio's NSApplication run loop pumps, and the value-changed handler on the
-// serial queue set here. So the framework's objects are only ever touched
-// there, and Go sees nothing of them: the handler writes one plain struct
-// under a lock, and the poller copies it out every pollInterval
-// (jetris_gamepad_read) into the digitizer. The framework does not promise
-// its elements can be read off its queue; a struct under a lock needs no
-// promise.
+// The macOS backend: Apple's GameController framework. Its objects are touched
+// only on the queues it calls us on: the main one for the connect notifications,
+// ours for the values. Those handlers write a plain struct under a lock, which the
+// poller copies out.
 //
-// One pad drives: the first one attached. Another plugged in beside it is
-// ignored until the first goes, when the next one takes over.
+// The first pad attached drives until it goes.
 //
-// The Objective-C lives in this preamble rather than a .m file of its own:
-// cmd/go links a package that has one with its own -lobjc, Gio's app
-// package already brings one, and two make ld warn on every build.
+// The Objective-C is in this preamble, not a .m file: with one, cmd/go links its
+// own -lobjc beside Gio's, and ld warns on every build.
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc -Wno-deprecated-declarations
@@ -178,13 +169,13 @@ import "C"
 
 type darwinSource struct{ *poller }
 
-// Open is the platform's Source.
+// Open returns the platform's Source.
 func Open() Source { return darwinSource{newPoller()} }
 
 func (s darwinSource) Start(wake func()) {
 	s.setWake(wake)
 	C.jetris_gamepad_start()
-	s.start(pollInterval, func() (Raw, bool) {
+	s.start(func() (Raw, bool) {
 		var st C.jetris_gamepad_state
 		if C.jetris_gamepad_read(&st) == 0 {
 			return Raw{}, false

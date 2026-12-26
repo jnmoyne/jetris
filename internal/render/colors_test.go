@@ -1,81 +1,57 @@
 package render
 
 import (
-	"fmt"
 	"image/color"
 	"testing"
 
 	"jetris/internal/game"
 )
 
-func hex(c color.NRGBA) string { return fmt.Sprintf("#%02x%02x%02x", c.R, c.G, c.B) }
-
-// TestCellStyleDecisions pins the appearance decision logic (fill, outline,
-// outline width) for each cell state so the rendering rules can't silently drift.
-func TestCellStyleDecisions(t *testing.T) {
-	cases := []struct {
+func TestCellStyle(t *testing.T) {
+	iFill, zFill := blend(pieceColor(game.PieceI), boardBg, 0.9), blend(pieceColor(game.PieceZ), boardBg, 0.7)
+	garbage := blend(blend(PlayerColorRGBA(3), garbageGrey, 0.5), boardBg, 0.6)
+	active := game.Cell{Active: true, PieceType: game.PieceI, PlayerIdx: 1}
+	locked := game.Cell{Occupied: true, PieceType: game.PieceZ, PlayerIdx: 1}
+	dead := game.Cell{Adversarial: true, Occupied: true, PlayerIdx: 3}
+	for _, tc := range []struct {
 		name        string
 		cell        game.Cell
 		localIdx    int
 		showOutline bool
-		wantFill    string
-		wantOutline string
-		wantW       int
+		want        CellAppearance
 	}{
-		// Empty cell: board background with the plain grid line.
-		{"empty", game.Cell{}, 0, true, BoardBgHex, GridLineHex, 1},
-		// Own active I-piece: 90% of its color over #111111, white 2px outline.
-		{"active-own", game.Cell{Active: true, PieceType: game.PieceI, PlayerIdx: 0}, 0, true, blendHex(pieceColorHex(game.PieceI), BoardBgHex, 0.9), OwnOutlineHex, 2},
-		// Another player's active piece in a player's own view: no ownership outline.
-		{"active-other", game.Cell{Active: true, PieceType: game.PieceI, PlayerIdx: 1}, 0, true, blendHex(pieceColorHex(game.PieceI), BoardBgHex, 0.9), GridLineHex, 1},
-		// Spectator view: every active piece gets a per-player outline.
-		{"active-spectator", game.Cell{Active: true, PieceType: game.PieceT, PlayerIdx: 2}, -1, true, blendHex(pieceColorHex(game.PieceT), BoardBgHex, 0.9), PlayerColorHex(2), 2},
-		// Locked cell: 70% piece color, owner-colored outline when shown.
-		{"occupied-outline", game.Cell{Occupied: true, PieceType: game.PieceZ, PlayerIdx: 1}, 0, true, blendHex(pieceColorHex(game.PieceZ), BoardBgHex, 0.7), PlayerColorHex(1), 2},
-		// Compact opponent boards suppress ownership outlines.
-		{"occupied-no-outline", game.Cell{Occupied: true, PieceType: game.PieceZ, PlayerIdx: 1}, 0, false, blendHex(pieceColorHex(game.PieceZ), BoardBgHex, 0.7), GridLineHex, 1},
-		// Adversarial garbage: sender color greyed (half toward grey, then 60%
-		// over the board) with a half-bright sender-color frame — reads as
-		// "dead rows from player 3", distinct from every piece fill.
-		{"adversarial", game.Cell{Adversarial: true, Occupied: true, PlayerIdx: 3}, 0, true,
-			blendHex(blendHex(PlayerColorHex(3), garbageGreyHex, 0.5), BoardBgHex, 0.6), blendHex(PlayerColorHex(3), BoardBgHex, 0.5), 2},
-		// Compact boards suppress the garbage attribution outline too.
-		{"adversarial-no-outline", game.Cell{Adversarial: true, Occupied: true, PlayerIdx: 3}, 0, false,
-			blendHex(blendHex(PlayerColorHex(3), garbageGreyHex, 0.5), BoardBgHex, 0.6), GridLineHex, 1},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			app := CellStyle(tc.cell, tc.localIdx, tc.showOutline)
-			if got := hex(app.Fill); got != tc.wantFill {
-				t.Errorf("fill = %s, want %s", got, tc.wantFill)
-			}
-			if got := hex(app.Outline); got != tc.wantOutline {
-				t.Errorf("outline = %s, want %s", got, tc.wantOutline)
-			}
-			if app.OutlineW != tc.wantW {
-				t.Errorf("outline width = %d, want %d", app.OutlineW, tc.wantW)
-			}
-		})
+		{"empty", game.Cell{}, 0, true, CellAppearance{boardBg, gridLine, 1, false}},
+		{"active-own", active, 1, true, CellAppearance{iFill, ownOutline, 2, true}},
+		{"active-other", active, 0, true, CellAppearance{iFill, gridLine, 1, true}},
+		{"active-spectator", active, -1, true, CellAppearance{iFill, PlayerColorRGBA(1), 2, true}},
+		{"occupied-outline", locked, 0, true, CellAppearance{zFill, PlayerColorRGBA(1), 2, true}},
+		{"occupied-no-outline", locked, 0, false, CellAppearance{zFill, gridLine, 1, true}},
+		{"adversarial", dead, 0, true, CellAppearance{garbage, blend(PlayerColorRGBA(3), boardBg, 0.5), 2, true}},
+		{"adversarial-no-outline", dead, 0, false, CellAppearance{garbage, gridLine, 1, true}},
+	} {
+		if got := CellStyle(tc.cell, tc.localIdx, tc.showOutline); got != tc.want {
+			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
+		}
 	}
 }
 
-// TestGhostStyle pins the hard-drop ghost appearance: a faint piece-color fill
-// inside a dimmed piece-color 2px frame, flat (no panels) — dimmer than
-// every committed-cell alpha so the preview can't be mistaken for a real cell.
 func TestGhostStyle(t *testing.T) {
 	for pt := game.PieceI; pt <= game.PieceL; pt++ {
-		app := GhostStyle(pt)
-		if got, want := hex(app.Fill), blendHex(pieceColorHex(pt), BoardBgHex, ghostFillAlpha); got != want {
-			t.Errorf("piece %v: fill = %s, want %s", pt, got, want)
+		c := pieceColor(pt)
+		want := CellAppearance{blend(c, boardBg, ghostFillAlpha), blend(c, boardBg, ghostOutlineAlpha), 2, false}
+		if got := GhostStyle(pt); got != want {
+			t.Errorf("%v: %+v, want %+v", pt, got, want)
 		}
-		if got, want := hex(app.Outline), blendHex(pieceColorHex(pt), BoardBgHex, ghostOutlineAlpha); got != want {
-			t.Errorf("piece %v: outline = %s, want %s", pt, got, want)
-		}
-		if app.OutlineW != 2 {
-			t.Errorf("piece %v: outline width = %d, want 2", pt, app.OutlineW)
-		}
-		if app.Panels {
-			t.Errorf("piece %v: ghost must stay flat", pt)
+	}
+}
+
+// The index of a cell comes off the wire: anything must do.
+func TestPlayerColorCycles(t *testing.T) {
+	for idx, want := range map[int]color.NRGBA{
+		0: rgb(0x00ffff), 9: rgb(0xffaa44), 10: rgb(0x00ffff), 23: rgb(0xff8800), -1: rgb(0xffaa44), -10: rgb(0x00ffff),
+	} {
+		if got := PlayerColorRGBA(idx); got != want {
+			t.Errorf("PlayerColorRGBA(%d) = %v, want %v", idx, got, want)
 		}
 	}
 }

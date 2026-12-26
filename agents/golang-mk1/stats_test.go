@@ -7,15 +7,11 @@ import (
 	"time"
 )
 
-// Every seat's tally: a peer's line_clear counts the clear by its names
-// once (a replay of one already folded counts nothing), the attack follows
-// the game's rule, a game_over adds nothing but the seat's pieces, our own
-// locks are counted as we score them, and the record's `stats` carries the
-// tally with the time each seat played — to its game_over, or to the finish.
+// A clear counts once under each of its names, the attack follows the game's
+// rule, and the record's `stats` adds the time each seat played.
 func TestStatsTally(t *testing.T) {
-	g := &Game{mode: modeCompetitive, guideline: true, senderTotals: map[string][2]int{}, results: map[string]event{},
-		senderStats: map[string]*playerStats{}, senderPieces: map[string]int{}, outAt: map[string]time.Time{}, eliminated: map[string]bool{}}
-	g.a = &Agent{name: "me"}
+	g := newGame(&Agent{name: "me"}, "g", 0)
+	g.mode, g.guideline = modeCompetitive, true
 	quad := event{Kind: "line_clear", PlayerID: "rival", LinesCleared: 4, Score: 800, TotalScore: 800, TotalLines: 4, PieceCount: 12}
 	g.foldLineClear(quad)
 	g.foldLineClear(quad) // the ordered stream read again
@@ -26,8 +22,8 @@ func TestStatsTally(t *testing.T) {
 	if rival == nil {
 		t.Fatal("no tally for the rival")
 	}
-	// The quad (4 rows), the Back-to-Back T-spin double (4+2), the Mini
-	// T-spin that cleared nothing.
+	// The quad (4 rows), the Back-to-Back T-spin double (4+2), the Mini T-spin
+	// that cleared nothing.
 	want := playerStats{Quads: 1, Doubles: 1, TSpins: 1, MiniTSpins: 1, BackToBacks: 1, MaxCombo: 1, Attack: 10}
 	if *rival != want {
 		t.Errorf("rival's tally = %+v\nwant          %+v", *rival, want)
@@ -44,8 +40,8 @@ func TestStatsTally(t *testing.T) {
 		t.Errorf("own tally = %+v, want the triple and its 2 rows", me)
 	}
 
-	// The record: the rival played to their game_over, we to the finish,
-	// and a seat nobody heard from carries a time and nothing else.
+	// The rival played to their game_over, we to the finish, and a seat nobody
+	// heard from carries a time and nothing else.
 	started := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
 	g.outAt["rival"] = started.Add(90 * time.Second)
 	g.results["rival"] = event{Kind: "game_over", PlayerID: "rival", TotalScore: 1400, TotalLines: 6, PieceCount: 18}

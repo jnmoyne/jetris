@@ -1,15 +1,13 @@
-"""JetStream plumbing the protocol needs beyond the client's stock calls.
-
-Raw publish requests carrying a CAS expectation or batch markers, the
-multi-subject direct get, KV buckets with per-key TTLs, and a KV watch.
-"""
+"""The JetStream plumbing the protocol needs beyond the client's own calls."""
 
 import asyncio
-import json
+from contextlib import suppress
 
 import nats.errors
 import nats.js.errors
 from nats.js import api
+
+from .wire import dumps, o_int, to_obj
 
 H_BATCH_ID = "Nats-Batch-Id"
 H_BATCH_SEQ = "Nats-Batch-Sequence"
@@ -19,8 +17,7 @@ H_EXPECT_LAST = "Nats-Expected-Last-Subject-Sequence"
 H_EXPECT_SUBJ = "Nats-Expected-Last-Subject-Sequence-Subject"
 H_TTL = "Nats-TTL"
 
-# Wrong-expected-sequence rejections: the two err_codes the server uses for
-# the plain and the batch cases.
+# Wrong-expected-sequence rejections, of a plain publish and of a batch.
 CAS_ERR_CODES = (10071, 10164)
 
 REQUEST_TIMEOUT = 5.0
@@ -39,31 +36,21 @@ class PublishError(Exception):
 
 
 def parse_ack(data):
-    """A JetStream publish ack (or error) off a reply: (seq, error dict)."""
-    body = {}
-    if data:
-        try:
-            body = json.loads(data)
-        except ValueError:
-            body = {}
-    if not isinstance(body, dict):
-        body = {}
+    """A publish ack or error, as (seq, error dict)."""
+    body = to_obj(data)
     err = body.get("error")
-    if isinstance(err, dict):
-        return 0, err
-    seq = body.get("seq")
-    return (seq if isinstance(seq, int) else 0), None
+    return (0, err) if isinstance(err, dict) else (o_int(body, "seq"), None)
 
 
 def is_cas_conflict(err):
     return bool(err) and err.get("err_code") in CAS_ERR_CODES
 
 
-async def cas_request(nc, subject, payload, headers=None, timeout=REQUEST_TIMEOUT):
-    """Publish one message as a JetStream request (headers may carry a CAS
-    expectation or batch markers) and interpret the ack: (seq, cas_conflict).
-    Any other failure raises."""
-    resp = await nc.request(subject, payload, timeout=timeout, headers=headers or None)
+async def cas_request(nc, subject, payload, headers=None):
+    """Publish one message as a JetStream request; headers may carry a CAS
+    expectation or batch markers. Returns (seq, cas_conflict); any other
+    failure raises."""
+    resp = await nc.request(subject, payload, timeout=REQUEST_TIMEOUT, headers=headers or None)
     seq, err = parse_ack(resp.data)
     if err:
         if is_cas_conflict(err):
@@ -72,20 +59,19 @@ async def cas_request(nc, subject, payload, headers=None, timeout=REQUEST_TIMEOU
     return seq, False
 
 
-async def js_publish(nc, subject, payload, headers=None, ttl=None, timeout=REQUEST_TIMEOUT):
-    """A plain JetStream publish, optionally with a per-message TTL in whole
-    seconds. Returns the stream sequence; a rejection raises."""
+async def js_publish(nc, subject, payload, headers=None, ttl=None):
+    """A plain JetStream publish, with an optional TTL in whole seconds. Returns
+    the sequence; a rejection raises."""
     hdrs = dict(headers or {})
     if ttl is not None:
         hdrs[H_TTL] = f"{int(ttl)}s"
     attempt = 0
     while True:
         try:
-            seq, conflict = await cas_request(nc, subject, payload, hdrs, timeout)
+            seq, conflict = await cas_request(nc, subject, payload, hdrs)
             break
         except nats.errors.NoRespondersError:
-            # Nobody took it: the stream is between leaders, most likely.
-            # Tried again, twice, a quarter of a second apart.
+            # The stream is most likely between leaders.
             attempt += 1
             if attempt > NO_RESPONDERS_RETRIES:
                 raise
@@ -95,9 +81,6 @@ async def js_publish(nc, subject, payload, headers=None, ttl=None, timeout=REQUE
     return seq
 
 
-# ---- direct gets -------------------------------------------------------------
-
-
 class RawMsg:
     __slots__ = ("subject", "seq", "data", "headers", "time")
 
@@ -105,13 +88,9 @@ class RawMsg:
         self.subject, self.seq, self.data, self.headers, self.time = subject, seq, data, headers, time
 
 
-def _api_prefix(js):
-    return js._prefix  # "$JS.API", or "$JS.<domain>.API"
-
-
 async def get_last_msg(js, stream, subject):
     """The last message on a subject, by direct get. Raises NotFoundError when
-    there is none (or no such stream)."""
+    there is none."""
     try:
         raw = await js.get_last_msg(stream, subject, direct=True)
     except nats.errors.NoRespondersError as e:
@@ -119,50 +98,39 @@ async def get_last_msg(js, stream, subject):
     return RawMsg(raw.subject, raw.seq, raw.data or b"", raw.headers or {}, raw.time)
 
 
-async def get_last_msgs_for(nc, js, stream, subjects, up_to_seq=0, batch=0, timeout=REQUEST_TIMEOUT):
-    """The last message of every subject given (wildcards allowed), in one
-    batched direct get: one request, the replies streamed to an inbox and
-    closed by an end-of-batch status. Returns the messages in stream order."""
+async def get_last_msgs_for(nc, js, stream, subjects, up_to_seq=0):
+    """The last message of every subject given (wildcards allowed), in stream
+    order, by one batched direct get."""
     req = {"multi_last": list(subjects)}
-    if batch:
-        req["batch"] = batch
     if up_to_seq:
         req["up_to_seq"] = up_to_seq
     inbox = nc.new_inbox()
     sub = await nc.subscribe(inbox)
     out = []
     try:
-        await nc.publish(f"{_api_prefix(js)}.DIRECT.GET.{stream}", json.dumps(req).encode(), reply=inbox)
+        # js._prefix is "$JS.API", or "$JS.<domain>.API".
+        await nc.publish(f"{js._prefix}.DIRECT.GET.{stream}", dumps(req), reply=inbox)
         while True:
-            msg = await sub.next_msg(timeout=timeout)
+            msg = await sub.next_msg(timeout=REQUEST_TIMEOUT)
             hdrs = msg.headers or {}
             status = hdrs.get("Status")
             if status:
-                if status == "204":  # end of batch
+                if status in ("204", "404"):  # the end of the batch, or nothing on any of the subjects
                     break
-                if status == "404":
-                    break  # nothing on any of the subjects
                 raise PublishError(f"direct get {stream}: status {status} {hdrs.get('Description', '')}")
             seq = hdrs.get("Nats-Sequence")
             out.append(RawMsg(hdrs.get("Nats-Subject", ""), int(seq) if seq else 0, msg.data or b"", hdrs))
     except nats.errors.NoRespondersError as e:
         raise NotFoundError() from e
     finally:
-        try:
+        with suppress(Exception):
             await sub.unsubscribe()
-        except Exception:
-            pass
     return out
 
 
-# ---- KV buckets ---------------------------------------------------------------
-
-
 async def ensure_kv(js, bucket, storage, limit_marker_ttl):
-    """Create the bucket, or bind to it and converge its stream to the config
-    (idempotent): LimitMarkerTTL is what lets a key carry a per-message TTL
-    and makes an expiry emit a watchable marker. A server too old for per-key
-    TTLs raises KeyValueLimitMarkerTTLNotSupportedError."""
+    """Create the bucket, or converge an existing one to the config. The
+    limit_marker_ttl lets keys carry a TTL and makes an expiry watchable."""
     cfg = api.KeyValueConfig(bucket=bucket, storage=storage, limit_marker_ttl=limit_marker_ttl, direct=True)
     try:
         return await js.create_key_value(cfg)
@@ -180,15 +148,11 @@ async def ensure_kv(js, bucket, storage, limit_marker_ttl):
 
 
 async def kv_put_ttl(nc, bucket, key, value, ttl):
-    """A plain KV put carrying a per-message TTL, published straight to the
-    key's subject. Returns the revision."""
+    """A KV put with a per-message TTL. Returns the revision."""
     return await js_publish(nc, f"$KV.{bucket}.{key}", value, ttl=ttl)
 
 
 class KvWatch:
-    """A watch on a bucket's keys: updates() yields every delivery (None
-    once the initial values are in) until the watch is stopped."""
-
     def __init__(self, watcher):
         self._w = watcher
         self._stopped = False
@@ -204,18 +168,13 @@ class KvWatch:
         try:
             await self._w.stop()
         except Exception:
-            # The subscription is already gone: wake the iterator ourselves.
-            try:
+            # The subscription is gone: wake the iterator ourselves.
+            with suppress(Exception):
                 self._w._updates.put_nowait(self._w.STOP_ITER)
-            except Exception:
-                pass
 
     async def updates(self):
-        """Yield (key, value, revision, op) per delivery, None once the
-        initial values are in. op is KV_PUT, KV_DEL or KV_PURGE (a TTL expiry
-        arrives as a purge)."""
+        """Yield (key, value, revision, op) per delivery until the watch is
+        stopped, and None once the initial values are in. A TTL expiry arrives
+        as a KV_PURGE."""
         async for e in self._w:
-            if e is None:
-                yield None
-                continue
-            yield (e.key, e.value or b"", e.revision, e.operation or KV_PUT)
+            yield None if e is None else (e.key, e.value or b"", e.revision, e.operation or KV_PUT)

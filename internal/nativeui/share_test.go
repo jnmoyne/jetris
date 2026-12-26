@@ -1,6 +1,6 @@
 package nativeui
 
-// The replay screen's Share and a share link's landing (share.go).
+// The replay screen's Share, and the landing of a share link (share.go).
 
 import (
 	"context"
@@ -32,19 +32,14 @@ func parseShare(t *testing.T, link string) (page string, q url.Values) {
 	return u.String(), q
 }
 
-// The share link names the page, the server and the game — from wherever
-// this build is: a WebSocket server it dialed goes in as is; a nats://
-// official server is swapped for its WebSocket sibling among the favorites;
-// a nats:// server nobody bookmarked over WebSocket has no link, and the
-// modal says why; and a LAN party's link is its own page and listener.
+// What a share link names as the server, by how this build reached it.
 func TestReplayShareLink(t *testing.T) {
 	const gameID = "1a2b-3c4d"
 	a := newTestApp()
 	a.favorites = prefs.DefaultFavorites()
 
-	// A WebSocket URL, reached through a favorite: the favorite's label rides
-	// along and the page is the GitHub Pages copy (no page of our own on the
-	// desktop).
+	// Reached through a favorite: its label rides along. The page is the public
+	// copy, as the desktop has none.
 	a.connName, a.connURL = "My LAN", "ws://192.168.1.20:4223"
 	link, why := a.replayShareLink(gameID)
 	if why != "" {
@@ -55,8 +50,8 @@ func TestReplayShareLink(t *testing.T) {
 		t.Fatalf("link = %s", link)
 	}
 
-	// The official servers are bookmarked both ways: on the nats:// one, the
-	// link carries the wss:// one, under the favorite's label.
+	// The official servers are bookmarked both ways: the nats:// one is shared
+	// as its wss:// sibling.
 	a.connName, a.connURL = "Jetris EU central", "nats://eu-central.jetris.net:4222"
 	link, why = a.replayShareLink(gameID)
 	if why != "" {
@@ -65,21 +60,20 @@ func TestReplayShareLink(t *testing.T) {
 	if _, q = parseShare(t, link); q.Get("server") != prefs.JetrisEUWS.URL || q.Get("name") != "Jetris EU central" || q.Get("replay") != gameID {
 		t.Fatalf("link = %s", link)
 	}
-	// A context's name means nothing to whoever opens the link: the sibling
-	// favorite's label stands in.
+	// A context's name means nothing to whoever opens the link: the favorite's
+	// label stands in.
 	a.connName, a.connURL = "context prod", "nats://eu-central.jetris.net:4222"
 	if link, _ = a.replayShareLink(gameID); !strings.Contains(link, "name=Jetris+EU+central") {
 		t.Fatalf("link = %s, want the favorite's label", link)
 	}
-	// A plain URL with no name to go by is the header's NAME
-	// (connectionParts): still the server.
+	// A plain URL is the header's name (connectionParts), and still the server.
 	a.connName, a.connURL = "wss://demo.nats.io:8443", ""
 	if link, why = a.replayShareLink(gameID); why != "" || !strings.Contains(link, "server=wss%3A%2F%2Fdemo.nats.io%3A8443") || strings.Contains(link, "name=") {
 		t.Fatalf("link = %s (%s), want the bare server and no name", link, why)
 	}
 
-	// Plain NATS to a server nobody bookmarked over WebSocket: no link, and
-	// the reason names the scheme.
+	// No WebSocket favorite for this server: no link, and the reason names the
+	// scheme.
 	a.connName, a.connURL = "nats://10.0.0.5:4222", ""
 	if link, why = a.replayShareLink(gameID); link != "" || !strings.Contains(why, "nats://") {
 		t.Fatalf("link = %q why = %q, want no link and why", link, why)
@@ -102,16 +96,14 @@ func TestReplayShareLink(t *testing.T) {
 	}
 }
 
-// The party's servers run on after its host disconnects from them and
-// connects somewhere else — and the games played there are that server's:
-// the share link names it, not the party still up in the background, while
-// the party's own join link (what its page redirects to) stays what it was.
+// A LAN party runs on after its host leaves it. The host's share links name the
+// server they are on now, while the party's own join link stays.
 func TestShareLinkFollowsTheConnectionNotTheParty(t *testing.T) {
 	const gameID = "1a2b-3c4d"
 	a := newTestApp()
 	a.favorites = prefs.DefaultFavorites()
 	a.embHTTPAddr, a.embWSAddr, a.embName, a.embHTTPScheme = "10.0.10.36:8080", "10.0.10.36:4223", "", "https"
-	a.usingEmbedded = false // disconnect's mark: the servers stay, the session left
+	a.usingEmbedded = false // the session left, the servers stay
 	a.connName, a.connURL = "Jetris EU central", "nats://eu-central.jetris.net:4222"
 
 	for what, share := range map[string]func(string) (string, string){"replay": a.replayShareLink, "game": a.gameShareLink} {
@@ -129,23 +121,23 @@ func TestShareLinkFollowsTheConnectionNotTheParty(t *testing.T) {
 	}
 }
 
-// The share modal lays out over the replay screen — with a link and its QR
-// code, and without one — and ESC closes it before it closes the replay.
+// The share modal lays out over the replay, with a link and without one, and
+// ESC closes it before the replay.
 func TestReplayShareModalLayout(t *testing.T) {
 	a := newTestApp()
 	rv := loadedReplay(sampleReplayRecord())
 	a.replayView = rv
 	a.screen = screenReplay
 	a.connName, a.connURL = "My LAN", "ws://192.168.1.20:4223"
-	a.openShare(rv)
+	a.openShareFor(rv.rec.GameID)
 	if !a.shareOpen || a.shareLink == "" || a.shareCode == nil || a.shareWhy != "" {
-		t.Fatalf("openShare: open %v link %q code %v why %q", a.shareOpen, a.shareLink, a.shareCode != nil, a.shareWhy)
+		t.Fatalf("openShareFor: open %v link %q code %v why %q", a.shareOpen, a.shareLink, a.shareCode != nil, a.shareWhy)
 	}
 	renderOnce(t, a)
 	a.connName, a.connURL = "nats://10.0.0.5:4222", ""
-	a.openShare(rv)
+	a.openShareFor(rv.rec.GameID)
 	if a.shareLink != "" || a.shareWhy == "" {
-		t.Fatalf("openShare without a link: link %q why %q", a.shareLink, a.shareWhy)
+		t.Fatalf("openShareFor without a link: link %q why %q", a.shareLink, a.shareWhy)
 	}
 	renderOnce(t, a)
 	if a.screen != screenReplay || a.replayView != rv {
@@ -153,10 +145,8 @@ func TestReplayShareModalLayout(t *testing.T) {
 	}
 }
 
-// A share link's landing: the game the link names opens on the replay
-// screen as soon as the lobby holds its record — and a game the server's
-// history never produces is reported under the lobby banner, with the
-// player left in the lobby.
+// A replay link opens the replay once the lobby has its record. If it never
+// comes, the player stays in the lobby with a note.
 func TestLinkedReplayOpens(t *testing.T) {
 	const gameID = "g-shared"
 	url, _ := testutil.StartServer(t)
@@ -204,7 +194,7 @@ func TestLinkedReplayOpens(t *testing.T) {
 	}
 	renderOnce(t, a)
 
-	// A game this server never played: the lobby, with the note.
+	// A game this server never played.
 	origWait := linkedReplayWait
 	linkedReplayWait = 300 * time.Millisecond
 	t.Cleanup(func() { linkedReplayWait = origWait })
@@ -223,10 +213,8 @@ func TestLinkedReplayOpens(t *testing.T) {
 	}
 }
 
-// The lobby's QR modal is the LAN party's, and goes with it: left open
-// when the connection dropped, it does not come back over the lobby of the
-// next server — the party's servers are still up and its link still builds,
-// but that code would take a scanner to a server this lobby is not on.
+// The LAN party's QR modal closes when the session leaves the party, although
+// the party's link still builds.
 func TestQRModalClosesOffTheParty(t *testing.T) {
 	a := newTestApp()
 	a.embAddr, a.embWSAddr, a.embHTTPAddr, a.embHTTPScheme = "10.0.10.36:4222", "10.0.10.36:4223", "10.0.10.36:8080", "https"

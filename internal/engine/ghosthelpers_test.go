@@ -2,64 +2,33 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"jetris/internal/config"
 	"jetris/internal/game"
 	natspkg "jetris/internal/nats"
-	"jetris/internal/testutil"
 )
 
-// The helpers of the stale-piece tests (coopcollapseghost_test.go,
-// spawnblocked_test.go, peerstale_test.go, spawnhold_test.go,
-// straysweep_test.go): a crew's game with an engine per seat, a seat's
-// piece written to the stream by hand — a piece some client left there, as
-// the engines under test see it arrive — and the stream's own account of a
-// seat's cells.
+// Helpers of the stale-piece tests: a crew's game, a seat's piece written to the stream by
+// hand, as some client left it there, and a seat's cells as the stream has them.
 
-// startCrewGame brings up an in-progress cooperative game of seats seats on
-// a board extra columns wider per seat beyond the first, with an engine for
-// each of the first engines seats, every built seat's first piece on every
-// built engine's board.
+// startCrewGame starts a cooperative game of seats seats, extra columns wider per seat past
+// the first, and the engines of the first few, each with its first piece on every board.
 func startCrewGame(t *testing.T, gameID string, seats, engines, extra int) (js jetstream.JetStream, es []*Engine) {
 	t.Helper()
-	url, _ := testutil.StartServer(t)
-	nc, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	js, err = jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
-		t.Fatal(err)
-	}
-	meta := config.GameMeta{
-		GameID: gameID, Mode: config.ModeCooperative, PlayerCount: seats, ExtraColumns: extra,
-		Seed: 42, Status: config.GameStatusInProgress,
-		CreatorID: "p0", CreatedAt: time.Now(), StartedAt: time.Now(),
-	}
-	data, _ := json.Marshal(meta)
-	if err := natspkg.PublishMeta(ctx, js, gameID, data, 0); err != nil {
-		t.Fatal(err)
-	}
+	js = newGame(t, gameID, config.GameMeta{
+		Mode: config.ModeCooperative, PlayerCount: seats, ExtraColumns: extra,
+		Seed: 42,
+	})
 	for i := 0; i < engines; i++ {
 		es = append(es, New(js, gameID, fmt.Sprintf("p%d", i), "", config.ModeCooperative, ModePlayer, i, 0, 0))
 	}
 	for _, e := range es {
-		if err := e.Start(); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(e.Stop)
+		start(t, e)
 	}
 	waitUntil(t, 5*time.Second, func() bool {
 		for _, e := range es {
@@ -75,15 +44,13 @@ func startCrewGame(t *testing.T, gameID string, seats, engines, extra int) (js j
 	return js, es
 }
 
-// publishSeatCells writes p's four cells onto the crew's board as seat's
-// active piece, straight to the stream (no CAS).
+// publishSeatCells writes p to the stream as seat's active piece, no CAS.
 func publishSeatCells(t *testing.T, js jetstream.JetStream, gameID string, p game.Piece, seat int) {
 	t.Helper()
 	publishSeatCellsAt(t, js, gameID, p, seat, p.Cells())
 }
 
-// publishSeatCellsAt is publishSeatCells for the given cells of p only — a
-// piece in part, as a stale collapse once copied one.
+// publishSeatCellsAt writes only the given cells of p.
 func publishSeatCellsAt(t *testing.T, js jetstream.JetStream, gameID string, p game.Piece, seat int, cells [][2]int) {
 	t.Helper()
 	ctx := context.Background()
@@ -98,7 +65,7 @@ func publishSeatCellsAt(t *testing.T, js jetstream.JetStream, gameID string, p g
 	}
 }
 
-// vacateCellsDirect empties the given cells on the stream (no CAS).
+// vacateCellsDirect empties cells on the stream, no CAS.
 func vacateCellsDirect(t *testing.T, js jetstream.JetStream, gameID string, cells [][2]int) {
 	t.Helper()
 	ctx := context.Background()
@@ -109,8 +76,7 @@ func vacateCellsDirect(t *testing.T, js jetstream.JetStream, gameID string, cell
 	}
 }
 
-// boardHasCells reports whether every given cell is an active cell of
-// seat's on pf.
+// boardHasCells reports whether every given cell is an active one of seat's.
 func boardHasCells(pf *game.Playfield, cells [][2]int, seat int) bool {
 	for _, c := range cells {
 		cell := pf.Rows[c[0]].Cells[c[1]]
@@ -121,7 +87,7 @@ func boardHasCells(pf *game.Playfield, cells [][2]int, seat int) bool {
 	return true
 }
 
-// boardHasNoneOf reports whether none of the given cells is active on pf.
+// boardHasNoneOf reports whether none of the given cells is active.
 func boardHasNoneOf(pf *game.Playfield, cells [][2]int) bool {
 	for _, c := range cells {
 		if pf.Rows[c[0]].Cells[c[1]].Active {
@@ -131,8 +97,7 @@ func boardHasNoneOf(pf *game.Playfield, cells [][2]int) bool {
 	return true
 }
 
-// seatCellsOnStream returns seat's active cells as the stream's last
-// message per cell has them, each with the anchor it carries.
+// seatCellsOnStream returns seat's active cells on the stream, with the anchor each carries.
 func seatCellsOnStream(t *testing.T, js jetstream.JetStream, gameID string, pf *game.Playfield, seat int) map[game.CellPos]game.Piece {
 	t.Helper()
 	subjects := make([]string, 0, pf.Width*pf.Height)
@@ -158,8 +123,7 @@ func seatCellsOnStream(t *testing.T, js jetstream.JetStream, gameID string, pf *
 	return out
 }
 
-// anchorsOf groups a seat's cells by the anchor they carry: one anchor with
-// four cells is a whole piece, and nothing else.
+// anchorsOf counts cells per anchor: a whole piece is one anchor with four.
 func anchorsOf(cells map[game.CellPos]game.Piece) map[game.Piece]int {
 	out := map[game.Piece]int{}
 	for _, p := range cells {
@@ -168,10 +132,8 @@ func anchorsOf(cells map[game.CellPos]game.Piece) map[game.Piece]int {
 	return out
 }
 
-// keepSeatPieceMoving rewrites p's cells on the stream every interval, a
-// column to the left and back, until ctx ends: a crewmate's live piece as
-// the engines see one, with no engine playing it. New cells first, the old
-// ones vacated after — the order the engines write a move in.
+// keepSeatPieceMoving moves p a column left and back until ctx ends, a live piece with no
+// engine. New cells first, then the vacates, as the engines write a move.
 func keepSeatPieceMoving(ctx context.Context, js jetstream.JetStream, gameID string, p game.Piece, seat int, every time.Duration) {
 	go func() {
 		cur, left := p, true
@@ -204,8 +166,7 @@ func keepSeatPieceMoving(ctx context.Context, js jetstream.JetStream, gameID str
 	}()
 }
 
-// collectFlashes drains e.Updates until ctx ends, keeping every CAS flash,
-// and returns a reader of them.
+// collectFlashes drains e.Updates until ctx ends and returns a reader of the CAS flashes.
 func collectFlashes(ctx context.Context, e *Engine) func() []EngineUpdate {
 	ch := make(chan EngineUpdate, 256)
 	go func() {

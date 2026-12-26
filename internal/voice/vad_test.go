@@ -5,8 +5,8 @@ import (
 	"testing"
 )
 
-// feed runs n frames at one level through the gate and reports how many
-// left it open and how many began a talk-spurt.
+// feed runs n frames at one level and counts those that left the gate open and
+// those that began a talk-spurt.
 func feed(v *VAD, level float32, n int) (opens, starts int) {
 	for range n {
 		open, start := v.Update(level)
@@ -20,8 +20,6 @@ func feed(v *VAD, level float32, n int) (opens, starts int) {
 	return opens, starts
 }
 
-// The meter: digital silence is the -100 sentinel, a full-scale square wave
-// is 0 dBFS and a sine reads 3 dB under its peak.
 func TestLevelDb(t *testing.T) {
 	if got := LevelDb(make([]int16, FrameSamples)); got != -100 {
 		t.Fatalf("silence = %.1f dB, want -100", got)
@@ -46,8 +44,7 @@ func TestLevelDb(t *testing.T) {
 	}
 }
 
-// A quiet room never opens the gate, however small the gate, and the floor
-// settles on the room's level.
+// A quiet room never opens the gate, however small.
 func TestVADSilenceStaysClosed(t *testing.T) {
 	for _, gate := range []float32{12, 6, 1} {
 		v := VAD{GateDb: gate}
@@ -57,13 +54,11 @@ func TestVADSilenceStaysClosed(t *testing.T) {
 		if f := v.FloorDb(); math.Abs(float64(f)+70) > 0.1 {
 			t.Fatalf("gate %.0f: floor = %.2f after a -70 dB room, want ≈ -70", gate, f)
 		}
-		if opens, _ := feed(&v, -100, 50); opens != 0 || v.Open() {
+		if opens, _ := feed(&v, -100, 50); opens != 0 || v.open {
 			t.Fatalf("gate %.0f: digital silence opened the gate %d frames", gate, opens)
 		}
 	}
-	// Digital silence from the first frame: the floor clamps at floorMinDb
-	// and the threshold, measured from quietFloorDb, keeps the -100
-	// sentinel out.
+	// Digital silence from the first frame.
 	v := VAD{GateDb: 1}
 	if opens, _ := feed(&v, -100, 50); opens != 0 {
 		t.Fatalf("digital silence opened a 1 dB gate %d frames", opens)
@@ -73,9 +68,7 @@ func TestVADSilenceStaysClosed(t *testing.T) {
 	}
 }
 
-// Speech opens the gate on its first loud frame — with start on that frame
-// and no other — and the gate closes exactly hangFrames frames after the
-// last loud one.
+// The gate opens on the first loud frame and closes hangFrames after the last.
 func TestVADOnsetAndHangover(t *testing.T) {
 	v := VAD{GateDb: 12}
 	feed(&v, -70, 50)
@@ -93,7 +86,6 @@ func TestVADOnsetAndHangover(t *testing.T) {
 	if open, _ := v.Update(-70); open {
 		t.Fatalf("still open %d frames after speech stopped", hangFrames+1)
 	}
-	// Speech inside the hangover keeps it open without a new start.
 	v.Update(-30)
 	feed(&v, -70, 5)
 	if open, start := v.Update(-30); !open || start {
@@ -101,8 +93,7 @@ func TestVADOnsetAndHangover(t *testing.T) {
 	}
 }
 
-// A gate of zero is an open microphone: open from the first frame, digital
-// silence included, with one start and never another.
+// A gate of zero is always open, even on digital silence, with one start.
 func TestVADOpenMic(t *testing.T) {
 	var v VAD
 	if open, start := v.Update(-100); !open || !start {
@@ -118,8 +109,6 @@ func TestVADOpenMic(t *testing.T) {
 	}
 }
 
-// In a -40 dB room, "speech" at -45 dB never opens a 12 dB gate: the floor
-// tracks the room, whether the quiet passages come first or after.
 func TestVADQuietSpeechInLoudRoom(t *testing.T) {
 	for _, lead := range []int{0, 100} {
 		v := VAD{GateDb: 12}
@@ -138,9 +127,8 @@ func TestVADQuietSpeechInLoudRoom(t *testing.T) {
 	}
 }
 
-// A three-second sentence at -25 dB, with the short dips to -38 between its
-// words, never closes the gate — and the floor, which only rises while the
-// gate is closed, is still the room's when the sentence ends.
+// The dips between a sentence's words do not close the gate, and the sentence
+// does not raise the floor.
 func TestVADLongSentence(t *testing.T) {
 	v := VAD{GateDb: 12}
 	feed(&v, -60, 100)
@@ -166,10 +154,8 @@ func TestVADLongSentence(t *testing.T) {
 	}
 }
 
-// The threshold is the gate above the room's floor — or above quietFloorDb
-// in a room quieter than that, digital silence included — so that every
-// setting of the slider is a different threshold, from -69 to -10 dBFS in
-// a quiet room.
+// In a room quieter than quietFloorDb, every setting of the slider still is a
+// different threshold.
 func TestVADThreshold(t *testing.T) {
 	for _, room := range []float32{-100, -90, -70} {
 		v := VAD{GateDb: 12}
@@ -195,8 +181,6 @@ func TestVADThreshold(t *testing.T) {
 	if th := v.ThresholdDb(); math.Abs(float64(th+28)) > 0.1 {
 		t.Fatalf("threshold over a -40 dB floor = %.1f, want -28", th)
 	}
-	// Speech at -45 dB clears a 12 dB gate in a quiet room and not in a
-	// -40 dB one.
 	quiet := VAD{GateDb: 12}
 	feed(&quiet, -90, 20)
 	if open, _ := quiet.Update(-45); !open {

@@ -6,10 +6,8 @@ import (
 	"jetris/internal/prefs"
 )
 
-// TestPanelsStartOnEveryScreen: a fresh App shows every panel on both
-// screens but the two ☰ menu columns, whatever the device and however the
-// window is held. The form factor decides WHERE a panel goes (formfactor.go)
-// and never whether it is there.
+// A fresh App shows every panel but the two menu columns, whatever the device:
+// the form factor decides where a panel goes, never whether it shows.
 func TestPanelsStartOnEveryScreen(t *testing.T) {
 	for _, f := range []screenForm{
 		{device: deviceDesktop, w: 1280, h: 820},
@@ -41,10 +39,8 @@ func TestPanelsStartOnEveryScreen(t *testing.T) {
 	}
 }
 
-// TestPanelsPersistAndReload: what the player puts away is written out, both
-// screens' switches together, and comes back put away at the next launch; a
-// menu they opened comes back open — while everything they left alone comes
-// back as it started.
+// The switches of both screens are saved together and restored at the next
+// launch.
 func TestPanelsPersistAndReload(t *testing.T) {
 	a := newTestApp()
 	var saved prefs.Panels
@@ -60,7 +56,7 @@ func TestPanelsPersistAndReload(t *testing.T) {
 		t.Fatalf("persisted %+v, want %+v", saved, want)
 	}
 
-	// The next launch (cmd/jetris/main.go: LoadPanels then SetPanels).
+	// The next launch.
 	b := newTestApp()
 	b.SetPanels(saved)
 	for _, c := range []struct {
@@ -85,8 +81,8 @@ func TestPanelsPersistAndReload(t *testing.T) {
 	}
 }
 
-// A build with no store behind it (every test App, and the browser when
-// localStorage is refused) flips its switches and says nothing.
+// Without a store (every test App, a browser that refuses localStorage) the
+// switches still work.
 func TestPanelsPersistWithoutAStore(t *testing.T) {
 	a := newTestApp()
 	a.chatShown = false

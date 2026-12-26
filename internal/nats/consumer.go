@@ -9,45 +9,35 @@ import (
 // OrderedConsumerConfig configures an ordered consumer.
 type OrderedConsumerConfig struct {
 	Stream        string
-	FilterSubject string
-	StartSeq      uint64 // 0 = from beginning
-	// PullMaxMessages / PullMaxBytes size the pull requests behind the
-	// channel; zero keeps nats.go's defaults (500 messages, refilled at 250).
-	// A whole-stream read to a remote server (a replay load) is bounded by
-	// one round trip per batch at the defaults — a bigger batch is more of
-	// the read in flight at once.
+	FilterSubject string // "" for every subject
+	StartSeq      uint64 // 0 = from the beginning
+	// PullMaxMessages and PullMaxBytes size the pull requests, 0 for
+	// nats.go's defaults. Bigger ones read a whole stream off a remote server
+	// in fewer round trips.
 	PullMaxMessages int
 	PullMaxBytes    int
 }
 
-// NewOrderedConsumer creates an ordered consumer and returns a channel of messages.
-// The returned cancel func tears it down cleanly — including while the stream
-// is quiet (a watchdog stops the iterator on cancellation, so the pump never
-// hangs in Next waiting for a message that will never come).
+// NewOrderedConsumer consumes a stream into a channel, which is closed when
+// the consumer ends: on an error, or once ctx or the returned cancel func is
+// canceled.
 func NewOrderedConsumer(
 	ctx context.Context,
 	js jetstream.JetStream,
 	cfg OrderedConsumerConfig,
 ) (<-chan jetstream.Msg, context.CancelFunc, error) {
-	consumerCfg := jetstream.OrderedConsumerConfig{}
-
+	var consumerCfg jetstream.OrderedConsumerConfig
 	if cfg.FilterSubject != "" {
 		consumerCfg.FilterSubjects = []string{cfg.FilterSubject}
 	}
 	if cfg.StartSeq > 0 {
 		consumerCfg.DeliverPolicy = jetstream.DeliverByStartSequencePolicy
 		consumerCfg.OptStartSeq = cfg.StartSeq
-	} else {
-		consumerCfg.DeliverPolicy = jetstream.DeliverAllPolicy
 	}
-
 	cons, err := js.OrderedConsumer(ctx, cfg.Stream, consumerCfg)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	cctx, cancel := context.WithCancel(ctx)
-	ch := make(chan jetstream.Msg, 64)
 
 	var pullOpts []jetstream.PullMessagesOpt
 	if cfg.PullMaxMessages > 0 {
@@ -58,17 +48,18 @@ func NewOrderedConsumer(
 	}
 	iter, err := cons.Messages(pullOpts...)
 	if err != nil {
-		cancel()
 		return nil, nil, err
 	}
 
+	cctx, cancel := context.WithCancel(ctx)
+	context.AfterFunc(cctx, iter.Stop) // ends a Next waiting on a quiet stream
+	ch := make(chan jetstream.Msg, 64)
 	go func() {
 		defer close(ch)
 		defer iter.Stop()
 		for {
 			msg, err := iter.Next()
 			if err != nil {
-				// Context cancelled or consumer error
 				return
 			}
 			select {
@@ -78,11 +69,5 @@ func NewOrderedConsumer(
 			}
 		}
 	}()
-
-	go func() {
-		<-cctx.Done()
-		iter.Stop()
-	}()
-
 	return ch, cancel, nil
 }

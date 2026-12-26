@@ -5,8 +5,7 @@ import (
 	"time"
 )
 
-// benchBoard is a 14-wide crew's board with a ragged stack, the kind the
-// planner sees mid-game.
+// benchBoard is a 14-wide crew's board with a ragged mid-game stack.
 func benchBoard() *grid {
 	g := newGrid(24, 14)
 	heights := []int{3, 4, 4, 2, 5, 3, 3, 6, 4, 2, 3, 5, 4, 3}
@@ -36,13 +35,10 @@ func BenchmarkPlanLookahead6Projected(b *testing.B) {
 	benchPlan(b, []int{0, 1, 2, 3, 4, 5}, proj)
 }
 
-// BenchmarkRouteCosts is the path-search flood a coordinated plan runs to
-// price its placements' walks (coord.go routeCosts), on a four-seat board
-// with three teammates' pieces in the air and a stack a few rows high: one
-// flood per piece still expected there, and one more.
+// BenchmarkRouteCosts prices a plan's walks round three teammates' pieces.
 func BenchmarkRouteCosts(b *testing.B) {
 	g := sweepTestGame(4)
-	g.coord = &coordinator{board: "crew", key: "g.crew.0", watch: "g.crew.*"}
+	g.coord = &coordinator{key: "g.crew.0", watch: "g.crew.*"}
 	for r := g.height() - 6; r < g.height(); r++ {
 		fillRow(g, r, r%g.w)
 	}

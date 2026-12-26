@@ -13,24 +13,14 @@ import (
 	natspkg "jetris/internal/nats"
 )
 
-// Attacker side of the garbage protocol. A line clear OWES garbage rows to
-// every victim board; the debt is recorded durably in the victim board's
-// garbage register (cumulative total) rather than as a fire-and-forget event.
-// Only the register's latest total matters (it subsumes every earlier one),
-// so a slow or momentarily disconnected victim can never lose an attack — it
-// reconciles the deficit from the register whenever it catches up.
-// Simultaneous attackers serialize through per-subject CAS on the
-// register and converge to the exact sum.
+// Attacks are recorded in the victim board's garbage register, a cumulative total of
+// rows owed, advanced under CAS: simultaneous attacks add up, and a victim that was
+// away catches up from the latest value.
 
-// ledgerBumpMaxAttempts bounds the attacker's CAS-add loop. Conflicts only
-// come from other attackers' bumps landing first, so a handful of refresh
-// cycles always converges.
 const ledgerBumpMaxAttempts = 20
 
-// bumpVictimLedgers advances the garbage register of every victim board by
-// `lines` rows: competitive — every surviving opponent; teams — ONE opposing
-// team's board, the rotation's next (nextGarbageTarget). One goroutine per
-// victim; each runs an independent CAS-add.
+// bumpVictimLedgers adds an attack of lines rows: to every surviving opponent in
+// competitive, to one opposing team in teams.
 func (e *Engine) bumpVictimLedgers(ctx context.Context, lines int) {
 	if lines <= 0 {
 		return
@@ -54,43 +44,31 @@ func (e *Engine) bumpVictimLedgers(ctx context.Context, lines int) {
 	}
 }
 
-// nextGarbageTarget picks the opposing team our next attack lands on. Between
-// two teams there is only ever one answer — the other one — and the rotor
-// never moves off it. Past two, an attack still weighs what it always did:
-// rather than every opponent taking the full raise (which would multiply the
-// garbage in play by the number of teams and end a six-way game in a minute),
-// each raise goes to ONE opponent and consecutive raises rotate through them,
-// so a team both sends and receives what it would in a duel. The rotor is per
-// engine, so a team's several players spread their own attacks independently.
+// nextGarbageTarget picks the opposing team an attack hits. They take turns, so a
+// team sends and receives what it would in a duel however many teams play.
 func (e *Engine) nextGarbageTarget() int {
 	n := e.TeamCount()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	// Step over our own index: the rotor counts the OTHER n-1 teams.
+	// attackRotor counts the other n-1 teams.
 	t := (e.teamIdx + 1 + e.attackRotor%max(n-1, 1)) % n
 	e.attackRotor++
 	return t
 }
 
-// bumpLedger CAS-adds `lines` to one victim board's garbage register. The
-// first attempt starts from the cached register (kept fresh by that board's
-// consumer); a lost race refreshes straight from the stream and re-adds.
+// bumpLedger CAS-adds lines to a victim's garbage register, from the cached value
+// first and from the stream after a lost race.
 func (e *Engine) bumpLedger(ctx context.Context, cacheKey, subject string, lines int) {
 	e.mu.Lock()
 	cached := e.opponentGarbage[cacheKey]
 	e.mu.Unlock()
 	total, seq := cached.reg.Total, cached.seq
 
-	for attempt := 0; attempt < ledgerBumpMaxAttempts; attempt++ {
+	for attempt := range ledgerBumpMaxAttempts {
 		if attempt > 0 {
-			// Small per-player offset desynchronizes simultaneous attackers'
-			// retry loops, then refresh the register from the stream.
-			backoff := time.Duration(attempt+e.playerIdx) * time.Millisecond
-			if backoff > 10*time.Millisecond {
-				backoff = 10 * time.Millisecond
-			}
+			// The offset keeps simultaneous attackers out of lockstep.
 			select {
-			case <-time.After(backoff):
+			case <-time.After(min(time.Duration(attempt+e.playerIdx)*time.Millisecond, 10*time.Millisecond)):
 			case <-ctx.Done():
 				return
 			}
@@ -110,88 +88,52 @@ func (e *Engine) bumpLedger(ctx context.Context, cacheKey, subject string, lines
 		}
 
 		reg := GarbageRegister{Total: total + lines, By: e.playerIdx}
-		payload, err := json.Marshal(reg)
-		if err != nil {
-			return
-		}
+		payload, _ := json.Marshal(reg)
 		commitSeq, err := natspkg.PublishMoveAtomically(ctx, e.js, []natspkg.CellUpdate{{
 			Subject:       subject,
 			Payload:       payload,
-			ExpectLastSeq: seq, // per-subject CAS: the add serializes
+			ExpectLastSeq: seq,
 		}})
 		if err == nil {
-			e.mu.Lock()
-			if cur, ok := e.opponentGarbage[cacheKey]; !ok || commitSeq > cur.seq {
-				e.opponentGarbage[cacheKey] = opponentLedger{reg: reg, seq: commitSeq}
-			}
-			e.mu.Unlock()
+			e.cacheOpponentGarbage(cacheKey, reg, commitSeq)
 			return
 		}
 		if !errors.Is(err, natspkg.ErrCASFailure) && !errors.Is(err, natspkg.ErrBatchTransient) {
 			log.Printf("garbage ledger %s: publish: %v", subject, err)
 			return
 		}
-		// Lost the add race — refresh and re-add.
 	}
 	log.Printf("garbage ledger %s: gave up after %d attempts", subject, ledgerBumpMaxAttempts)
 }
 
-// publishSurvivalRaise is the rising floor's raise on a shared survival
-// board (survivalRegisters), fired by runInput's raise clock: ONE write to
-// the crew's garbage register — the rows the next raise brings added to the
-// total owed, the count of raises advanced — under a per-subject CAS at the
-// register's last-seen sequence (0 for a register never written). Every
-// engine on the board keeps the same clock and fires within a round trip of
-// the others, and the CAS lets exactly one raise land per tick; a lost race
-// is NOT retried — the winner's echo is what every clock re-arms on, this
-// one's included (handleGarbageRegisterEcho), the explicit contrast with an
-// attack's CAS-add (bumpLedger), where every attacker's rows must land. The
-// rows are then applied by whichever engine's gated shrink wins
-// (applyOwedGarbage), like an attack's. The register as the clock knew it
-// when it fired — owed rows, sequence, raises — comes from runInput: the
-// write must carry THAT expectation, not the mirror's at publish time, or
-// a peer's raise folded in between would be added to instead of lost to.
-// Off runInput, on a goroutine of its own: the write touches no cell, so it
-// races nothing the pipeline publishes, and the round trip stalls no move.
+// publishSurvivalRaise raises a shared board's floor: one CAS write to its garbage
+// register. Every engine's clock fires at about the same time and one write lands. A
+// lost one is not retried: the winner's echo re-arms every clock. owed, seq and
+// raises are the register as the clock saw it, or a peer's raise folded since would
+// be added to instead of lost to. Runs off runInput: it touches no cell.
 func (e *Engine) publishSurvivalRaise(ctx context.Context, owed int, seq uint64, raises int) {
 	rows := game.SurvivalRaiseRows(e.survival, e.seed, raises+1)
 	if rows <= 0 {
 		return
 	}
-	payload, err := json.Marshal(GarbageRegister{Total: owed + rows, Raises: raises + 1, By: e.playerIdx})
-	if err != nil {
-		return
-	}
+	payload, _ := json.Marshal(GarbageRegister{Total: owed + rows, Raises: raises + 1, By: e.playerIdx})
 	subject := e.garbageSubject()
-	_, err = natspkg.PublishMoveAtomically(ctx, e.js, []natspkg.CellUpdate{{
+	_, err := natspkg.PublishMoveAtomically(ctx, e.js, []natspkg.CellUpdate{{
 		Subject:       subject,
 		Payload:       payload,
-		ExpectLastSeq: seq, // per-subject CAS: the first clock to fire raises, the rest lose
+		ExpectLastSeq: seq,
 	}})
-	switch {
-	case err == nil:
-	case errors.Is(err, natspkg.ErrCASFailure), errors.Is(err, natspkg.ErrBatchTransient):
-		// A peer's raise landed first (or the server balked): its echo, or
-		// the housekeeping backstop, re-arms this clock.
-	default:
+	// A lost race re-arms the clock through the winner's echo or the housekeeping
+	// backstop.
+	if err != nil && !errors.Is(err, natspkg.ErrCASFailure) && !errors.Is(err, natspkg.ErrBatchTransient) {
 		log.Printf("survival raise %s: publish: %v", subject, err)
 	}
 }
 
-// applyOwedGarbage runs on runInput — the engine's single gameplay-write
-// goroutine, so it can never race the player's own move publishes — and
-// applies the board's outstanding deficit (owed − applied) as ONE gated
-// cascade transform. On a board of the player's own the cells are written
-// NoCAS: the raise overrides any in-flight move, whose own per-subject CAS
-// then fails against the risen board and is dropped + flashed. On a shared
-// board every cell carries its snapshot expectation, so the raise is never
-// written over a teammate's move, spawn or lock it did not see
-// (transform.go). Exactly-once across duplicate signals,
-// replays, teams applier races, and reconnects comes from the txn gate plus
-// the cumulative registers — a loser's recompute sees deficit 0 and no-ops.
+// applyOwedGarbage applies the rows owed and not yet applied as one gated transform.
+// Runs on runInput, so it never races the player's own moves. The gate and the
+// cumulative registers make it exactly once.
 func (e *Engine) applyOwedGarbage(ctx context.Context) {
-	// A barrier: the raise is computed from converged state, never over
-	// pipelined steps (pipeline.go).
 	e.settlePipeline(ctx)
 	var topped []int
 	var full bool
@@ -200,13 +142,8 @@ func (e *Engine) applyOwedGarbage(ctx context.Context) {
 		if deficit <= 0 {
 			return nil, TxnRegister{}, false
 		}
-		// Each raise draws its own hole columns (one draw for all its rows,
-		// or one per row in a random-holes game); a recompute after a lost
-		// gate simply draws again. The rising floor's holes follow the seed
-		// and the rows' ordinals instead — the board's count of rows applied
-		// so far — so the well moves every four rows whichever raises the
-		// rows came in, and a recompute draws exactly the same
-		// (game.SurvivalHoles).
+		// A recompute draws new holes. A rising floor's follow the seed and the rows
+		// applied so far, so every draw is the same.
 		holes := e.garbageRaiseHoles(pf.Width, e.garbageHoles, deficit, e.randomGarbageHoles)
 		if e.survival != config.SurvivalNone {
 			holes = game.SurvivalHoles(pf.Width, e.garbageHoles, txn.Applied, deficit, e.randomGarbageHoles, e.seed)
@@ -214,11 +151,8 @@ func (e *Engine) applyOwedGarbage(ctx context.Context) {
 		rows, t, f := pf.ProjectShrinkCascade(deficit, owed.By, holes)
 		topped, full = t, f
 		if f || slices.Contains(t, e.playerIdx) {
-			// Our own piece is about to be removed by this batch (or the
-			// board is full). Clear hadActivePiece BEFORE the publish so the
-			// batch's own vacate echoes cannot fire a spurious lock-in; if
-			// the gate rejects the batch, the next echo showing the piece
-			// still active restores the flag (the edge check re-assigns it).
+			// Before the publish, or its echoes would read as a lock-in. If the gate
+			// rejects the batch, the next echo of the piece sets it again.
 			e.mu.Lock()
 			e.hadActivePiece = false
 			e.mu.Unlock()
@@ -229,14 +163,10 @@ func (e *Engine) applyOwedGarbage(ctx context.Context) {
 		return
 	}
 
-	// The shift touches most of the board; force a full re-render so no row
-	// is left stale if per-row triggers were dropped.
 	e.emitFullBoardRerender()
 
-	// Squeezed off the top (or the whole board is full): we're out. Remote
-	// teammates listed in Topped learn it from the txn echo (toppedByShrink
-	// routing); the applier handles itself directly — its own write-through
-	// already advanced the txn mirror, so its echo is a no-op.
+	// A teammate pushed out learns it from the txn echo; ours is a no-op after the
+	// write-through.
 	if full || slices.Contains(topped, e.playerIdx) {
 		e.handleTopOut(ctx, false)
 	}

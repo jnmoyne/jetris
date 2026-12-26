@@ -10,28 +10,17 @@ import (
 	natspkg "jetris/internal/nats"
 )
 
-// A cooperative game can be played alone: one seat on the standard 10-column
-// board, played for the high score. The solo player's top-out is the crew's
-// top-out — it ends the game and moves the meta to finished, exactly as any
-// crew member's would — and the points scored on the way are the shared
-// score the archive will rank against other solo games.
+// A crew of one's top-out finishes the game.
 func TestSoloCoopTopOutFinishesGame(t *testing.T) {
 	e, js, gameID := setupEngine(t) // a one-seat cooperative game
-	defer e.Stop()
 	ctx := context.Background()
-
-	if err := e.Start(); err != nil {
-		t.Fatal(err)
-	}
+	start(t, e)
 	if got := e.Playfield().Width; got != config.StandardWidth {
 		t.Fatalf("solo co-op board is %d columns, want %d", got, config.StandardWidth)
 	}
 
-	// Walk the first piece out of the spawn rows, wall those rows off (the
-	// first column left open, so the rows never complete and clear), then
-	// hard-drop: the next spawn lands on locked cells — a top-out. A solo
-	// game is played on the local board, which nothing on the stream changes
-	// under the player (solo.go), so the wall is planted there directly.
+	// Wall off the spawn rows, the first column open so they never complete, then hard-drop. Planted on
+	// the local board, which the stream does not change.
 	waitUntil(t, 5*time.Second, func() bool {
 		p := e.Playfield().ActivePieceForPlayer(0)
 		if p == nil {

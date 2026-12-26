@@ -1,48 +1,30 @@
 package nativeui
 
-// Opt-in visual verification of what a rejected write looks like: the piece
-// vibrating where the CAS failure put it back, and the outline blinking where
-// the lost step wanted it. One strip of frames through the effect, and the
-// same board at rest for comparison. Skipped unless FW_SNAPSHOT_DIR is set
-// (needs a GPU):
-//
-//	FW_SNAPSHOT_DIR=/tmp go test ./internal/nativeui/ -run TestCASRecoilSnapshots
+// Opt-in (needs a GPU): strips of a rejected write's recoil and blinking
+// outline, and the board at rest.
 
 import (
 	"image"
-	"os"
 	"testing"
 	"time"
 
-	"gioui.org/gpu/headless"
 	"gioui.org/layout"
 
-	"jetris/internal/config"
-	"jetris/internal/engine"
 	"jetris/internal/game"
-	"jetris/internal/lobby"
 )
 
 func TestCASRecoilSnapshots(t *testing.T) {
-	dir := os.Getenv("FW_SNAPSHOT_DIR")
-	if dir == "" {
-		t.Skip("set FW_SNAPSHOT_DIR to render CAS-recoil snapshots")
-	}
+	dir := snapshotDir(t)
 	size := image.Pt(1360, 900)
-	w, err := headless.NewWindow(size.X, size.Y)
-	if err != nil {
-		t.Fatalf("headless window: %v", err)
-	}
-	defer w.Release()
+	w := snapshotWindow(t, size)
 
-	// The board of sampleBoard: a T piece the player tried to move LEFT, the
-	// step lost. It stands where it stood, vibrating; the outline blinks one
-	// column left, where it wanted to be.
+	// A T that tried to move left and lost: it vibrates where it stands, and
+	// the outline blinks a column to the left.
 	snap := sampleBoard()
 	base := time.Now()
 	want := map[[2]int]time.Time{}
 	for _, rc := range (game.Piece{Type: game.PieceT, Row: 3, Col: 2}).Cells() {
-		want[[2]int{rc[0], rc[1]}] = base
+		want[rc] = base
 	}
 	fx := func(from [2]float64) *boardFX {
 		return &boardFX{kick: activePieceCells(snap, 0), kickAt: base, kickFrom: from, want: want, frame: colFocus}
@@ -61,11 +43,8 @@ func TestCASRecoilSnapshots(t *testing.T) {
 		return layout.Flex{Alignment: layout.Middle}.Layout(gtx, children...)
 	}
 
-	// Top row: the recoil's first turns, 20 ms apart — about a frame each at
-	// 60 Hz, so this is what the buzz actually looks like running (this
-	// piece never left, so there is no snap-back: the buzz starts at once).
-	// Bottom row: the buzz dying down and the piece settled, the outline
-	// still blinking through the rainbow.
+	// No snap-back: the first turns of the buzz, a frame or so apart, over it
+	// dying down.
 	early := []time.Duration{0, 20, 40, 60, 80}
 	late := []time.Duration{300, 500, 700, 900, 1100}
 	ms := func(in []time.Duration) []time.Duration {
@@ -83,11 +62,8 @@ func TestCASRecoilSnapshots(t *testing.T) {
 		)
 	})
 
-	// The same rejection on the optimistic display, where the board had
-	// already drawn the piece a column LEFT — on the blinking outline. Top
-	// row: the snap-back, frame by frame, from the outline home to where the
-	// rejection puts it. Bottom row: the buzz it stops into, running along
-	// the line it came in on.
+	// The optimistic display, which had already drawn the piece on the outline:
+	// the snap-back, over the buzz it stops into.
 	snapshotPNGSized(t, w, dir, "cas_recoil_snapback", size, func(gtx C) {
 		fillRect(gtx.Ops, image.Rect(0, 0, size.X, size.Y), colBg)
 		from := [2]float64{-1, 0}
@@ -97,28 +73,16 @@ func TestCASRecoilSnapshots(t *testing.T) {
 		)
 	})
 
-	// The whole game screen mid-recoil, through the real layout path: the
-	// pump's state (casKickAt, casWant) folded into the frame's gameView and
-	// on into the board's fx, at a gtx.Now inside both windows.
+	// The whole game screen mid-recoil, from the state the pump sets.
 	t.Run("screen", func(t *testing.T) {
 		size := image.Pt(1200, 820)
-		w, err := headless.NewWindow(size.X, size.Y)
-		if err != nil {
-			t.Fatalf("headless window: %v", err)
-		}
-		defer w.Release()
-		a := newTestApp()
-		a.screen = screenGame
-		a.gameStatus = string(config.GameStatusInProgress)
-		a.gamePlayers = []lobby.PlayerSummary{{PlayerID: "alice", Name: "alice", Ready: true}}
-		e := engine.New(nil, "g1", "alice", "", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
-		e.SeedActivePiece(game.Piece{Type: game.PieceT, Row: 8, Col: 4})
-		a.eng = e
+		w := snapshotWindow(t, size)
+		a := pieceApp()
 		at := base.Add(20 * time.Millisecond)
 		a.casKickAt = base
 		a.casWant = map[[2]int]time.Time{}
 		for _, rc := range (game.Piece{Type: game.PieceT, Row: 8, Col: 3}).Cells() {
-			a.casWant[[2]int{rc[0], rc[1]}] = base
+			a.casWant[rc] = base
 		}
 		snapshotPNGSized(t, w, dir, "cas_recoil_screen", size, func(gtx C) {
 			gtx.Now = at
@@ -126,7 +90,6 @@ func TestCASRecoilSnapshots(t *testing.T) {
 		})
 	})
 
-	// The same board with nothing rejected, at the strip's cell size.
 	snapshotPNGSized(t, w, dir, "cas_recoil_rest", size, func(gtx C) {
 		fillRect(gtx.Ops, image.Rect(0, 0, size.X, size.Y), colBg)
 		layout.UniformInset(6).Layout(gtx, func(gtx C) D {

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"image"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,38 +18,23 @@ import (
 	"jetris/internal/render"
 )
 
-// The end of a replay is a reveal. While the game plays back nothing on the
-// screen says who won: the summary line names the players in their board
-// colors without scores or trophies. When the copy-complete marker lands the
-// screen crowns the winning board(s) — a WINNER / WINNERS banner rises out of
-// the well and floats over it under a trophy with the game's rank, the
-// winning team's or player's name turns gold in bold italic, the beaten
-// boards read OUT behind a wash, and the status line says who won. The
-// trophy is graded by where the game stands in its replay bucket's all-time
-// ranking (config.ReplayRank — the "By score" order behind the history's
-// TOP 10 mark): the bucket's best game floats a LEGENDARY trophy (gold with a
-// holographic rainbow shine, halo rings and a swarm of sparkles), the top
-// three an EPIC one (gold in a purple aura), the top ten a RARE one (silver
-// with a shine sweep), and any other game a plain bronze cup — and the cup
-// holds a tetromino picked by the same rank from the internet's worst-to-best
-// ranking of the seven pieces (prizePiece). Every frame of the show is a
-// pure function of the frame time against the moment the replay finished —
-// the fireworks idiom: layoutReplay keeps invalidating while the show is up
-// and no per-frame state is mutated. A live game gets the same show on the
-// spectator's screen, and on a winning player's own over their victory
-// fireworks (spectator_reveal.go).
+// The winner show: the end of a replay crowns the winning boards, and a live
+// game's end does on a spectator's screen and a winner's own
+// (spectator_reveal.go). A banner floats over the board under a trophy graded by
+// the game's rank in its replay bucket (config.ReplayRank), the beaten boards
+// read OUT. Every frame is a pure function of the time since the game was
+// decided.
 
-// trophyTier grades the trophy by the game's rank in its replay bucket.
 type trophyTier int
 
 const (
-	tierPlain     trophyTier = iota // outside the bucket's top ten: a bronze cup
-	tierRare                        // top ten: silver, a shine sweep, a few sparkles
+	tierPlain     trophyTier = iota // bronze
+	tierRare                        // top ten: silver
 	tierEpic                        // top three: gold in a purple aura
-	tierLegendary                   // the bucket's best game: gold, prismatic, haloed
+	tierLegendary                   // the best: gold, prismatic, haloed
 )
 
-// trophyTierFor grades a game by its rank (1 = the bucket's best).
+// trophyTierFor grades a game by its rank (1 = the best).
 func trophyTierFor(rank int) trophyTier {
 	switch {
 	case rank <= 1:
@@ -62,18 +47,17 @@ func trophyTierFor(rank int) trophyTier {
 	return tierPlain
 }
 
-// tierStyle is a tier's look: the cup's metal and the effects around it.
 type tierStyle struct {
 	name    string // caption word ("" for the plain cup)
-	metal   colorN // cup body
-	shade   colorN // cup's shaded side and base
-	glint   colorN // cup's highlight strip
-	aura    colorN // the board's frame pulse and the shine sweep's tint (A = 0: neither)
+	metal   colorN
+	shade   colorN // the cup's shaded side and base
+	glint   colorN // its highlight strip
+	aura    colorN // the board's pulsing frame (A = 0: none, and no shine sweep)
 	caption colorN
-	sparks  int  // twinkling stars around the cup
-	glow    bool // a soft breathing glow behind the cup
-	halo    bool // rings expanding out of the cup
-	prism   bool // holographic: a rainbow shine sweep and a hue-cycling highlight
+	sparks  int  // how many of sparkTable
+	glow    bool // behind the cup
+	halo    bool // rings expanding out of it
+	prism   bool // a rainbow shine sweep and highlight
 }
 
 func (t trophyTier) style() tierStyle {
@@ -98,9 +82,7 @@ func (t trophyTier) style() tierStyle {
 		caption: colFg}
 }
 
-// trophyArt is the cup, 12×13 pixels: X the metal, h its highlight strip, d
-// its shaded side and base, . empty. Drawn at a pixel size derived from the
-// board's cell so it reads like the pieces beside it.
+// trophyArt is the cup's pixels: X the metal, h the highlight, d the shade.
 var trophyArt = []string{
 	"..XXXXXXXX..",
 	".XhXXXXXXdX.",
@@ -117,8 +99,8 @@ var trophyArt = []string{
 	"..dddddddd..",
 }
 
-// sparkTable places the sparkles around the cup — positions as fractions of
-// the cup's box (past its edges), each twinkling on its own phase.
+// sparkTable places the sparkles, in fractions of the cup's box, each twinkling
+// on its own phase.
 var sparkTable = []struct{ fx, fy, phase float64 }{
 	{-0.30, 0.10, 0.00}, {1.25, 0.25, 0.37}, {0.15, -0.30, 0.61}, {0.95, -0.22, 0.13},
 	{-0.22, 0.75, 0.82}, {1.18, 0.85, 0.29}, {0.50, -0.42, 0.48}, {0.35, 1.15, 0.71},
@@ -126,30 +108,21 @@ var sparkTable = []struct{ fx, fy, phase float64 }{
 	{1.05, 0.05, 0.76}, {-0.10, 1.05, 0.34},
 }
 
-// winnerFX is the crown on a finished game's winning board: the moment the
-// game ended on this screen (the show's clock), the game's rank in its
-// bucket (of that size) with the tier and prize piece it earns, and the
-// banner word.
+// winnerFX is the show over a finished game's winning board.
 type winnerFX struct {
-	doneAt   time.Time
+	doneAt   time.Time // when it started
 	rank, of int
 	tier     trophyTier
 	piece    game.PieceType
-	banner   string // WINNER, WINNERS, or GAME OVER (the cooperative board)
+	banner   string // WINNER, WINNERS, or GAME OVER (a cooperative board)
 }
 
-// newWinnerFX grades a game's rank into its crown.
 func newWinnerFX(doneAt time.Time, rank, of int, banner string) winnerFX {
 	return winnerFX{doneAt: doneAt, rank: rank, of: of, tier: trophyTierFor(rank), piece: prizePiece(rank), banner: banner}
 }
 
-// prizePiece is the tetromino the winner show sets in the trophy's mouth,
-// chosen by the game's rank from the internet's consensus ranking of the
-// seven pieces, best to worst: the I (four lines at once — the piece every
-// stack waits for), the T (the T-spin's piece, the most versatile), the L and
-// J (the dependable pair), the O (harmless, and no help in a crisis), and the
-// S and Z at the bottom — the pieces nobody wants, the Z the most cursed of
-// all. So the bucket's best game gets the I, and a game nobody ranks the Z.
+// prizePiece is the piece in the trophy: the better the game's rank, the more
+// wanted the piece, from the I down to the Z.
 func prizePiece(rank int) game.PieceType {
 	switch {
 	case rank <= 1:
@@ -168,13 +141,12 @@ func prizePiece(rank int) game.PieceType {
 	return game.PieceZ
 }
 
-// crownWinners decorates a finished replay's board strip for the reveal: the
-// winning boards get the winner show and a gold bold-italic label, and — when
-// there IS a winner to beat them — the others get the OUT wash. UI goroutine.
+// crownWinners decorates a finished replay's boards: the winners' get the show,
+// the others read OUT.
 func (a *App) crownWinners(boards []labeledBoard, rv *replayView, doneAt, now time.Time) {
 	won, banner := replayWinners(rv)
 	if len(won) == 0 {
-		return // a draw: nobody is crowned and nobody is out
+		return // a draw: nobody is out either
 	}
 	fx := newWinnerFX(doneAt, rv.rank, rv.of, banner)
 	for i := range boards {
@@ -187,11 +159,8 @@ func (a *App) crownWinners(boards []labeledBoard, rv *replayView, doneAt, now ti
 	}
 }
 
-// replayWinners resolves a finished replay's outcome: the indexes (in
-// rv.boards order) of the boards that won, and the banner they are crowned
-// with — WINNERS for the winning team, WINNER for the last player standing,
-// GAME OVER for the cooperative board (it is everyone's; the run's rank is
-// the prize). A draw crowns nobody.
+// replayWinners is which of rv.boards won, by index, and their banner. A
+// cooperative board is always crowned: the run's rank is the prize.
 func replayWinners(rv *replayView) (won map[int]bool, banner string) {
 	won = map[int]bool{}
 	switch rv.rec.Mode {
@@ -213,7 +182,7 @@ func replayWinners(rv *replayView) (won map[int]bool, banner string) {
 	return won, banner
 }
 
-// replayVerdict is the status line's tail once the replay is complete: who won.
+// replayVerdict is the end of a complete replay's status line.
 func replayVerdict(r config.ArchiveRecord) string {
 	switch r.Mode {
 	case config.ModeTeams:
@@ -233,14 +202,13 @@ func replayVerdict(r config.ArchiveRecord) string {
 	return winnersVerdict(winners)
 }
 
-// winnersVerdict names the winning players: ALICE WINS!, ALICE & BOB WIN!,
-// or DRAW when nobody won.
+// winnersVerdict is ALICE WINS!, ALICE & BOB WIN!, or DRAW.
 func winnersVerdict(names []string) string {
 	up := make([]string, 0, len(names))
 	for _, n := range names {
 		up = append(up, strings.ToUpper(n))
 	}
-	sort.Strings(up)
+	slices.Sort(up)
 	switch n := len(up); n {
 	case 0:
 		return "DRAW"
@@ -251,19 +219,13 @@ func winnersVerdict(names []string) string {
 	}
 }
 
-// crownBoard wraps a winning board with the winner show, drawn over the
-// board from the board's own size and the strip's cell size.
+// crownBoard wraps a winning board with the show.
 func (a *App) crownBoard(fx winnerFX, now time.Time) func(layout.Widget, int) layout.Widget {
 	return a.crown(fx, now, false)
 }
 
-// crownBoardOnTop is crownBoard with the show painted at the very end of the
-// frame instead of right over the board: op.Defer keeps the board's
-// transform, so the show still floats over the well, but above whatever the
-// screen paints after the board — the victory fireworks a winning player's
-// screen lays over everything (layoutGame). The frame's own last layer, the
-// CRT scanlines, is deferred too and later (App.layout), so it still covers
-// the show.
+// crownBoardOnTop has the show painted at the end of the frame, over what comes
+// after the board too (the victory fireworks).
 func (a *App) crownBoardOnTop(fx winnerFX, now time.Time) func(layout.Widget, int) layout.Widget {
 	return a.crown(fx, now, true)
 }
@@ -288,8 +250,7 @@ func (a *App) crown(fx winnerFX, now time.Time, onTop bool) func(layout.Widget, 
 	}
 }
 
-// knockoutBoard washes a beaten board out and stamps it OUT — the live
-// spectator view's language for an eliminated board.
+// knockoutBoard washes a beaten board out and stamps it OUT.
 func (a *App) knockoutBoard(board layout.Widget, _ int) layout.Widget {
 	washed := func(gtx C) D {
 		return layout.Stack{}.Layout(gtx,
@@ -303,43 +264,36 @@ func (a *App) knockoutBoard(board layout.Widget, _ int) layout.Widget {
 	return a.boardOverlay(washed, "OUT", colErr)
 }
 
-// Show timing: the banner's rise, its fade-in, the float everything bobs on,
-// the breathing of glows and frame pulses, the shine sweep, the sparkle
-// twinkle, the halo rings' expansion, and the prismatic hue cycle.
+// The show's timing: single moves, then the periods of what repeats.
 const (
-	showRise   = 900 * time.Millisecond
-	showFade   = 350 * time.Millisecond
+	showRise   = 900 * time.Millisecond // the banner's rise
+	showFade   = 350 * time.Millisecond // and fade-in
 	showBob    = 2400 * time.Millisecond
-	showBreath = 1600 * time.Millisecond
-	showSweep  = 2200 * time.Millisecond
+	showBreath = 1600 * time.Millisecond // the glow's and the frame's
+	showSweep  = 2200 * time.Millisecond // the shine across the cup
 	showTwinkl = 1300 * time.Millisecond
 	showHalo   = 1800 * time.Millisecond
-	showPrism  = 3 * time.Second
+	showPrism  = 3 * time.Second // the hue cycle
 )
 
-// cyc is where a repeating show phase stands at t: the fraction of one period.
+// cyc is how far t is into its current period, 0..1.
 func cyc(t, period time.Duration) float64 {
 	return math.Mod(t.Seconds()/period.Seconds(), 1)
 }
 
-// drawWinnerShow paints one frame of the show over a board of the current
-// constraints' size: the frame pulse, then the banner rising out of the well
-// to settle below its middle, the rank caption under it and the trophy above
-// it, all floating on a slow bob once risen.
+// drawWinnerShow paints a frame of the show over a board of the constraints'
+// size: the pulsing frame, the banner risen out of the well, the rank under it
+// and the trophy above.
 func (a *App) drawWinnerShow(gtx C, fx winnerFX, cellPx int, now time.Time) {
 	st := fx.tier.style()
 	w, h := gtx.Constraints.Min.X, gtx.Constraints.Min.Y
-	el := now.Sub(fx.doneAt)
-	if el < 0 {
-		el = 0
-	}
+	el := max(now.Sub(fx.doneAt), 0)
 	pxPerSp := float64(gtx.Metric.PxPerSp)
 	if pxPerSp <= 0 {
 		pxPerSp = 1
 	}
 	spOf := func(px float64) unit.Sp { return unit.Sp(px / pxPerSp) }
 
-	// Frame pulse: rings hugging the well's frame, breathing in the aura color.
 	if st.aura.A != 0 {
 		breath := 0.5 + 0.5*math.Sin(2*math.Pi*cyc(el, showBreath))
 		for i := 1; i <= 3; i++ {
@@ -353,33 +307,27 @@ func (a *App) drawWinnerShow(gtx C, fx winnerFX, cellPx int, now time.Time) {
 	fade := clampF(float64(el)/float64(showFade), 0, 1)
 	bob := math.Sin(2 * math.Pi * cyc(el, showBob))
 
-	// The banner: a pixel chip like the live OUT / WINNER markers.
-	banner := a.pixel(spOf(clampF(float64(cellPx)*0.75, 7, 16)), fx.banner, withAlpha(colGo, fade))
-	inset := layout.UniformInset(unit.Dp(4))
-	bannerW := func(gtx C) D {
-		macro := op.Record(gtx.Ops)
-		dims := layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, banner.Layout)
-		call := macro.Stop()
-		fillRect(gtx.Ops, image.Rectangle{Max: dims.Size}, withAlpha(colBg, 0.85*fade))
-		call.Add(gtx.Ops)
-		return dims
+	chip := func(in layout.Inset, label layout.Widget) layout.Widget {
+		return func(gtx C) D {
+			return background(gtx, withAlpha(colBg, 0.85*fade), func(gtx C) D { return in.Layout(gtx, label) })
+		}
 	}
-	bd := measure(gtx, bannerW)
+	banner := chip(layout.Inset{Top: 4, Bottom: 4, Left: 8, Right: 8},
+		a.pixel(spOf(clampF(float64(cellPx)*0.75, 7, 16)), fx.banner, withAlpha(colGo, fade)).Layout)
+	bd := measure(gtx, banner)
 	startY := float64(h + bd.Size.Y)
 	restY := 0.45 * float64(h)
 	cy := startY + (restY-startY)*rise + 5*bob
 	bx, by := (w-bd.Size.X)/2, int(cy)-bd.Size.Y/2
 
-	// The trophy above the banner, bobbing a beat behind it — painted first
-	// so the banner and caption chips sit over its glow.
+	// The trophy first: the banner and caption go over its glow.
 	px := max(cellPx/3, 3)
 	tw, th := len(trophyArt[0])*px, len(trophyArt)*px
 	ty := by - px*3 - th + int(3*math.Sin(2*math.Pi*cyc(el, showBob)+0.9))
 	drawTrophy(gtx.Ops, image.Pt((w-tw)/2, ty), px, st, fx.piece, el, fade)
 
-	drawAt(gtx, image.Pt(bx, by), bannerW)
+	drawAt(gtx, image.Pt(bx, by), banner)
 
-	// The rank caption under the banner.
 	caption := fmt.Sprintf("#%d OF %d", fx.rank, fx.of)
 	capCol := st.caption
 	if st.name != "" {
@@ -388,28 +336,17 @@ func (a *App) drawWinnerShow(gtx C, fx winnerFX, cellPx int, now time.Time) {
 	if st.prism {
 		capCol = lerpColor(colGold, hueColor(cyc(el, showPrism)), 0.5)
 	}
-	cl := a.pixel(spOf(clampF(float64(cellPx)*0.45, 6, 10)), caption, withAlpha(capCol, fade))
-	capW := func(gtx C) D {
-		macro := op.Record(gtx.Ops)
-		dims := inset.Layout(gtx, cl.Layout)
-		call := macro.Stop()
-		fillRect(gtx.Ops, image.Rectangle{Max: dims.Size}, withAlpha(colBg, 0.85*fade))
-		call.Add(gtx.Ops)
-		return dims
-	}
-	cd := measure(gtx, capW)
-	drawAt(gtx, image.Pt((w-cd.Size.X)/2, by+bd.Size.Y+2), capW)
+	rank := chip(layout.UniformInset(4),
+		a.pixel(spOf(clampF(float64(cellPx)*0.45, 6, 10)), caption, withAlpha(capCol, fade)).Layout)
+	drawAt(gtx, image.Pt((w-measure(gtx, rank).Size.X)/2, by+bd.Size.Y+2), rank)
 }
 
-// drawTrophy paints the cup at the given pixel size with its tier's effects
-// — the glow and halo rings behind it, the shine sweep through its metal,
-// the sparkles around it — and the prize piece standing in its mouth.
+// drawTrophy paints the cup with its tier's effects and the prize piece in it.
 func drawTrophy(ops *op.Ops, at image.Point, px int, st tierStyle, piece game.PieceType, el time.Duration, fade float64) {
 	tw, th := len(trophyArt[0])*px, len(trophyArt)*px
 	cx, cy := at.X+tw/2, at.Y+th/2
 	if st.glow {
-		// A soft glow: nested translucent squares stepping down in size, so
-		// the aura fades out from the cup instead of sitting in one hard box.
+		// Nested translucent squares, to fade out from the cup.
 		breath := 0.5 + 0.5*math.Sin(2*math.Pi*cyc(el, showBreath))
 		for i := 5; i >= 1; i-- {
 			half := int(float64(tw) * (0.5 + 0.14*float64(i)))
@@ -423,7 +360,7 @@ func drawTrophy(ops *op.Ops, at image.Point, px int, st tierStyle, piece game.Pi
 			drawRing(ops, image.Rect(cx-half, cy-half, cx+half, cy+half), max(px/2, 2), withAlpha(st.aura, 0.55*(1-ph)*fade))
 		}
 	}
-	band := cyc(el, showSweep)*1.6 - 0.3 // the shine's position along the cup's diagonal
+	band := cyc(el, showSweep)*1.6 - 0.3 // where the shine is along the cup's diagonal
 	diag := float64(len(trophyArt[0]) + len(trophyArt))
 	for r, row := range trophyArt {
 		for c, ch := range row {
@@ -440,13 +377,9 @@ func drawTrophy(ops *op.Ops, at image.Point, px int, st tierStyle, piece game.Pi
 			}
 			d := float64(c+r) / diag
 			if st.prism && ch == 'h' {
-				// The highlight strip cycles through the spectrum.
 				col = lerpColor(col, hueColor(cyc(el, showPrism)), 0.55)
 			}
 			if st.aura.A != 0 {
-				// The shine: a band sweeping down the cup's diagonal — white
-				// light on silver and gold, a holographic rainbow on the
-				// legendary cup (each hue at its own depth in the band).
 				width := 0.10
 				if st.prism {
 					width = 0.14
@@ -463,15 +396,9 @@ func drawTrophy(ops *op.Ops, at image.Point, px int, st tierStyle, piece game.Pi
 			fillRect(ops, image.Rect(at.X+c*px, at.Y+r*px, at.X+(c+1)*px, at.Y+(r+1)*px), withAlpha(col, fade))
 		}
 	}
-	// The prize piece: board-styled cells two trophy pixels square, the
-	// piece centered over the cup's mouth (the rim is eight pixels wide,
-	// exactly a four-cell preview box) with its bottom row over the rim,
-	// so it stands in the cup.
-	cell := 2 * px
-	rows, _ := pieceBox(piece)
-	drawPrizePiece(ops, at.X+2*px, at.Y+px-rows*cell, cell, piece, fade)
-	for i := 0; i < st.sparks && i < len(sparkTable); i++ {
-		s := sparkTable[i]
+	// The cup's rim is eight pixels wide: a four-cell preview box.
+	drawPrizePiece(ops, at.X+2*px, at.Y+px, 2*px, piece, fade)
+	for i, s := range sparkTable[:st.sparks] {
 		tk := math.Sin(2 * math.Pi * (cyc(el, showTwinkl) + s.phase))
 		if tk < 0.15 {
 			continue
@@ -486,35 +413,22 @@ func drawTrophy(ops *op.Ops, at image.Point, px int, st tierStyle, piece game.Pi
 	}
 }
 
-// pieceBox is the size, in cells, of a piece's spawn orientation.
-func pieceBox(pt game.PieceType) (rows, cols int) {
+// drawPrizePiece paints a piece like locked cells of its type, centered in a
+// previewCols-wide box at x0 and standing on y1.
+func drawPrizePiece(ops *op.Ops, x0, y1, cell int, pt game.PieceType, fade float64) {
 	cells := game.Piece{Type: pt}.Cells()
-	minR, maxR, minC, maxC := cells[0][0], cells[0][0], cells[0][1], cells[0][1]
+	maxR, minC, maxC := cells[0][0], cells[0][1], cells[0][1]
 	for _, rc := range cells[1:] {
-		minR, maxR = min(minR, rc[0]), max(maxR, rc[0])
-		minC, maxC = min(minC, rc[1]), max(maxC, rc[1])
-	}
-	return maxR - minR + 1, maxC - minC + 1
-}
-
-// drawPrizePiece paints a piece in its spawn orientation, styled like locked
-// cells of its type and centered in a previewCols-wide box at (x0, y0) —
-// drawMiniPiece with the show's fade applied.
-func drawPrizePiece(ops *op.Ops, x0, y0, cell int, pt game.PieceType, fade float64) {
-	cells := game.Piece{Type: pt}.Cells()
-	minR, minC, maxC := cells[0][0], cells[0][1], cells[0][1]
-	for _, rc := range cells[1:] {
-		minR, minC, maxC = min(minR, rc[0]), min(minC, rc[1]), max(maxC, rc[1])
+		maxR, minC, maxC = max(maxR, rc[0]), min(minC, rc[1]), max(maxC, rc[1])
 	}
 	shift := (previewCols-(maxC-minC+1))/2 - minC
 	ap := render.CellStyle(game.Cell{Occupied: true, PieceType: pt}, -1, false)
 	for _, rc := range cells {
-		drawCell(ops, x0+(rc[1]+shift)*cell, y0+(rc[0]-minR)*cell, cell, withAlpha(ap.Fill, fade), withAlpha(ap.Outline, fade), ap.OutlineW, ap.Panels)
+		drawCell(ops, x0+(rc[1]+shift)*cell, y1+(rc[0]-maxR-1)*cell, cell, withAlpha(ap.Fill, fade), withAlpha(ap.Outline, fade), ap.OutlineW, ap.Panels)
 	}
 }
 
-// drawStar paints a four-pointed pixel star: a center block with an arm on
-// each side, all of size px.
+// drawStar paints a plus sign of five px squares.
 func drawStar(ops *op.Ops, c image.Point, px int, col colorN) {
 	half := px / 2
 	fillRect(ops, image.Rect(c.X-half, c.Y-half, c.X-half+px, c.Y-half+px), col)
@@ -524,7 +438,7 @@ func drawStar(ops *op.Ops, c image.Point, px int, col colorN) {
 	fillRect(ops, image.Rect(c.X-half+px, c.Y-half, c.X-half+2*px, c.Y-half+px), col)
 }
 
-// drawRing paints a hollow rectangle: r's outline, wpx thick, inside r.
+// drawRing paints r's outline, wpx thick, inside r.
 func drawRing(ops *op.Ops, r image.Rectangle, wpx int, col colorN) {
 	fillRect(ops, image.Rect(r.Min.X, r.Min.Y, r.Max.X, r.Min.Y+wpx), col)
 	fillRect(ops, image.Rect(r.Min.X, r.Max.Y-wpx, r.Max.X, r.Max.Y), col)
@@ -532,7 +446,7 @@ func drawRing(ops *op.Ops, r image.Rectangle, wpx int, col colorN) {
 	fillRect(ops, image.Rect(r.Max.X-wpx, r.Min.Y+wpx, r.Max.X, r.Max.Y-wpx), col)
 }
 
-// hueColor is the fully saturated color at hue t (0..1 around the wheel).
+// hueColor is the saturated color at t, 0..1 around the wheel.
 func hueColor(t float64) colorN {
 	h := math.Mod(t, 1) * 6
 	x := 1 - math.Abs(math.Mod(h, 2)-1)
@@ -554,8 +468,7 @@ func hueColor(t float64) colorN {
 	return colorN{R: uint8(r * 255), G: uint8(g * 255), B: uint8(b * 255), A: 0xff}
 }
 
-// measure lays w out off-screen (the recorded ops are discarded) and returns
-// its dimensions, with no minimum imposed.
+// measure is w's size with no minimum imposed; what it draws is discarded.
 func measure(gtx C, w layout.Widget) D {
 	m := gtx
 	m.Constraints.Min = image.Point{}
@@ -565,16 +478,15 @@ func measure(gtx C, w layout.Widget) D {
 	return d
 }
 
-// drawAt lays w out translated to at, with no minimum imposed.
+// drawAt lays w out at a point, with no minimum imposed.
 func drawAt(gtx C, at image.Point, w layout.Widget) D {
 	defer op.Offset(at).Push(gtx.Ops).Pop()
 	gtx.Constraints.Min = image.Point{}
 	return w(gtx)
 }
 
-// pixelEmph is a pixel-face label in synthesized bold italic — the face has
-// no such variants — leaning the glyphs with a shear and double-striking them
-// a pixel apart, the way 8-bit title screens faked emphasis.
+// pixelEmph is a pixel-face label in bold italic, which the face does not have:
+// sheared, and struck twice a pixel apart.
 func (a *App) pixelEmph(size unit.Sp, txt string, col colorN) layout.Widget {
 	return func(gtx C) D {
 		l := a.pixel(size, txt, col)
@@ -582,7 +494,7 @@ func (a *App) pixelEmph(size unit.Sp, txt string, col colorN) layout.Widget {
 		dims := l.Layout(gtx)
 		call := macro.Stop()
 		lean := float32(dims.Size.Y) * 0.2
-		// Shear about the label's bottom edge so the top leans right.
+		// About the bottom edge, so that the top leans right.
 		tr := op.Affine(f32.Affine2D{}.Shear(f32.Pt(0, float32(dims.Size.Y)), -0.2, 0)).Push(gtx.Ops)
 		call.Add(gtx.Ops)
 		off := op.Offset(image.Pt(1, 0)).Push(gtx.Ops)
@@ -593,22 +505,16 @@ func (a *App) pixelEmph(size unit.Sp, txt string, col colorN) layout.Widget {
 	}
 }
 
-// span is one run of the replay's summary line: text in a color, in bold
-// italic for a revealed winner.
+// span is a run of the replay's summary line; emph is bold italic.
 type span struct {
 	text string
 	col  colorN
 	emph bool
 }
 
-// replaySummary is the replay screen's summary line: when the game was
-// played and how long it took, the mode, then every player in the color of
-// their board — teams grouped under their color-matched TEAM A / TEAM B / …,
-// the
-// cooperative crew plainly — with no scores and no trophies while the game
-// plays back, so the ending stays a surprise. Revealed, the winners go gold
-// with a trophy and in bold italic, the beaten keep their colors, and every
-// score and level appears.
+// replaySummary is the replay screen's summary line: when, which mode, and the
+// players in their boards' colors. Only with reveal does it say who won and with
+// what score.
 func replaySummary(r config.ArchiveRecord, reveal bool) []span {
 	mode := "competitive"
 	switch r.Mode {
@@ -623,11 +529,11 @@ func replaySummary(r config.ArchiveRecord, reveal bool) []span {
 	}
 	out := []span{{text: head, col: colMuted}}
 	sep := span{text: " · ", col: colMuted}
-	players := append([]config.PlayerResult(nil), r.Players...)
-	sort.Slice(players, func(i, j int) bool { return players[i].PlayerID < players[j].PlayerID })
+	players := slices.Clone(r.Players)
+	slices.SortFunc(players, func(a, b config.PlayerResult) int { return strings.Compare(a.PlayerID, b.PlayerID) })
 	switch r.Mode {
 	case config.ModeTeams:
-		for t := 0; t < r.Teams(); t++ {
+		for t := range r.Teams() {
 			if t > 0 {
 				out = append(out, sep)
 			}
@@ -682,8 +588,6 @@ func replaySummary(r config.ArchiveRecord, reveal bool) []span {
 	return out
 }
 
-// spansLine lays spans out as one line of body text, each run in its own
-// color and weight.
 func (a *App) spansLine(spans []span) layout.Widget {
 	return func(gtx C) D {
 		kids := make([]layout.FlexChild, 0, len(spans))

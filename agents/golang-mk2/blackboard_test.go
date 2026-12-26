@@ -23,8 +23,8 @@ func TestClaimJSON(t *testing.T) {
 			t.Errorf("claim JSON lacks %q: %s", k, b)
 		}
 	}
-	// A planned claim also says where the piece stands and how it drops;
-	// the other optional fields (wait_on, next, well) are absent until set.
+	// A planned claim also carries these; wait_on, next and well are absent
+	// until set.
 	for _, k := range []string{"at", "drop"} {
 		if _, ok := fields[k]; !ok {
 			t.Errorf("claim JSON lacks %q: %s", k, b)
@@ -45,9 +45,7 @@ func TestClaimJSON(t *testing.T) {
 	}
 }
 
-// Who coordinates with whom: the crew of a board scored together, one team
-// of a teams game; nobody on a competitive board, a board scored per seat,
-// or a playfield of one.
+// Who coordinates with whom.
 func TestBoardName(t *testing.T) {
 	cases := []struct {
 		mode, team int
@@ -85,9 +83,8 @@ func TestClaimKey(t *testing.T) {
 	}
 }
 
-// The watch's deliveries: a put is the seat's claim, a delete or a purge
-// (a TTL expiry) its end, a version we do not speak nothing; every delivery
-// moves the revision mark and wakes whoever waits on it.
+// A put is the seat's claim, a delete or a purge its end, an unknown version
+// nothing; every delivery wakes the waiters.
 func TestFoldClaimRaw(t *testing.T) {
 	g := sweepTestGame(2)
 	c := claim{V: claimVersion, Seat: 1, Piece: 3, Type: 4, Rot: 1, Col: 8, Phase: phasePlanned}

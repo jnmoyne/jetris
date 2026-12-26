@@ -1,8 +1,6 @@
 package nativeui
 
-// The game-over box's Pin, Share and Back to Lobby (share.go's
-// gameOverActions): the replay screen's three actions, at the moment the
-// game ends.
+// The game-over box's Pin, Share and Back to Lobby (share.go).
 
 import (
 	"strings"
@@ -15,8 +13,8 @@ import (
 	"jetris/internal/testutil"
 )
 
-// finishedGameApp is a game screen over a finished game, as a player or a
-// spectator, with a lobby standing in for the pin watcher.
+// finishedGameApp is a game screen whose local player is done, with a lobby for
+// the pins.
 func finishedGameApp(m engine.Mode, gmode config.GameMode, status config.GameStatus) *App {
 	a := newTestApp()
 	a.lobby = lobby.New(nil, nil, "alice", "alice")
@@ -31,12 +29,8 @@ func finishedGameApp(m engine.Mode, gmode config.GameMode, status config.GameSta
 	return a
 }
 
-// The finished game's box lays out with the three buttons, for a player and
-// a spectator in every mode; the share modal opens over it for the game
-// just played, and its OK closes it. A game the local player is merely out
-// of, still running for the others, offers Back alone (nothing to share
-// yet), and no modal state leaks past the screen: the flag is dropped the
-// frame the lobby is drawn.
+// The box lays out for everyone, and the share modal does not outlive the game
+// screen.
 func TestGameOverActions(t *testing.T) {
 	for _, m := range []engine.Mode{engine.ModePlayer, engine.ModeSpectator} {
 		for _, gmode := range []config.GameMode{config.ModeCooperative, config.ModeCompetitive, config.ModeTeams} {
@@ -46,7 +40,7 @@ func TestGameOverActions(t *testing.T) {
 			if !a.shareOpen || !strings.Contains(a.shareLink, "replay=g1") {
 				t.Fatalf("%v %v: share modal open %v, link %q; want the game's link", m, gmode, a.shareOpen, a.shareLink)
 			}
-			renderOnce(t, a) // the modal over the game screen
+			renderOnce(t, a) // the modal over it
 			if a.screen != screenGame {
 				t.Fatalf("%v %v: the modal left the game screen (%v)", m, gmode, a.screen)
 			}
@@ -57,7 +51,7 @@ func TestGameOverActions(t *testing.T) {
 			}
 		}
 	}
-	// Out, but the game plays on: the box is drawn with Back alone.
+	// Out, but the game plays on: Back alone.
 	a := finishedGameApp(engine.ModePlayer, config.ModeCompetitive, config.GameStatusInProgress)
 	renderOnce(t, a)
 	if view := a.snapshotGame(time.Now()); view.finished {
@@ -65,9 +59,6 @@ func TestGameOverActions(t *testing.T) {
 	}
 }
 
-// Pinning from the game-over box: the toggle writes the lobby's pin, the
-// screen follows the lobby's watcher (pinned, then unpinned), and nothing
-// is reported under the buttons.
 func TestGameOverPinToggles(t *testing.T) {
 	url, _ := testutil.StartServer(t)
 	a := linkApp(t, config.Config{NATSURL: url, PlayerName: "alice"})
@@ -92,7 +83,7 @@ func TestGameOverPinToggles(t *testing.T) {
 	if note != "" {
 		t.Fatalf("note under the buttons = %q, want none", note)
 	}
-	// No lobby (the tour's game, a torn-down one): the toggle is a no-op.
+	// No lobby (the tour's game, a torn-down one): a no-op.
 	a.mu.Lock()
 	a.lobby = nil
 	a.mu.Unlock()

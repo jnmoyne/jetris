@@ -6,111 +6,94 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
+	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"unsafe"
 )
 
-// The Linux backend: the kernel's joystick device, /dev/input/js0 to js3,
-// in pure Go (the same file serves amd64 and arm64). The device streams
-// 8-byte records — {time u32; value s16; type u8; number u8} — one per
-// button or axis change, and on open replays the current state of every
-// control with the JS_EVENT_INIT bit set, so nothing has to be asked for.
-// Reads are non-blocking: EAGAIN is nothing new, ENODEV the pad unplugged.
-// The four nodes are looked at again every second for a pad plugged in
-// later. A node that cannot be opened (the udev rules give the seated user
-// the joystick nodes as a rule, but not on every distribution) is logged
-// once and left alone.
+// The Linux backend: the kernel's joystick device, /dev/input/js0 to js3. It
+// streams 8-byte records, {time u32; value s16; type u8; number u8}, one per
+// change, and on open replays every control's state with jsEventInit set.
 //
-// The numbering is the driver's. Axes are the same for the Xbox (xpad) and
-// PlayStation (hid-playstation, hid-sony) drivers: 0/1 the left stick, 2
-// and 5 the triggers — resting at −32767, not 0 — and 6/7 the D-pad as a
-// hat. The buttons differ: joydev numbers keys in key-code order, and the
-// kernel's BTN_X is BTN_NORTH while BTN_Y is BTN_WEST, so an Xbox pad reads
-// 0 A, 1 B, 2 X, 3 Y, 4 LB, 5 RB, 6 Back, 7 Start, while a PlayStation pad
-// reads 0 ✕, 1 ○, 2 △, 3 □, 4 L1, 5 R1, 6 L2, 7 R2, 8 Select, 9 Start —
-// its West and North swapped against the Xbox table, and its triggers as
-// buttons. The device's name (JSIOCGNAME) picks the table.
+// Axes are the same for every driver: 0 and 1 the left stick, 2 and 5 the
+// triggers, resting at -32767, 6 and 7 the D-pad. Buttons are not: the device's
+// name picks the table.
 
 const (
 	jsEventButton = 0x01
 	jsEventAxis   = 0x02
 	jsEventInit   = 0x80
 	jsAxisMax     = 32767
-	// jsiocgname is the JSIOCGNAME(len) ioctl: _IOC(_IOC_READ, 'j', 0x13, len).
-	jsiocgnameLen = 128
-	jsiocgname    = (2 << 30) | ('j' << 8) | 0x13 | (jsiocgnameLen << 16)
+
+	jsNameLen  = 128
+	jsiocgname = (2 << 30) | ('j' << 8) | 0x13 | (jsNameLen << 16) // JSIOCGNAME(jsNameLen)
 )
 
-// jsXboxButtons and jsSonyButtons are Button by joydev number, per driver;
-// a number past the table is no button.
+const jsNoButton Button = 0xff
+
+// Button by joydev number.
 var (
-	jsXboxButtons = []Button{South, East, West, North, LB, RB, Back, Start, 0xff, LStick, RStick}
-	jsSonyButtons = []Button{South, East, North, West, LB, RB, LT, RT, Back, Start, 0xff, LStick, RStick}
+	jsXboxButtons = []Button{South, East, West, North, LB, RB, Back, Start, jsNoButton, LStick, RStick}
+	jsSonyButtons = []Button{South, East, North, West, LB, RB, LT, RT, Back, Start, jsNoButton, LStick, RStick}
 )
 
-// jsSonyNames are the substrings a PlayStation pad's name carries.
+// jsSonyNames are found in a PlayStation pad's name.
 var jsSonyNames = []string{"Sony", "DualSense", "DualShock", "PLAYSTATION", "Wireless Controller"}
 
 type linuxSource struct {
 	*poller
-	mu      sync.Mutex
-	dev     *jsDevice
-	warned  map[string]bool
-	lastTry int // ticks since the last scan for a pad
+	dev    *jsDevice // the poll goroutine's, until Stop has waited for it
+	wait   int       // ticks until the next scan
+	warned map[string]bool
 }
 
 // jsDevice is one open joystick node and the state its records built.
 type jsDevice struct {
-	f       *os.File
-	buttons []Button // by number
+	fd      int
+	name    string
+	buttons []Button
 	raw     Raw
 	buf     [8 * 64]byte
 }
 
-// Open is the platform's Source.
+// Open returns the platform's Source.
 func Open() Source { return &linuxSource{poller: newPoller(), warned: map[string]bool{}} }
 
 func (s *linuxSource) Start(wake func()) {
 	s.setWake(wake)
-	s.start(pollInterval, s.read)
+	s.start(s.read)
 }
 
-// scanEvery is how many ticks apart the nodes are looked at for a pad: one
-// second's worth.
-const scanEvery = 250
+const scanEvery = 250 // ticks: a second
 
 func (s *linuxSource) read() (Raw, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.dev == nil {
-		s.lastTry++
-		if s.lastTry < scanEvery && s.lastTry != 1 {
+		if s.wait > 0 {
+			s.wait--
 			return Raw{}, false
 		}
-		s.lastTry = 1
-		s.dev = s.scan()
-		if s.dev == nil {
+		if s.dev = s.scan(); s.dev == nil {
+			s.wait = scanEvery
 			return Raw{}, false
 		}
 	}
 	if err := s.dev.pump(); err != nil {
-		s.dev.f.Close()
-		s.dev = nil
-		s.lastTry = 0
+		s.close()
 		return Raw{}, false
 	}
 	return s.dev.raw, true
 }
 
-// scan opens the first joystick node that will open.
+// scan opens the first joystick node that will open. Not every distribution lets
+// the user.
 func (s *linuxSource) scan() *jsDevice {
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		path := fmt.Sprintf("/dev/input/js%d", i)
-		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		d, err := openJoystick(path)
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) && !s.warned[path] {
 				s.warned[path] = true
@@ -118,98 +101,91 @@ func (s *linuxSource) scan() *jsDevice {
 			}
 			continue
 		}
-		name := jsName(f)
-		d := &jsDevice{f: f, buttons: jsXboxButtons}
-		for _, n := range jsSonyNames {
-			if strings.Contains(name, n) {
-				d.buttons = jsSonyButtons
-				break
-			}
-		}
-		log.Printf("gamepad: %s: %q", path, name)
+		log.Printf("gamepad: %s: %q", path, d.name)
 		return d
 	}
 	return nil
 }
 
-// jsName is the device's name by JSIOCGNAME, "" when the ioctl fails.
-func jsName(f *os.File) string {
-	var buf [jsiocgnameLen]byte
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(jsiocgname), uintptr(unsafe.Pointer(&buf[0])))
-	if errno != 0 {
-		return ""
+// openJoystick opens a bare descriptor: an os.File's Read would wait for the next
+// record instead of failing with EAGAIN.
+func openJoystick(path string) (*jsDevice, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
-	n := 0
-	for n < len(buf) && buf[n] != 0 {
-		n++
+	var buf [jsNameLen]byte // stays empty when the ioctl fails
+	_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), jsiocgname, uintptr(unsafe.Pointer(&buf[0])))
+	name, _, _ := strings.Cut(string(buf[:]), "\x00")
+	d := &jsDevice{fd: fd, name: name, buttons: jsXboxButtons}
+	if slices.ContainsFunc(jsSonyNames, func(n string) bool { return strings.Contains(name, n) }) {
+		d.buttons = jsSonyButtons
 	}
-	return string(buf[:n])
+	return d, nil
 }
 
-// pump reads every record waiting and folds it into raw. The error is the
-// pad gone (or a read failing for good).
+// pump folds every record waiting into raw. An error is the pad gone.
 func (d *jsDevice) pump() error {
 	for {
-		n, err := d.f.Read(d.buf[:])
-		if err != nil {
-			if errors.Is(err, syscall.EAGAIN) {
-				return nil
-			}
+		n, err := syscall.Read(d.fd, d.buf[:])
+		switch {
+		case err == syscall.EAGAIN || err == syscall.EINTR:
+			return nil
+		case err != nil:
 			return err
+		case n == 0:
+			return io.EOF
 		}
-		for i := 0; i+8 <= n; i += 8 {
-			rec := d.buf[i : i+8]
+		for rec := range slices.Chunk(d.buf[:n-n%8], 8) {
 			value := int16(binary.LittleEndian.Uint16(rec[4:6]))
-			typ := rec[6] &^ jsEventInit
 			num := int(rec[7])
-			switch typ {
+			switch rec[6] &^ jsEventInit {
 			case jsEventButton:
-				if num >= len(d.buttons) || d.buttons[num] == 0xff {
-					continue
-				}
-				bit := d.buttons[num].Bit()
-				if value != 0 {
-					d.raw.Buttons |= bit
-				} else {
-					d.raw.Buttons &^= bit
+				if num < len(d.buttons) && d.buttons[num] != jsNoButton {
+					d.set(d.buttons[num], value != 0)
 				}
 			case jsEventAxis:
-				v := float32(value) / jsAxisMax
-				switch num {
-				case 0:
-					d.raw.LX = v
-				case 1:
-					d.raw.LY = v
-				case 2:
-					d.raw.LT = (v + 1) / 2 // rests at -1
-				case 5:
-					d.raw.RT = (v + 1) / 2
-				case 6:
-					d.raw.Buttons &^= DPadLeft.Bit() | DPadRight.Bit()
-					if value < 0 {
-						d.raw.Buttons |= DPadLeft.Bit()
-					} else if value > 0 {
-						d.raw.Buttons |= DPadRight.Bit()
-					}
-				case 7:
-					d.raw.Buttons &^= DPadUp.Bit() | DPadDown.Bit()
-					if value < 0 {
-						d.raw.Buttons |= DPadUp.Bit()
-					} else if value > 0 {
-						d.raw.Buttons |= DPadDown.Bit()
-					}
-				}
+				d.axis(num, value)
 			}
 		}
+	}
+}
+
+func (d *jsDevice) set(b Button, on bool) {
+	d.raw.Buttons &^= b.Bit()
+	if on {
+		d.raw.Buttons |= b.Bit()
+	}
+}
+
+func (d *jsDevice) axis(num int, value int16) {
+	v := float32(value) / jsAxisMax
+	switch num {
+	case 0:
+		d.raw.LX = v
+	case 1:
+		d.raw.LY = v
+	case 2:
+		d.raw.LT = (v + 1) / 2
+	case 5:
+		d.raw.RT = (v + 1) / 2
+	case 6:
+		d.set(DPadLeft, value < 0)
+		d.set(DPadRight, value > 0)
+	case 7:
+		d.set(DPadUp, value < 0)
+		d.set(DPadDown, value > 0)
+	}
+}
+
+func (s *linuxSource) close() {
+	if s.dev != nil {
+		_ = syscall.Close(s.dev.fd)
+		s.dev = nil
 	}
 }
 
 func (s *linuxSource) Stop() {
 	s.poller.Stop()
-	s.mu.Lock()
-	if s.dev != nil {
-		s.dev.f.Close()
-		s.dev = nil
-	}
-	s.mu.Unlock()
+	s.close()
 }

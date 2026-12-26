@@ -7,9 +7,8 @@ import (
 	"jetris/internal/lobby"
 )
 
-// The lobby row offers a running OPEN game's free seats to join — and only
-// while a seat is free; a running invite game's seats are its invitees',
-// and a game in its countdown, or over, takes nobody.
+// A running open game takes joiners while a seat is free. An invite game does
+// not, nor does a game in its countdown or over.
 func TestCanJoinOpenInProgress(t *testing.T) {
 	seat := func(id string, n int) lobby.PlayerSummary { return lobby.PlayerSummary{PlayerID: id, Seat: n} }
 	for _, tc := range []struct {
@@ -34,8 +33,7 @@ func TestCanJoinOpenInProgress(t *testing.T) {
 	}
 }
 
-// The ready bar names what an open game still waits for — a playfield with
-// no ready player yet, whoever is seated there — and lays out with the note
+// The ready bar names the playfield an open game still waits on, and lays out
 // in the narrowest window.
 func TestReadyBarOpen(t *testing.T) {
 	a := newTestApp()

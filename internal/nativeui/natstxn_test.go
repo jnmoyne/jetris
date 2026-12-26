@@ -17,10 +17,8 @@ import (
 	"jetris/internal/lobby"
 )
 
-// seedReplayMsgs gives a loaded replay a recording to show: a transaction
-// every 400 ms from 2.4 s before the playhead to 2.4 s after it — locks of
-// four cells and steps of seven in batches, a line_clear event and a meta
-// on their own — cut into transactions the way the loader cuts them.
+// seedReplayMsgs gives a loaded replay a transaction every 400 ms from 2.4 s
+// before the playhead to 2.4 s after it: locks, steps, line clears and metas.
 func seedReplayMsgs(rv *replayView) {
 	tl, id := rv.tl, rv.rec.GameID
 	cell := func(r, c int) string {
@@ -53,15 +51,13 @@ func seedReplayMsgs(rv *replayView) {
 		}
 	}
 	tl.txns = groupTxns(tl.msgs)
-	tl.origin = rv.rec.StartedAt
 }
 
-// The NATS MSGS key of the deck and the N key both open the transactions
-// panel over the deck and close it again; the panel is a window around the
-// playhead: the last transactions at or before it, the first after it.
+// The deck's NATS MSGS key and the N key open and close the transactions panel, a
+// window around the playhead.
 func TestReplayMsgsPanelToggles(t *testing.T) {
 	g := newReplayRig(t)
-	g.rv.head = g.rv.tl.dur / 2 // the rig opens at the start; the window wants a middle
+	g.rv.head = g.rv.tl.dur / 2
 	seedReplayMsgs(g.rv)
 	g.rv.playing = false
 	g.frame(0)
@@ -106,8 +102,7 @@ func TestReplayMsgsPanelToggles(t *testing.T) {
 	if !g.a.replayMsgsShown {
 		t.Fatal("N did not open the panel again")
 	}
-	// Scrubbed to the start, nothing is before the playhead and the panel
-	// still stands; at the end, nothing is after it.
+	// At either end one side of the window is empty, and the panel still stands.
 	g.press(key.NameHome)
 	if before, _ := g.rv.tl.txnsAround(g.rv.head, txnWindowN); len(before) != 0 {
 		t.Fatalf("%d transactions before the start", len(before))
@@ -124,9 +119,7 @@ func TestReplayMsgsPanelToggles(t *testing.T) {
 	}
 }
 
-// The live log is cut into transactions on the group each message was
-// filed under (msgGroup): a batch's run is one, a single publish its own,
-// the last n of them oldest first.
+// liveTxns cuts the log by its messages' groups: the last n, oldest first.
 func TestLiveTxns(t *testing.T) {
 	log := tutorialStreamMsgs() // a 7-cell batch, a meta, a 7-cell batch
 	txns := liveTxns(log, 10)
@@ -148,9 +141,7 @@ func TestLiveTxns(t *testing.T) {
 	}
 }
 
-// A spectator's panel lays out — the stream's transactions over a NOW marker
-// at the live edge, and the waiting line before any message has arrived —
-// at the strip height the handle setting gives it, within the window.
+// A spectator's panel lays out within the window, before any message and after.
 func TestSpectatorTxnPanelLaysOut(t *testing.T) {
 	players := []lobby.PlayerSummary{{PlayerID: "alice", Name: "alice"}, {PlayerID: "bob", Name: "bob"}}
 	for _, logged := range []bool{false, true} {
@@ -180,8 +171,6 @@ func TestSpectatorTxnPanelLaysOut(t *testing.T) {
 	}
 }
 
-// The recording's clock the panel stamps its rows with: m:ss.mmm, the hour
-// shown once there is one, never negative.
 func TestReplayClockMs(t *testing.T) {
 	for _, tc := range []struct {
 		d    time.Duration

@@ -1,10 +1,8 @@
 package nativeui
 
-// The login screen's server probe (a browser row's ↻, LAN mode's Check
-// embedded server) must really connect, really measure a core NATS ping, and
-// count the lobby's players — for LAN mode too, where "checking" means
-// bringing the embedded server up and dialing it, not just printing its
-// address.
+// The login screen's server probe really connects, measures a ping and counts
+// the lobby's players. For the LAN party it brings the embedded server up
+// first.
 
 import (
 	"context"
@@ -38,21 +36,19 @@ func TestCheckConnURL(t *testing.T) {
 	if strings.Contains(res.msg, "—") || res.rtt <= 0 {
 		t.Fatalf("msg = %q (rtt %v), want a measured ping, not the unset placeholder", res.msg, res.rtt)
 	}
-	// A server nobody has played on yet: no lobby bucket, said so.
+	// A server without a lobby bucket yet.
 	if res.lobby || res.players != 0 || !strings.Contains(res.msg, "no lobby yet") {
 		t.Fatalf("fresh server probe = %+v, want no lobby yet", res)
 	}
 
-	// With a lobby bucket holding two presence entries the probe counts them
-	// — and the inline row summary shows ping + head count.
 	ctx := context.Background()
 	nc, _, kv, err := natspkg.Bootstrap(ctx, config.Config{NATSURL: url})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	// A human, an agent (its presence says so) and a game listing: the probe
-	// counts the players and the agents apart.
+	// A human, an agent and a game listing: players and agents are counted
+	// apart.
 	for key, val := range map[string]string{"players.alice": "{}", "players.hal": `{"agent":true}`, "games.g1": "{}"} {
 		if _, err := kv.Put(ctx, key, []byte(val)); err != nil {
 			t.Fatal(err)
@@ -88,7 +84,6 @@ func TestCheckConnURLUnreachable(t *testing.T) {
 	}
 }
 
-// lanCleanup shuts the test app's LAN party servers down when the test ends.
 func lanCleanup(t *testing.T, a *App) {
 	t.Cleanup(func() {
 		if a.embSrv != nil {
@@ -100,22 +95,20 @@ func lanCleanup(t *testing.T, a *App) {
 	})
 }
 
-// lanConfig is a LAN party on three free ports, advertised on loopback so
-// the test never depends on the machine's network.
+// lanConfig is a LAN party on three free ports, advertised on loopback so that
+// the test does not depend on the network.
 func lanConfig(t *testing.T) config.Config {
 	t.Helper()
-	// The page's certificate is kept with the preferences: a temporary home
-	// for it, never the developer's own.
+	// The page's certificate is kept with the preferences: not the developer's
+	// own.
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	return config.Config{RunEmbedded: true, EmbeddedHost: "127.0.0.1", EmbeddedPort: freePort(t), EmbeddedWSPort: freePort(t), EmbeddedHTTPPort: freePort(t)}
 }
 
-// LAN mode: the check starts the embedded server and the page server,
-// connects to the former over the same LAN address other players dial and
-// pings it — and dials the WebSocket listener and the page as well, since
-// the phones will.
+// The LAN check dials all three listeners: NATS at the address other players
+// use, the WebSocket and the page.
 func TestCheckConnEmbedded(t *testing.T) {
-	t.Chdir(t.TempDir()) // the server stores JetStream data under the cwd
+	t.Chdir(t.TempDir()) // the server stores its data under the cwd
 	a := newTestApp()
 	lanCleanup(t, a)
 
@@ -144,7 +137,6 @@ func TestCheckConnEmbedded(t *testing.T) {
 		t.Fatalf("msg = %q, want a measured ping, not the unset placeholder", res.msg)
 	}
 
-	// The WebSocket listener is this server's, and nats.go dials it as such.
 	nc, err := nats.Connect("ws://" + wantWS)
 	if err != nil {
 		t.Fatalf("websocket connect: %v", err)
@@ -154,13 +146,11 @@ func TestCheckConnEmbedded(t *testing.T) {
 	}
 	nc.Close()
 
-	// The page answers: with the browser build embedded, / sends the phone to
-	// the join page with this party's WebSocket address and the server's
-	// name in the link (the default: the config named none); without the
-	// build, a page saying what to build.
-	// The page is https with a self-signed certificate; its WebSocket is
-	// proxied on the page's own port, so the link's server is the page's
-	// address as wss://.
+	// With the browser build embedded, / redirects to the join page with the
+	// party's WebSocket address and name. Without it, a page says what to
+	// build. The certificate is self-signed, and the WebSocket is proxied on
+	// the page's own port, so the link's server is the page's address as
+	// wss://.
 	client := &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport:     &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
@@ -176,7 +166,7 @@ func TestCheckConnEmbedded(t *testing.T) {
 		if resp.StatusCode != http.StatusFound || !strings.HasPrefix(loc, "https://"+wantHTTP+"/join.html?") || !strings.Contains(loc, "wss%3A%2F%2F"+strings.ReplaceAll(wantHTTP, ":", "%3A")) || !strings.Contains(loc, "name=Jetris+LAN+Party+nats+server") {
 			t.Fatalf("GET / = %d %q, want a redirect to this party's join page over wss on the page's port", resp.StatusCode, loc)
 		}
-		// A phone that typed http:// is sent to the https page.
+		// http:// is sent to the https page.
 		plain, err := client.Get("http://" + wantHTTP + "/join.html?x=1")
 		if err != nil {
 			t.Fatalf("plain http on the https port: %v", err)
@@ -185,8 +175,7 @@ func TestCheckConnEmbedded(t *testing.T) {
 		if plain.StatusCode != http.StatusFound || plain.Header.Get("Location") != "https://"+wantHTTP+"/join.html?x=1" {
 			t.Fatalf("plain http on the https port = %d %q, want a redirect to the https page", plain.StatusCode, plain.Header.Get("Location"))
 		}
-		// The browser build's socket: nats.go speaks wss:// natively, through
-		// the page's proxy to the embedded server.
+		// The proxied WebSocket, with nats.go as the browser.
 		wnc, err := nats.Connect("wss://"+wantHTTP, nats.Secure(&tls.Config{InsecureSkipVerify: true}))
 		if err != nil {
 			t.Fatalf("wss through the page: %v", err)
@@ -195,7 +184,6 @@ func TestCheckConnEmbedded(t *testing.T) {
 			t.Fatal("the page's WebSocket proxy does not reach the embedded server")
 		}
 		wnc.Close()
-		// A name the host gave the server is what the link carries.
 		cfg.EmbeddedName = "Basement party"
 		if res := a.checkConn(cfg); !res.ok {
 			t.Fatalf("named check failed: %s", res.msg)
@@ -213,8 +201,7 @@ func TestCheckConnEmbedded(t *testing.T) {
 		t.Fatalf("GET / without a browser build = %d %q", resp.StatusCode, body)
 	}
 
-	// Checking again reuses the running servers rather than failing on the
-	// ports they already hold.
+	// Checking again reuses the running servers.
 	srv, web := a.embSrv, a.webSrv
 	if res := a.checkConn(cfg); !res.ok {
 		t.Fatalf("second embedded check failed: %s", res.msg)
@@ -223,8 +210,7 @@ func TestCheckConnEmbedded(t *testing.T) {
 		t.Fatal("second check restarted a server")
 	}
 
-	// A new HTTP port moves the page server and leaves the NATS server — and
-	// whoever is connected to it — alone; new NATS ports move that one.
+	// A new HTTP port moves the page server only.
 	cfg.EmbeddedHTTPPort = freePort(t)
 	if res := a.checkConn(cfg); !res.ok {
 		t.Fatalf("check on a new HTTP port failed: %s", res.msg)
@@ -232,9 +218,8 @@ func TestCheckConnEmbedded(t *testing.T) {
 	if a.embSrv != srv || a.webSrv == web || a.webSrv.Port() != cfg.EmbeddedHTTPPort {
 		t.Fatalf("a new HTTP port: nats server same %v, web server same %v, web port %d want %d", a.embSrv == srv, a.webSrv == web, a.webSrv.Port(), cfg.EmbeddedHTTPPort)
 	}
-	// A new WebSocket port moves the NATS server — and the page with it: the
-	// page proxies the browser build's socket to that listener, so a new
-	// page points at the new one, on the same HTTP port.
+	// A new WebSocket port moves the NATS server and the page, which proxies to
+	// that listener.
 	web = a.webSrv
 	cfg.EmbeddedWSPort = freePort(t)
 	if res := a.checkConn(cfg); !res.ok {
@@ -253,8 +238,8 @@ func TestCheckConnEmbedded(t *testing.T) {
 	wnc.Close()
 }
 
-// A port something else holds fails the check at once, naming the port and
-// the listener that wanted it — and the servers are not started at all.
+// A port in use fails the check at once, naming the port and its listener, and
+// starts nothing.
 func TestCheckConnEmbeddedPortInUse(t *testing.T) {
 	t.Chdir(t.TempDir())
 	a := newTestApp()
@@ -274,7 +259,7 @@ func TestCheckConnEmbeddedPortInUse(t *testing.T) {
 		t.Fatal("a server was started despite the taken port")
 	}
 
-	// Two listeners on one port is refused before anything binds.
+	// Two listeners on one port are refused before anything binds.
 	cfg.EmbeddedWSPort = cfg.EmbeddedHTTPPort
 	if res := a.checkConn(cfg); res.ok || !strings.Contains(res.msg, "must all differ") {
 		t.Fatalf("check with two listeners on one port = %+v, want ✗ must all differ", res)
@@ -284,8 +269,8 @@ func TestCheckConnEmbeddedPortInUse(t *testing.T) {
 	}
 }
 
-// An overridden IP is what the check advertises and dials — the server listens
-// on every interface, so the same running server answers on it.
+// The IP field is what the check advertises and dials. The running server
+// answers on it too, as it listens on every interface.
 func TestCheckConnEmbeddedHostOverride(t *testing.T) {
 	t.Chdir(t.TempDir())
 	a := newTestApp()
@@ -304,8 +289,7 @@ func TestCheckConnEmbeddedHostOverride(t *testing.T) {
 		t.Fatalf("msg = %q, want the overridden address %q", res.msg, want)
 	}
 
-	// An address that does not reach this machine fails the check rather than
-	// being reported as serving.
+	// An address that does not reach this machine fails the check.
 	cfg.EmbeddedHost = "192.0.2.1"
 	if res := a.checkConn(cfg); res.ok {
 		t.Fatalf("unreachable overridden IP reported as serving: %s", res.msg)

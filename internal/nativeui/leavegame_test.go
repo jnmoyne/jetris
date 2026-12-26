@@ -1,17 +1,39 @@
 package nativeui
 
 import (
+	"image"
+	"sync"
 	"testing"
+	"time"
 
 	"jetris/internal/config"
+	"jetris/internal/engine"
 	"jetris/internal/lobby"
 )
 
-// TestReleaseSeatOnLeave pins the "Back to Lobby" presence decision. The KV
-// listing's status never advances past created/starting during a game (the
-// meta carries the live status), so the engine-reported meta status must be
-// able to force the release on its own — that was the bug that left players
-// stuck "in game" (and un-invitable) after a finished game.
+// Leaving a game clears a.eng off the UI goroutine, under a.mu, while a frame
+// may be taking its snapshot. Run with -race.
+func TestSnapshotGameRacesALeave(t *testing.T) {
+	a := newTestApp()
+	eng := engine.New(nil, "g", "me", "me", config.ModeTeams, engine.ModePlayer, 0, 0, 0)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range 20000 {
+			a.mu.Lock()
+			if a.eng = eng; i%2 == 0 {
+				a.eng = nil
+			}
+			a.mu.Unlock()
+		}
+	})
+	for range 20000 {
+		a.snapshotGame(time.Time{})
+	}
+	wg.Wait()
+}
+
+// The KV listing never advances past created/starting during a game, so the
+// engine's meta status must be able to release the seat on its own.
 func TestReleaseSeatOnLeave(t *testing.T) {
 	const me = "me"
 	seated := lobby.GameListing{
@@ -28,8 +50,7 @@ func TestReleaseSeatOnLeave(t *testing.T) {
 		want       bool
 	}{
 		{
-			// The reported bug: game just finished, archiver hasn't deleted
-			// the listing yet — the meta status alone must release the seat.
+			// The archiver has not deleted the listing yet.
 			name: "meta finished overrides live-looking listing",
 			g:    seated, found: true, metaStatus: config.GameStatusFinished, want: true,
 		},
@@ -56,9 +77,7 @@ func TestReleaseSeatOnLeave(t *testing.T) {
 			found: true, metaStatus: config.GameStatusInProgress, want: true,
 		},
 		{
-			// Seat keeping: leaving a live game mid-play (or after our own
-			// elimination while others play on) keeps the in-game marker so
-			// the lobby row shows Rejoin and we stay un-invitable.
+			// So the lobby row shows Rejoin.
 			name: "live game keeps the seat",
 			g:    seated, found: true, metaStatus: config.GameStatusInProgress, want: false,
 		},
@@ -74,5 +93,23 @@ func TestReleaseSeatOnLeave(t *testing.T) {
 				t.Errorf("releaseSeatOnLeave() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// The leave dialog keeps presses off the game's bar behind it.
+func TestLeaveDialogTakesThePresses(t *testing.T) {
+	g := newScreenRig(t, image.Pt(1280, 820), deviceDesktop, liveEngine(t, "leave-scrim", config.ModeCompetitive))
+	shown := g.a.hudVisible()
+	g.a.confirmLeave = true
+	g.frame()
+	g.tap(barMenuX(), barCenterY())
+	if g.a.hudVisible() != shown {
+		t.Error("a press on the menu button went through the leave dialog")
+	}
+	g.a.confirmLeave = false
+	g.frame()
+	g.tap(barMenuX(), barCenterY())
+	if g.a.hudVisible() == shown {
+		t.Error("the menu button did nothing once the dialog closed")
 	}
 }

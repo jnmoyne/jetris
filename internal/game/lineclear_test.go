@@ -5,10 +5,8 @@ import (
 	"time"
 )
 
-// GravityInterval is the Tetris Worlds curve exactly
-// (https://harddrop.com/wiki/Tetris_Worlds): (0.8 − (L − 1) × 0.007)^(L − 1)
-// seconds per row at level L, levels 1 to 15, nothing rounded and no floor —
-// the top two levels are faster than a 60 Hz frame.
+// The Tetris Worlds curve (https://harddrop.com/wiki/Tetris_Worlds), exactly:
+// no rounding and no floor.
 func TestGravityIntervalTetrisWorldsCurve(t *testing.T) {
 	wantMicros := []int64{1000000, 793000, 617796, 472729, 355197, 262004, 189677, 134735, 93882, 64152, 42976, 28218, 18153, 11439, 7059}
 	if len(wantMicros) != MaxLevel-MinLevel+1 {

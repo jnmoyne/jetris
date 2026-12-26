@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,11 +12,8 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// TestLobbyWatchMirrorsTheBucket runs the lobby watcher against a live
-// JetStream server (JETRIS_NATS_URL; skipped otherwise): listings written to
-// the bucket reach the mirror, deleted ones leave it, and the watcher ends
-// with its context. A private bucket name keeps the test off the server's
-// real lobby.
+// Listings written to the bucket reach the mirror, deleted ones leave it, and
+// the watcher ends with its context.
 func TestLobbyWatchMirrorsTheBucket(t *testing.T) {
 	url := os.Getenv("JETRIS_NATS_URL")
 	if url == "" {
@@ -94,4 +92,49 @@ func TestLobbyWatchMirrorsTheBucket(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("lobbyWatch did not return after its context was cancelled")
 	}
+}
+
+type fakeWatcher chan jetstream.KeyValueEntry
+
+func (w fakeWatcher) Updates() <-chan jetstream.KeyValueEntry { return w }
+func (w fakeWatcher) Stop() error                             { return nil }
+
+type fakePut struct {
+	jetstream.KeyValueEntry
+	key, value string
+}
+
+func (e fakePut) Key() string                     { return e.key }
+func (e fakePut) Value() []byte                   { return []byte(e.value) }
+func (e fakePut) Operation() jetstream.KeyValueOp { return jetstream.KeyValuePut }
+
+// A lock-in takes the mirror's lock under the game's own (fetchMeta): a roster
+// handed on under the mirror's would deadlock with it.
+func TestLobbyWatchHandsARosterOnWithoutTheMirrorsLock(t *testing.T) {
+	a := &Agent{name: "me", listings: map[string]obj{}, invites: map[string]obj{}, stopCh: make(chan struct{})}
+	g := newGame(a, "g", 0)
+	a.game = g
+	g.mu.Lock()
+	w := make(fakeWatcher, 1)
+	w <- fakePut{key: "games.g", value: `{"players":[{"player_id":"me"},{"player_id":"peer","seat":1}]}`}
+	go a.lobbyWatch(t.Context(), w)
+
+	waitFor := func(what string, mu *sync.Mutex, cond func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			if mu.TryLock() {
+				ok := cond()
+				mu.Unlock()
+				if ok {
+					return
+				}
+			}
+		}
+		t.Fatalf("timed out waiting for %s", what)
+	}
+	waitFor("the mirror, with the game's lock held", &a.mu, func() bool { return a.listings["g"] != nil })
+	time.Sleep(20 * time.Millisecond) // the watch is at the game's lock by now
+	waitFor("the mirror's lock", &a.mu, func() bool { return true })
+	g.mu.Unlock()
+	waitFor("the roster", &g.mu, func() bool { return len(g.roster) == 2 })
 }

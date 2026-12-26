@@ -1,24 +1,18 @@
 package nativeui
 
 import (
-	"image"
 	"slices"
 	"strings"
 	"testing"
 	"time"
-
-	"gioui.org/layout"
-	"gioui.org/op"
-	"gioui.org/unit"
 
 	"jetris/internal/config"
 	"jetris/internal/engine"
 	"jetris/internal/lobby"
 )
 
-// frameScores is the folded scoreboard with the local player's own row read
-// live off their engine (their own totals reach the folded map a round trip
-// later, with their echo) — and no row of a spectator's own.
+// The local player's row is read live off their engine: the folded map has it a
+// round trip later. A spectator has no row.
 func TestFrameScoresOwnRow(t *testing.T) {
 	player := engine.New(nil, "g", "me", "", config.ModeCompetitive, engine.ModePlayer, 0, 0, 0)
 	player.SetOwnTotalsForTest(420, 4)
@@ -39,19 +33,16 @@ func TestFrameScoresOwnRow(t *testing.T) {
 	}
 }
 
-// The scoreboard renders on every screen that lists it: a competitive
-// player's legend and game-over box (everyone ranked, the ranking line
-// under "Your score"), a competitive spectator's HUD (no SCORE of their own),
-// legend and boards (a score beside each name), a crew's legend (each
-// member's share) and game-over box, and a teams spectator's team boards.
+// The scoreboard renders on every screen that lists it.
 func TestScoreboardRenders(t *testing.T) {
 	now := time.Now()
 	roster := []lobby.PlayerSummary{{PlayerID: "alice", Name: "alice"}, {PlayerID: "bob", Name: "bob", Team: 1, Agent: true}}
 	scores := map[string]int{"alice": 4200, "bob": 3100}
 	lines := map[string]int{"alice": 12, "bob": 9}
-	gtxFor := func() layout.Context {
-		var ops op.Ops
-		return layout.Context{Ops: &ops, Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(image.Pt(1200, 820)), Now: now}
+	gtxFor := func() C {
+		gtx := testCtx(1200, 820)
+		gtx.Now = now
+		return gtx
 	}
 	for _, tc := range []struct {
 		name  string
@@ -95,16 +86,13 @@ func TestScoreboardRenders(t *testing.T) {
 			t.Errorf("%s: game-over box laid out nothing", tc.name)
 		}
 	}
-	// The competitive game-over ranking, best first, from the frame's scoreboard.
 	if got := rankingLine(roster, scores); got != "alice 4200 · bob [agent] 3100" {
 		t.Errorf("rankingLine = %q", got)
 	}
 }
 
-// The history's PLAYERS column for the crew's shared run: each member's
-// share of the score, best first, once the record keeps it (version 3), the
-// names alone before; the crew's board scored per seat ranks its seats
-// winner first, the way a competitive game's row does.
+// The history's PLAYERS column for a co-op game: the shares of the score from
+// version 3 on, the names alone before, a ranking when scored per seat.
 func TestCoopRosterLinesShares(t *testing.T) {
 	rec := config.ArchiveRecord{Version: 3, Mode: config.ModeCooperative, TotalScore: 2140,
 		Players: []config.PlayerResult{{PlayerID: "bob", Score: 940}, {PlayerID: "alice", Score: 1200, Agent: true}}}
@@ -125,8 +113,7 @@ func TestCoopRosterLinesShares(t *testing.T) {
 	}
 }
 
-// The replay's per-board scoreboard lines at the playhead — and none at all
-// for a recording that carries no totals.
+// No line at all for a recording without totals.
 func TestReplayBoardSubs(t *testing.T) {
 	players := []config.PlayerResult{{PlayerID: "alice"}, {PlayerID: "bob", Team: 1, Agent: true}}
 	marks := map[string]scoreMark{"alice": {score: 1200, lines: 14}, "bob": {score: 940, lines: 9}}
@@ -140,7 +127,7 @@ func TestReplayBoardSubs(t *testing.T) {
 		{config.ArchiveRecord{Mode: config.ModeTeams, PlayerCount: 2, TeamCount: 2, TeamSize: 1, Players: players}, []string{"1200 · lvl 2 — alice 1200", "940 · lvl 1 — bob [agent] 940"}},
 	} {
 		rv := newReplayView(tc.rec)
-		rv.tl = &replayTimeline{scores: []scoreMark{{player: "alice"}}} // the recording carries totals
+		rv.tl = &replayTimeline{scores: []scoreMark{{player: "alice"}}} // carries totals
 		rv.scores = marks
 		if got := rv.boardSubs(); !slices.Equal(got, tc.want) {
 			t.Errorf("%v: subs = %q, want %q", tc.rec.Mode, got, tc.want)

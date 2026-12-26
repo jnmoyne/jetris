@@ -5,8 +5,7 @@ import (
 	"testing"
 )
 
-// The reference features, a cell at a time — golang-mk1's — which the
-// grid's row-at-a-time ones must agree with on every board.
+// The reference features, a cell at a time, for the row masks to agree with.
 
 func rowTransitionsSlow(g *grid) int {
 	n := 0
@@ -93,7 +92,7 @@ func randomGrid(rnd *rand.Rand, h, w int) *grid {
 func TestFeaturesAgreeWithTheCellByCellOnes(t *testing.T) {
 	rnd := rand.New(rand.NewPCG(7, 11))
 	for i := 0; i < 2000; i++ {
-		w := 10 + rnd.IntN(maxGridWidth-9) // 10..63 columns: every board the grid holds
+		w := 10 + rnd.IntN(maxGridWidth-9) // every width the grid holds
 		h := 24 + rnd.IntN(11)
 		g := randomGrid(rnd, h, w)
 		if a, b := g.rowTransitions(), rowTransitionsSlow(g); a != b {
@@ -123,10 +122,7 @@ func TestFeaturesAgreeWithTheCellByCellOnes(t *testing.T) {
 	}
 }
 
-// A crew of eight's board (38 columns at four extra a seat) is planned on
-// like any other, and so is the widest the grid holds: the row masks are
-// 64 bits wide (they were 32, and such a board was a panic at the first
-// plan).
+// Boards past 32 columns, up to the 64-bit row masks' limit.
 func TestPlanningOnAWideBoard(t *testing.T) {
 	for _, w := range []int{38, maxGridWidth} {
 		g := newGrid(20+headroom, w)

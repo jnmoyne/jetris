@@ -41,19 +41,16 @@ def test_clear_info_points_and_attack():
     assert ClearInfo(lines=4, back_to_back=True, combo=2).name() == "quad, back-to-back, combo 2"
 
 
-async def test_score_level():
-    # The level a clear is scored at is the level gravity falls at: the
-    # seat's own lines' in competitive, the shared progression's on a shared
-    # board; 1 at the start, one more every ten lines.
+async def test_level():
+    # Of the seat's own lines in competitive, of the board's on a shared one.
     g = make_game(mode=MODE_COMPETITIVE)
-    assert g.score_level() == 1 and g.level() == 1
+    assert g.level() == 1
     g.lines = 23
-    assert g.score_level() == 3
     assert g.level() == 3
     coop = make_game(mode=MODE_COOPERATIVE, total_lines=45)
-    assert coop.score_level() == 5 and coop.level() == 5
+    assert coop.level() == 5
     teams = make_game(mode=MODE_TEAMS, team=1, team_lines=[80, 30])
-    assert teams.level() == 4  # the OWN team's 30 lines
+    assert teams.level() == 4  # our own team's 30 lines
     assert level_of(200) == MAX_LEVEL
 
 
@@ -68,27 +65,25 @@ def test_gravity_curve():
 
 
 async def test_fall_rows():
-    # The rows gravity owes taken as one move: as far as the board allows,
-    # stopping at the stack (the piece will lock) or at another player's
-    # falling piece (transient: it waits).
+    # As far as the board allows: the stack locks the piece, another player's falling piece
+    # is transient.
     g = make_game(w=10, h=24)
-    o = Active(1, 0, 4, 4)  # an O piece: rows 4-5, columns 4-5
+    o = Active(1, 0, 4, 4)  # an O: rows 4-5, columns 4-5
     bottom = max(r for r, _ in o.cells())
 
     to, fell, transient = g.fall_rows(o, 3)
     assert fell == 3 and not transient and to.row == o.row + 3
-    # The stack two rows down: one row falls, and the piece is on the stack,
-    # not transient.
+    # The stack two rows down.
     for c in range(g.w):
         g.locked[(bottom + 2, c)] = WireCell(o=True, t=1)
     to, fell, transient = g.fall_rows(o, 3)
     assert fell == 1 and not transient and to.row == o.row + 1
-    # A teammate's falling piece two rows down instead: one row, then wait.
+    # A teammate's falling piece there instead.
     g.locked = {}
     for c in range(g.w):
         g.others_act[(bottom + 2, c)] = 1
     to, fell, transient = g.fall_rows(o, 3)
     assert fell == 1 and transient and to.row == o.row + 1
-    # Owed nothing: nothing moves, and nothing is reported blocked.
+    # Owed nothing.
     to, fell, transient = g.fall_rows(o, 0)
     assert fell == 0 and not transient and to == o

@@ -2,8 +2,7 @@ package voice
 
 import "testing"
 
-// Two sources sum sample by sample, a sum past a sample's range clamps at
-// either end, and no sources at all is silence — even over a dirty dst.
+// Sources sum, clamped at either end; none is silence, even over a dirty dst.
 func TestMix(t *testing.T) {
 	var scratch [FrameSamples]int32
 	a, b := make([]int16, FrameSamples), make([]int16, FrameSamples)

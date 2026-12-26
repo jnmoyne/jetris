@@ -1,48 +1,28 @@
-"""The batch pipeline (guide §4.3): pipelined publishing of the piece's CAS
-move batches, the walk batches and the gravity ticks.
+"""The batch pipeline (guide §4.3): how a piece's CAS move batches are committed.
 
-The contract does not require awaiting one batch's commit ack before sending
-the next, so the agent's --publish flag picks how a move batch is committed,
-the same two settings as the human client's MOVE PUBLISHING switch:
+  - pessimistic: publish_batch, which waits for the commit ack.
+  - optimistic (the default): the batch is sent and play goes on. A cell written
+    by an un-acked batch has no known sequence, so on a shared board the next
+    batch expects the PREDICTED one: a batch's N messages take N consecutive
+    sequences after the stream's end. On our own competitive board we are the
+    only writer, so such a cell carries no expectation.
 
-  - pessimistic: the classic path (Game.publish_batch): the publish blocks
-    on the commit ack, one round trip per batch, every cell with its exact
-    per-subject CAS.
-  - optimistic (the default): the batch is SENT and the next move is made
-    at once. A cell an un-acked batch already wrote cannot carry an exact
-    expectation (its sequence is unknown until that ack), so on a SHARED
-    board it carries the sequence its write is PREDICTED to get (a batch's
-    N messages take N consecutive stream sequences after the stream's end
-    as the agent knows it, or the batch in flight ahead): full CAS
-    protection while pipelining, at the price of a repair whenever the
-    stream did not do what the agent assumed. On the agent's own
-    competitive board it is the only writer of its cells, so a batch in
-    flight cannot lose a race and the one behind it has nothing to guard:
-    an in-flight cell goes out with no expectation, and the opponents'
-    traffic in the stream can spoil no guess. Every other cell keeps its
-    exact per-subject CAS. This is the engine's PublishOptimistic exactly.
-
-A lost pipelined batch (a CAS race, a wrong guess, a missing ack) marks the
-pipeline BROKEN: the batches sent behind it were computed on a false premise,
-so the agent stops, drains the in-flight acks, re-fetches its committed board
-(one multi-subject direct get), vacates whatever stray cells the poisoned
-batches left committed, and re-plans. Everything that is not a piece move
-(the spawn, the lock-in, the gated transforms) is a BARRIER: it settles the
-pipeline first (settle_pipeline) so its expectations are exact.
+A lost batch breaks the pipeline: whatever was sent behind it was computed on a
+false premise, so the agent drains the acks, refetches the board, vacates its
+stray cells and re-plans. Every other write (a spawn, a lock, a transform) settles
+the pipeline first, so that its expectations are exact.
 """
 
-import asyncio
+from contextlib import suppress
 
 from . import aio, jsx
 from .consts import PUB_OPTIMISTIC, PUB_PESSIMISTIC
 from .wire import CASError, CellUpd, log, order_cells, payload_bytes, rand_id
 
-# The pipeline's depth: at the limit the next move batch waits for a slot.
-# One, like the human client's Optimistic switch.
+# At the limit the next move batch waits for a slot.
 MAX_INFLIGHT_BATCHES = 1
 
-# How long a pipelined batch waits for its commit ack before it is treated as
-# lost (abandoned server-side, or the link gone).
+# Seconds before a batch without a commit ack counts as lost.
 BATCH_ACK_TIMEOUT = 10.0
 
 
@@ -55,30 +35,22 @@ def parse_publish_mode(s):
 
 class PipelineMixin:
     def note_stream_seq(self, seq):
-        """Fold an observed stream sequence into the agent's high-water mark
-        of the stream's end: what the optimistic mode predicts from."""
-        if seq > self.stream_seq_seen:
-            self.stream_seq_seen = seq
+        """Raise our high-water mark of the stream's end, which predictions start
+        from."""
+        self.stream_seq_seen = max(self.stream_seq_seen, seq)
 
     async def publish_batch_async(self, cells, flash_cells):
-        """Send one CAS move batch without waiting for its commit ack and
-        report whether it went out. A cell an un-acked batch already wrote
-        carries the sequence that write is predicted to get on a shared
-        board, no expectation on the agent's own competitive board; every
-        other cell its exact per-subject
-        CAS from self.seqs (which holds only acked/echoed truth: predictions
-        live in inflight_seq). With the limit's worth of batches in flight it
-        waits for a slot. Call with mu held; False means the pipeline is
-        broken and the caller must settle."""
+        """Send one CAS move batch without waiting for its ack; with the limit in
+        flight, wait for a slot first. False means the pipeline is broken: the
+        caller must settle. Caller holds mu."""
+        if not cells:
+            return True
         order_cells(cells)
         n = len(cells)
-        if n == 0:
-            return True
         while self.inflight >= MAX_INFLIGHT_BATCHES and not self.pipe_broken:
             await self.pipe_cond.wait()
         if self.pipe_broken or self.is_ended():
             return False
-        predict = self.shared()  # guesses guard against a teammate; a competitive board has none
         base = max(self.stream_seq_seen, self.pipe_predicted_end)
         batch_id = rand_id(22)
         nc = self.a.nc
@@ -87,24 +59,18 @@ class PipelineMixin:
         try:
             ack_sub = await nc.subscribe(inbox, max_msgs=1)
             for i, u in enumerate(cells):
-                h = {}
-                if n > 1:
-                    h[jsx.H_BATCH_ID] = batch_id
-                    h[jsx.H_BATCH_SEQ] = str(i + 1)
-                if self.inflight_cells.get(u.at, 0) > 0:
-                    if predict:
-                        h[jsx.H_EXPECT_LAST] = str(self.inflight_seq.get(u.at, 0))
-                else:
+                last = i == n - 1
+                h = {jsx.H_BATCH_ID: batch_id, jsx.H_BATCH_SEQ: str(i + 1)} if n > 1 else {}
+                if u.at not in self.inflight_seq:
                     h[jsx.H_EXPECT_LAST] = str(self.seqs.get(u.at, 0))
-                if i == n - 1:
-                    if n > 1:
-                        h[jsx.H_BATCH_COMMIT] = "1"
-                    await nc.publish(self.cell_subject(u.at), payload_bytes(u.c), reply=inbox, headers=h)
-                else:
-                    await nc.publish(self.cell_subject(u.at), payload_bytes(u.c), headers=h or None)
+                elif self.shared():
+                    h[jsx.H_EXPECT_LAST] = str(self.inflight_seq[u.at])
+                if last and n > 1:
+                    h[jsx.H_BATCH_COMMIT] = "1"
+                await nc.publish(self.cell_subject(u.at), payload_bytes(u.c), reply=inbox if last else "",
+                                 headers=h or None)
         except Exception as e:
-            # Never left the client: the batch is lost, the pipeline broken
-            # (messages before the commit may already be staged server-side).
+            # Messages before the commit may already be staged server-side.
             log.info("pipelined publish: %s", e)
             self.pipe_broken = True
             self.pipe_cond.notify_all()
@@ -114,80 +80,61 @@ class PipelineMixin:
             self.inflight_seq[k] = base + i + 1
         self.pipe_predicted_end = base + n
         self.inflight += 1
-        self.note_own_writes(cells)  # the optimistic projection; a lost batch resyncs
+        self.note_own_writes(cells)  # a lost batch resyncs
         aio.spawn(self.tasks, self.await_batch(ack_sub, keys, flash_cells))
         return True
 
     async def await_batch(self, ack_sub, keys, flash_cells):
-        """Wait for a pipelined batch's commit ack and fold the outcome in:
-        on success the cells' ACTUAL sequences write through (the batch's N
-        messages take consecutive sequences ending at the ack's); on a lost
-        CAS race, a wrong guess, or a missing ack the pipeline breaks and the
-        flash goes out, exactly as a sync loss would flash."""
-        seq, lost, cas, why = 0, False, False, None
-        cancelled = False
+        """Wait for a batch's commit ack: write the cells' actual sequences
+        through, or break the pipeline."""
+        seq, cas, why = 0, False, None
         try:
             resp = await ack_sub.next_msg(timeout=BATCH_ACK_TIMEOUT)
             seq, err = jsx.parse_ack(resp.data)
             status = (resp.headers or {}).get("Status")
             if err:
-                lost, cas = True, jsx.is_cas_conflict(err)
-                if not cas:
-                    why = err.get("description", err)
+                cas = jsx.is_cas_conflict(err)
+                why = None if cas else err.get("description", err)
             elif status or seq <= 0:
-                # Not an ack at all: a status reply (503, nobody took the
-                # commit: the stream is gone or between leaders) or a body
-                # without a sequence. The batch is lost.
-                lost, why = True, f"no commit ack (status {status or 'none'})"
-        except asyncio.CancelledError:
-            lost, cancelled = True, True
+                # A status reply (503: nobody took the commit) is not an ack.
+                seq, why = 0, f"no commit ack (status {status or 'none'})"
         except Exception:
-            lost, why = True, f"no commit ack within {BATCH_ACK_TIMEOUT:g}s"
-        finally:
-            try:
+            why = f"no commit ack within {BATCH_ACK_TIMEOUT:g}s"
+        finally:  # a cancelled wait is a lost batch too
+            with suppress(Exception):
                 await ack_sub.unsubscribe()
-            except Exception:
-                pass
-        flash = False
-        async with self.mu:
-            self.inflight -= 1
-            for k in keys:
-                left = self.inflight_cells.get(k, 0) - 1
-                if left <= 0:
-                    self.inflight_cells.pop(k, None)
-                    self.inflight_seq.pop(k, None)
-                else:
-                    self.inflight_cells[k] = left
-            if not lost:
-                self.note_stream_seq(seq)
-                n = len(keys)
-                for i, k in enumerate(keys):
-                    s = seq - (n - 1 - i)
-                    if s > self.seqs.get(k, 0):
-                        self.seqs[k] = s
-            else:
-                if not self.pipe_broken:
-                    self.pipe_broken = True
-                    flash = cas  # the loss itself; later resolutions are the poisoned tail
-                if why is not None:
-                    log.info("pipelined batch: %s", why)
-            if self.inflight == 0:
-                # Nothing in flight: the next batch predicts from the
-                # stream's end as observed, not from a guess that is now
-                # history.
-                self.pipe_predicted_end = 0
-            self.pipe_cond.notify_all()
-        if flash and not cancelled:
+            async with self.mu:
+                flash = self.resolve_batch(keys, seq, cas)
+        if why is not None:
+            log.info("pipelined batch: %s", why)
+        if flash:
             await self.flash(flash_cells)
-        if cancelled:
-            raise asyncio.CancelledError()
+
+    def resolve_batch(self, keys, seq, cas):
+        """Take a batch out of flight: written up to the sequence seq, or lost
+        (0). Returns whether to flash the loss. Caller holds mu."""
+        self.inflight -= 1
+        for k in keys:
+            self.inflight_cells[k] -= 1
+            if not self.inflight_cells[k]:
+                del self.inflight_cells[k]
+                self.inflight_seq.pop(k, None)
+        first_loss = seq <= 0 and not self.pipe_broken
+        if seq > 0:
+            self.note_stream_seq(seq)
+            for k, s in zip(keys, range(seq - len(keys) + 1, seq + 1), strict=True):
+                self.seqs[k] = max(s, self.seqs.get(k, 0))
+        else:
+            self.pipe_broken = True
+        if self.inflight == 0:
+            self.pipe_predicted_end = 0  # predict from the stream's observed end again
+        self.pipe_cond.notify_all()
+        return first_loss and cas  # not the tail the loss poisoned
 
     async def settle_pipeline(self):
-        """The barrier: it returns once no batch is in flight and, if one was
-        lost meanwhile, the board has been repaired, so the caller's write (a
-        spawn, a lock-in, a gated transform) is computed from converged state
-        with exact expectations. Reports whether a repair ran (the caller
-        should re-plan). Call with mu held."""
+        """Wait until no batch is in flight and repair the board if one was lost,
+        so that the caller's write has exact expectations. Returns whether a repair
+        ran (re-plan). Caller holds mu."""
         while self.inflight > 0:
             await self.pipe_cond.wait()
         if not self.pipe_broken:
@@ -198,47 +145,32 @@ class PipelineMixin:
         return True
 
     async def settle_for_lock(self, p):
-        """Settle the pipeline before an authoritative lock-in and report
-        whether the caller must re-plan instead of locking: a lost batch was
-        repaired, or the piece is no longer where the lock decision left it
-        (a committed transform moved it while the acks drained). Call with mu
-        held."""
-        if await self.settle_pipeline():
-            return True
-        return self.piece is None or self.piece != p
+        """Settle before a lock-in, and return whether to re-plan instead: a lost
+        batch was repaired, or a transform moved the piece meanwhile. Caller holds
+        mu."""
+        return await self.settle_pipeline() or self.piece != p
 
     async def repair_pipeline(self):
-        """Recover from a lost pipelined batch: refetch the committed board
-        (adopting the stream's truth wholesale, our own piece included) and
-        vacate every stray own-piece cell the batches poisoned behind the
-        loss left committed: cells carrying our active piece at an anchor the
-        adopted piece no longer stands at. CAS on the snapshot's sequences; a
-        conflict refetches and tries again (bounded). Call with mu held and
-        nothing in flight."""
+        """Recover from a lost batch: adopt the committed board, and vacate the
+        stray cells of ours that the batches behind the loss left on it. Caller
+        holds mu, with nothing in flight."""
         for _ in range(3):
             try:
                 snap = await self.fetch_board()
-            except Exception as e:
-                log.info("repair: %s", e)
+                before = self.piece.row if self.piece is not None else -1
+                self.fold_snapshot(snap)
+                if self.piece is not None and before > self.piece.row:
+                    # The lost batches held rows of gravity: owed again.
+                    self.gravity_debt += before - self.piece.row
+                own = self.active_cells()
+                strays = [CellUpd(at) for at, (_, wc) in snap.items() if wc.a and wc.pi == self.idx and at not in own]
+                if strays:
+                    await self.publish_batch(strays, True)
+                    log.info("pipeline repaired: %d stray cell(s) vacated", len(strays))
                 return
-            before = self.piece.row if self.piece is not None else -1
-            self.fold_snapshot(snap)
-            if self.piece is not None and before > self.piece.row:
-                # The stream's truth has the piece higher than the lost
-                # batches had taken it: the rows of gravity among them are
-                # owed again, at once (execute).
-                self.gravity_debt += before - self.piece.row
-            own = set(self.piece.cells()) if self.piece is not None else ()
-            strays = [CellUpd(at) for at, (_, wc) in snap.items() if wc.a and wc.pi == self.idx and at not in own]
-            if not strays:
-                return
-            try:
-                await self.publish_batch(strays, True)
             except CASError:
                 continue
             except Exception as e:
                 log.info("repair: %s", e)
                 return
-            log.info("pipeline repaired: %d stray cell(s) vacated", len(strays))
-            return
         log.info("repair: gave up after 3 attempts, the next resync converges")

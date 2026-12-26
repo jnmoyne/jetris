@@ -8,11 +8,8 @@ import (
 	"time"
 )
 
-// StartLagProxy fronts the NATS server at upstreamURL with a TCP proxy that
-// delays every byte by oneWay in each direction — a far-away server on a
-// LAN test box: a 95 ms one-way delay is the ~190 ms batch round trip a beta
-// player saw on the wrong continent's server. Returns the URL to dial. The
-// proxy stops with the test.
+// StartLagProxy puts a TCP proxy in front of the server at upstreamURL that
+// delays every byte by oneWay in each direction, and returns the URL to dial.
 func StartLagProxy(t *testing.T, upstreamURL string, oneWay time.Duration) string {
 	t.Helper()
 	u, err := url.Parse(upstreamURL)
@@ -42,8 +39,8 @@ func StartLagProxy(t *testing.T, upstreamURL string, oneWay time.Duration) strin
 	return "nats://" + ln.Addr().String()
 }
 
-// lagPipe copies src to dst, each chunk released oneWay after it was read,
-// in order — the wire's latency, not its bandwidth.
+// lagPipe copies src to dst, each chunk oneWay after it was read: latency,
+// with no limit on bandwidth.
 func lagPipe(src, dst net.Conn, oneWay time.Duration) {
 	defer dst.Close()
 	type chunk struct {

@@ -2,13 +2,13 @@ package main
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 )
 
-// seedBoard writes the replica's board to the stream — the settled cells,
-// our piece and the teammates' — as the board a transform starts from, and
-// takes the cells' sequences from the write.
+// seedBoard writes the replica's board to the stream and takes the cells'
+// sequences from the write.
 func seedBoard(t *testing.T, ctx context.Context, g *Game) {
 	t.Helper()
 	var cells []cellUpd
@@ -17,13 +17,13 @@ func seedBoard(t *testing.T, ctx context.Context, g *Game) {
 		cells = append(cells, cellUpd{at: at, c: &cc})
 	}
 	for pi, p := range g.othersPiece {
-		for _, c := range pieceCells(p.pt, p.orient, p.row, p.col) {
-			cells = append(cells, cellUpd{at: c, c: &wireCell{T: p.pt, A: true, R: p.orient, Ar: p.row, Ac: p.col, Pi: pi}})
+		for _, c := range p.cells() {
+			cells = append(cells, cellUpd{at: c, c: pieceCell(p, pi)})
 		}
 	}
 	if g.piece != nil {
-		for _, c := range pieceCells(g.piece.pt, g.piece.orient, g.piece.row, g.piece.col) {
-			cells = append(cells, cellUpd{at: c, c: g.activePayload(*g.piece)})
+		for _, c := range g.piece.cells() {
+			cells = append(cells, cellUpd{at: c, c: pieceCell(*g.piece, g.idx)})
 		}
 	}
 	if err := g.publishBatch(ctx, cells, true); err != nil {
@@ -32,11 +32,10 @@ func seedBoard(t *testing.T, ctx context.Context, g *Game) {
 	g.reindexOthers()
 }
 
-// assertPieceOnStream checks the stream holds the piece whole, as owner's:
-// each of its four cells an active cell of that seat, at that anchor.
+// assertPieceOnStream checks that the stream holds p whole, as owner's.
 func assertPieceOnStream(t *testing.T, snap map[cell]boardMsg, owner int, p active) {
 	t.Helper()
-	for _, c := range pieceCells(p.pt, p.orient, p.row, p.col) {
+	for _, c := range p.cells() {
 		wc := snap[c].wc
 		if !wc.A || wc.Pi != owner || wc.Ar != p.row || wc.Ac != p.col {
 			t.Errorf("cell %v: want seat %d's piece at (%d,%d), the stream has %+v", c, owner, p.row, p.col, wc)
@@ -44,12 +43,8 @@ func assertPieceOnStream(t *testing.T, snap map[cell]boardMsg, owner int, p acti
 	}
 }
 
-// A collapse carries the teammates' falling pieces down with the stack, and
-// a piece that hung just over it shifts INTO cells the stack held: emptied
-// by the settled cells' diff, taken by the piece. Written twice in the one
-// batch, the cell's second write could never meet its expectation — the
-// clear was refused every time it was tried, by every seat, and the rows
-// stood full. One write a cell: the clear commits, the piece whole.
+// A piece just over the stack shifts INTO cells it held: written twice in one
+// batch, such a cell fails its expectation every time.
 func TestCoopClearShiftsAPieceOntoTheStack(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -69,20 +64,20 @@ func TestCoopClearShiftsAPieceOntoTheStack(t *testing.T) {
 	g.othersPiece[1] = theirs
 	seedBoard(t, ctx, g)
 
-	rows := g.completedRowsShared()
+	rows := g.completedRows()
 	if len(rows) != 4 {
 		t.Fatalf("completed rows: %v, want the bottom four", rows)
 	}
-	if n := g.clearRowsCoop(ctx, rows); n != 4 {
+	if n := g.collapse(ctx, rows); n != 4 {
 		t.Fatalf("cleared %d row(s), want 4", n)
 	}
 	snap, err := g.fetchBoard(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	shifted := active{theirs.pt, theirs.orient, theirs.row + 4, theirs.col}
+	shifted := theirs.at(theirs.row + 4)
 	assertPieceOnStream(t, snap, 1, shifted)
-	own := cellSet(pieceCells(shifted.pt, shifted.orient, shifted.row, shifted.col))
+	own := cellSet(shifted.cells())
 	for at, m := range snap {
 		switch {
 		case m.wc.A && !own[at]:
@@ -98,11 +93,7 @@ func TestCoopClearShiftsAPieceOntoTheStack(t *testing.T) {
 	}
 }
 
-// The same collapse behind the board's gate (a team's board, a crew's whose
-// floor rises): there the teammate's cells are guarded and the settled
-// cells are not, and the cell written twice — the piece's, then the empty
-// one the diff ordered last — left the piece on the wire short of the
-// cells it had shifted into.
+// The same behind the board's gate.
 func TestGatedClearShiftsAPieceOntoTheStack(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -122,7 +113,7 @@ func TestGatedClearShiftsAPieceOntoTheStack(t *testing.T) {
 	g.othersPiece[1] = theirs
 	seedBoard(t, ctx, g)
 
-	g.clearRows(ctx, g.completedRowsShared(), 0)
+	g.clearRows(ctx, g.completedRows(), 0)
 	if g.lines != 4 {
 		t.Fatalf("cleared %d row(s), want 4", g.lines)
 	}
@@ -130,9 +121,9 @@ func TestGatedClearShiftsAPieceOntoTheStack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shifted := active{theirs.pt, theirs.orient, theirs.row + 4, theirs.col}
+	shifted := theirs.at(theirs.row + 4)
 	assertPieceOnStream(t, snap, 1, shifted)
-	own := cellSet(pieceCells(shifted.pt, shifted.orient, shifted.row, shifted.col))
+	own := cellSet(shifted.cells())
 	for at, m := range snap {
 		if m.wc.A && !own[at] {
 			t.Errorf("stray active cell %v: %+v", at, m.wc)
@@ -140,12 +131,8 @@ func TestGatedClearShiftsAPieceOntoTheStack(t *testing.T) {
 	}
 }
 
-// A raise lifts every falling piece clear of the risen stack, and the lifts
-// cascade: ours, resting on the floor, rises into the cells the teammate's
-// piece right above it leaves. Those cells came twice in the batch — taken
-// by our piece, vacated by theirs — and the empty one, ordered last, either
-// failed its expectation (the raise refused, every time) or won (our piece
-// on the wire short of its top row). One write a cell: both pieces whole.
+// A raise's lifts cascade: ours rises into the cells the teammate's piece right
+// above it leaves. One write a cell leaves both whole.
 func TestGarbageLiftsAPieceIntoAnothersCells(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -172,8 +159,8 @@ func TestGarbageLiftsAPieceIntoAnothersCells(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertPieceOnStream(t, snap, 0, active{ours.pt, ours.orient, ours.row - 1, ours.col})
-	assertPieceOnStream(t, snap, 1, active{theirs.pt, theirs.orient, theirs.row - 1, theirs.col})
+	assertPieceOnStream(t, snap, 0, ours.at(ours.row-1))
+	assertPieceOnStream(t, snap, 1, theirs.at(theirs.row-1))
 	active := 0
 	for _, m := range snap {
 		if m.wc.A {
@@ -185,41 +172,25 @@ func TestGarbageLiftsAPieceIntoAnothersCells(t *testing.T) {
 	}
 }
 
-// The fold itself: one update a cell, in the order the cells first came; a
-// write beats a vacate whichever came first, and a guard on either is kept.
+// One update a cell; a write beats a vacate whichever came first.
 func TestMergeCellsOneWriteACell(t *testing.T) {
 	piece, stack := wireCell{T: 2, A: true, Pi: 1}, wireCell{O: true, T: 1}
 	out := mergeCells([]cellUpd{
-		{at: cell{3, 3}},                         // emptied by the settled cells' diff…
-		{at: cell{5, 5}, c: &stack},              // (a cell written once is left alone)
-		{at: cell{3, 3}, c: &piece, guard: true}, // …and taken by the shifted piece
-		{at: cell{4, 4}, c: &piece},              // taken by one piece…
-		{at: cell{4, 4}, guard: true},            // …and vacated by the one that left it
+		{at: cell{3, 3}},            // emptied by the settled cells' diff…
+		{at: cell{5, 5}, c: &stack}, // (a cell written once is left alone)
+		{at: cell{3, 3}, c: &piece}, // …and taken by the shifted piece
+		{at: cell{4, 4}, c: &piece}, // taken by one piece…
+		{at: cell{4, 4}},            // …and vacated by the one that left it
 	})
-	want := []cellUpd{
-		{at: cell{3, 3}, c: &piece, guard: true},
-		{at: cell{5, 5}, c: &stack},
-		{at: cell{4, 4}, c: &piece, guard: true},
-	}
-	if len(out) != len(want) {
-		t.Fatalf("%d update(s), want %d: %+v", len(out), len(want), out)
-	}
-	for i, w := range want {
-		if out[i].at != w.at || out[i].c != w.c || out[i].guard != w.guard {
-			t.Errorf("update %d: %+v, want %+v", i, out[i], w)
-		}
+	want := []cellUpd{{at: cell{3, 3}, c: &piece}, {at: cell{5, 5}, c: &stack}, {at: cell{4, 4}, c: &piece}}
+	if !slices.Equal(out, want) {
+		t.Fatalf("merged: %+v, want %+v", out, want)
 	}
 }
 
-// A raise of our own that lifts our own piece is written through to our view
-// of our cells, like any other write of ours: the echo of a batch we
-// published is folded by nobody (foldCell skips a sequence we already hold),
-// so the cells the piece left stayed ours in ownAct — strays, for the next
-// write of the piece to sweep. That write vacated them with the raise's own
-// sequences, and one of them was the stack by then: the row that had risen
-// into the piece's place lost the cells under it (a 2v2 at mixed round
-// trips, the team being buried: a hole punched in the stack on the write
-// after every such raise).
+// The cells our own raise lifted our piece from must leave ownAct with the
+// write: as strays, the next write of the piece would vacate the stack risen
+// into them.
 func TestOwnRaiseThatLiftsOurPieceLeavesNoStray(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -229,7 +200,7 @@ func TestOwnRaiseThatLiftsOurPieceLeavesNoStray(t *testing.T) {
 	p := active{2 /*T*/, 0, g.height() - 8, 3}
 	g.piece = &p
 	low := 0
-	for _, c := range pieceCells(p.pt, p.orient, p.row, p.col) {
+	for _, c := range p.cells() {
 		low = max(low, c.r)
 	}
 	// The stack, right under the piece.
@@ -245,15 +216,14 @@ func TestOwnRaiseThatLiftsOurPieceLeavesNoStray(t *testing.T) {
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	lifted := active{p.pt, p.orient, p.row - 1, p.col}
+	lifted := p.at(p.row - 1)
 	if g.piece == nil || *g.piece != lifted {
 		t.Fatalf("our piece: %+v, want it lifted to %+v", g.piece, lifted)
 	}
 	if s := g.strayOwnCells(); len(s) != 0 {
 		t.Errorf("stray cell(s) of ours after our own raise: %v", s)
 	}
-	// The next write of the piece — a step aside — sweeps what it takes for
-	// strays of ours; none of them may be the stack.
+	// The next write of the piece sweeps its strays.
 	if !g.publishPieceMove(ctx, active{lifted.pt, lifted.orient, lifted.row, lifted.col + 1}) {
 		t.Fatal("the piece did not move")
 	}

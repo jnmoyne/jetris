@@ -12,9 +12,8 @@ import (
 	natspkg "jetris/internal/nats"
 )
 
-// vacateCoopRows empties the given rows of the crew's board on the stream,
-// a cell at a time: what a crewmate's clear of them leaves, as far as the
-// cells under a landing go.
+// vacateCoopRows empties rows of the crew's board on the stream, as a clear would leave the
+// cells under a landing.
 func vacateCoopRows(t *testing.T, e *Engine, gameID string, rows []int, width int) {
 	t.Helper()
 	empty, _ := game.Cell{}.Marshal()
@@ -27,8 +26,7 @@ func vacateCoopRows(t *testing.T, e *Engine, gameID string, rows []int, width in
 	}
 }
 
-// stackUnder fills the columns lo..hi of the board's four bottom rows and
-// waits for the engine's replica to hold them.
+// stackUnder fills columns lo..hi of the four bottom rows and waits for the replica.
 func stackUnder(t *testing.T, e *Engine, gameID string, lo, hi int) []int {
 	t.Helper()
 	pf := e.Playfield()
@@ -54,7 +52,7 @@ func stackUnder(t *testing.T, e *Engine, gameID string, lo, hi int) []int {
 	return rows
 }
 
-// settledRows is the rows the board holds settled cells in.
+// settledRows counts the settled cells of each row.
 func settledRows(pf *game.Playfield) map[int]int {
 	out := map[int]int{}
 	for r, row := range pf.Rows {
@@ -67,13 +65,8 @@ func settledRows(pf *game.Playfield) map[int]int {
 	return out
 }
 
-// TestHardDropFollowsAClearUnderIt: a hard drop whose landing was decided on
-// a stack a crewmate's clear then took — between the decision and the
-// publish — does not settle the piece in the air over where the stack was.
-// The cells the lock writes are as empty after the clear as before it, so
-// nothing about them turns the lock away: its footing does (the settled
-// cell under the landing, asserted with the batch), and the drop is made
-// again on the board as it is — the piece goes on down to the floor.
+// A crewmate's clear takes the stack between a hard drop's landing and its publish: the
+// footing turns the lock away, and the drop goes on down to the floor.
 func TestHardDropFollowsAClearUnderIt(t *testing.T) {
 	const gameID = "crew-lock-footing"
 	_, es := startCrewGame(t, gameID, 2, 1, 4)
@@ -105,10 +98,7 @@ func TestHardDropFollowsAClearUnderIt(t *testing.T) {
 	}
 }
 
-// TestLockDelayFollowsAClearUnderIt: the same for the lock the lock delay
-// makes where the piece rests — the rows it rests on taken between the
-// decision and the publish: nothing is written, the piece is still the
-// player's, and gravity takes it down to the floor.
+// The same for the lock delay's lock: nothing is written, and the piece falls on.
 func TestLockDelayFollowsAClearUnderIt(t *testing.T) {
 	const gameID = "crew-lock-footing-delay"
 	_, es := startCrewGame(t, gameID, 2, 1, 4)
@@ -127,7 +117,6 @@ func TestLockDelayFollowsAClearUnderIt(t *testing.T) {
 			close(fired)
 		})
 	}
-	// Down onto the stack, a row at a time: the lock delay arms there.
 	waitUntil(t, 10*time.Second, func() bool {
 		select {
 		case <-fired:
@@ -152,15 +141,8 @@ func TestLockDelayFollowsAClearUnderIt(t *testing.T) {
 	}
 }
 
-// TestHardDropNotMergedIntoARisenStack: a teammate applies a garbage raise
-// between a hard drop's landing being decided and its lock being published.
-// The stack comes up into the landing, so the lock loses its CAS — and the
-// cells under the landing are alike (one piece's cells, garbage on garbage),
-// so the footing reads exactly as it did: the cell that rose into its place
-// is its image, and the raise, which writes only what changes, never wrote
-// it. A retry that judged the footing by its content merged the lock onto
-// the board that was there, through the stack that had risen. The retry
-// looks at the landing: a settled cell in it turns the lock away, and the
+// A raise between the landing and the publish brings the stack into the landing, but puts a
+// look-alike in the footing's cell. The retry sees the settled cell in the landing, and the
 // drop is made again on the risen board.
 func TestHardDropNotMergedIntoARisenStack(t *testing.T) {
 	js, gameID, engines := setupTeamsGame(t)
@@ -191,7 +173,7 @@ func TestHardDropNotMergedIntoARisenStack(t *testing.T) {
 	var once sync.Once
 	p0.testHookBeforeLockPublish = func() {
 		once.Do(func() {
-			// The raise is the teammate's to apply: p0's own writes wait here.
+			// The teammate's raise: p0's own writes wait here.
 			payload, _ := json.Marshal(GarbageRegister{Total: 1, By: 2})
 			if _, err := js.Publish(context.Background(), config.TeamGarbageSubject(gameID, 0), payload); err != nil {
 				t.Error(err)
@@ -227,14 +209,8 @@ func TestHardDropNotMergedIntoARisenStack(t *testing.T) {
 	}
 }
 
-// TestLockNotMadeBesideAPieceAClearMoved: a piece tucked under an overhang
-// that is the image of its footing, and a crewmate's clear of two rows under
-// it. The collapse carries the piece down with the stack — and brings the
-// overhang down into the footing's cell, which therefore reads as it did
-// and was never written: the footing says nothing moved. A lock made again
-// on that word settled a copy of the piece where it had been decided, and
-// left the piece itself falling two rows down. The retry looks at the piece:
-// its cells are not where the lock was decided, and the lock is not made.
+// A clear of two rows brings an overhang into the footing's cell, its look-alike, and carries
+// the piece down. The retry sees that the piece has moved, and settles no copy of it.
 func TestLockNotMadeBesideAPieceAClearMoved(t *testing.T) {
 	const gameID = "crew-lock-piece-moved"
 	js, es := startCrewGame(t, gameID, 2, 1, 4)
@@ -256,8 +232,7 @@ func TestLockNotMadeBesideAPieceAClearMoved(t *testing.T) {
 	var once sync.Once
 	a.testHookBeforeLockPublish = func() {
 		once.Do(func() {
-			// The crewmate completes both rows and collapses them: the
-			// collapse as any peer publishes it, the cells it changes.
+			// The crewmate completes both rows and publishes the collapse.
 			last := make([]game.Cell, pf.Width)
 			last[pf.Width-1] = settled
 			publishCoopRowCells(t, js, gameID, bottom-1, last)
@@ -272,7 +247,7 @@ func TestLockNotMadeBesideAPieceAClearMoved(t *testing.T) {
 				t.Errorf("completed rows %v, want two", rows)
 				return
 			}
-			diff := changedCells(snap.Rows, snap.ProjectClearRows(rows, true), 0, snap.Height)
+			diff := changedCells(snap.Rows, snap.ProjectClearRows(rows, true))
 			var batch []natspkg.CellUpdate
 			for _, k := range orderedCellKeys(diff) {
 				data, _ := diff[k].Marshal()
@@ -284,8 +259,7 @@ func TestLockNotMadeBesideAPieceAClearMoved(t *testing.T) {
 		})
 	}
 
-	// Down onto the stack, then the overhang over the footing's column —
-	// the footing's image, two rows above it, beside the piece.
+	// Onto the stack, then the overhang two rows above the footing.
 	var dest game.Piece
 	waitUntil(t, 10*time.Second, func() bool {
 		cur := a.Playfield()
@@ -349,25 +323,16 @@ func TestLockNotMadeBesideAPieceAClearMoved(t *testing.T) {
 	}
 }
 
-// TestHardDropNotMadePastARisenStack: a raise that changes none of the cells
-// a lock names. Under the landing the stack is a cell, a hole, a cell — the
-// two cells alike — and a teammate raises it two rows in the drop's round
-// trip: what comes up into the landing's rows is the hole, and what comes
-// into the footing's place is the footing's image, so every cell the lock
-// writes or rewrites reads, and is sequenced, exactly as it was decided.
-// The lock committed where it was decided: standing on the stack, clear of
-// it, and under the cell that had risen into the piece's way down. On a
-// board behind the gate the lock asserts the txn register too — that no
-// transform committed since its landing was decided — and the drop is made
-// again on the board the raise left: the piece lands on what rose.
+// A raise that changes none of the cells the lock names: the stack under the landing is a cell,
+// a hole and a cell, raised by two. Behind the gate the lock also asserts the txn register,
+// and the drop is made again on the risen board.
 func TestHardDropNotMadePastARisenStack(t *testing.T) {
 	js, gameID, engines := setupTeamsGame(t)
 	p0, p1 := engines[0], engines[1]
 	pf := p0.Playfield()
 	bottom := pf.Height - 1
 	piece := *pf.ActivePieceForPlayer(0)
-	// The column under the piece's leftmost cell: a cell on the floor, a
-	// hole, a cell like the first.
+	// A cell on the floor, a hole, a cell like the first.
 	col := pf.Width
 	for _, c := range piece.Cells() {
 		col = min(col, c[1])
@@ -405,8 +370,7 @@ func TestHardDropNotMadePastARisenStack(t *testing.T) {
 	if n := snap.AdversarialRowCount(); n != 2 {
 		t.Fatalf("%d garbage rows on the board, want 2", n)
 	}
-	// The stack, two rows up: the overhang is now right over the landing
-	// that was decided, and the piece belongs on top of it.
+	// Two rows up, the overhang is over the landing decided, and the piece belongs on it.
 	risen := bottom - 4
 	if got := snap.Rows[risen].Cells[col]; got != like {
 		t.Fatalf("the risen cell (%d,%d) on the stream: %+v", risen, col, got)
@@ -428,11 +392,8 @@ func TestHardDropNotMadePastARisenStack(t *testing.T) {
 	}
 }
 
-// TestLockWaitsForATransformToArriveWhole: a crewmate's transform reaches
-// the replica a message at a time, its txn register first. Between that and
-// the batch's last message the board is neither the one before the
-// transform nor the one after, while the register the lock would assert is
-// already the transform's own: no lock is made on it.
+// A transform arrives a message at a time, its register first: until its last message no lock is
+// made on the board.
 func TestLockWaitsForATransformToArriveWhole(t *testing.T) {
 	const gameID = "team-transform-in-part"
 	js, a := startOneTeamEngine(t, gameID)
@@ -458,8 +419,7 @@ func TestLockWaitsForATransformToArriveWhole(t *testing.T) {
 		t.Fatal("the piece locked on a board that held a transform in part")
 	}
 
-	// The transform, whole: a teammate's batch of the register and a cell.
-	// Its last message closes it on the replica, and the lock is made.
+	// The rest of the transform closes it, and the lock is made.
 	cell, _ := game.Cell{Occupied: true, PieceType: game.PieceL, PlayerIdx: 1}.Marshal()
 	reg, _ := json.Marshal(TxnRegister{Applied: 0, Op: txnOpVacate, By: 1})
 	if _, err := natspkg.PublishMoveAtomically(ctx, js, []natspkg.CellUpdate{

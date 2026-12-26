@@ -6,9 +6,8 @@ import (
 	"time"
 )
 
-// TestLinkStateReachesTheGameView: a lost connection shows in the game view
-// as the time the link has been down, for as long as it stays down; a
-// reconnect clears it; both leave a line in the NATS-messages panel.
+// A lost connection shows in the game view until it is back, and both leave a
+// line in the NATS messages panel.
 func TestLinkStateReachesTheGameView(t *testing.T) {
 	a := newTestApp()
 	a.msgShow = true

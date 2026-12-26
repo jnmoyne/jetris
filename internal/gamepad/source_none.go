@@ -2,13 +2,10 @@
 
 package gamepad
 
-// A build with no controller support at all — a desktop built without cgo
-// on macOS, or a platform none of the backends know: the pad is never
-// connected and never speaks.
-
+// noSource never has a pad: macOS without cgo, or a platform without a backend.
 type noSource struct{ queue }
 
-// Open is the platform's Source: here, none.
+// Open returns the platform's Source.
 func Open() Source { return &noSource{} }
 
 func (n *noSource) Start(wake func()) { n.setWake(wake) }

@@ -10,9 +10,8 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// pipelineTestGame builds a competitive game against a live JetStream server
-// (JETRIS_NATS_URL; the caller skips otherwise) with the agent's own stream
-// config: atomic publish + direct get, the two features the pipeline rides on.
+// pipelineTestGame is a competitive game on a live JetStream server
+// (JETRIS_NATS_URL; skips without).
 func pipelineTestGame(t *testing.T, ctx context.Context, pub int) *Game {
 	t.Helper()
 	url := os.Getenv("JETRIS_NATS_URL")
@@ -44,10 +43,8 @@ func pipelineTestGame(t *testing.T, ctx context.Context, pub int) *Game {
 	return g
 }
 
-// assertConverged checks the pipeline's invariant after a settle: the stream's
-// committed truth and the local replica agree — every active cell on the
-// stream belongs to the adopted piece (no strays), the settled cells match,
-// and every local sequence is the cell's actual last stream sequence.
+// assertConverged checks that the stream and the local replica agree: our piece
+// the only one, the same settled cells, every sequence the cell's last.
 func assertConverged(t *testing.T, ctx context.Context, g *Game) {
 	t.Helper()
 	snap, err := g.fetchBoard(ctx)
@@ -56,7 +53,7 @@ func assertConverged(t *testing.T, ctx context.Context, g *Game) {
 	}
 	var own map[cell]bool
 	if g.piece != nil {
-		own = cellSet(pieceCells(g.piece.pt, g.piece.orient, g.piece.row, g.piece.col))
+		own = cellSet(g.piece.cells())
 	}
 	for at, m := range snap {
 		switch {
@@ -80,11 +77,8 @@ func assertConverged(t *testing.T, ctx context.Context, g *Game) {
 	}
 }
 
-// TestPipelinedMoves drives a run of piece moves through the optimistic
-// pipeline without awaiting the individual acks — on a competitive board (no
-// expectation on in-flight cells) and on a shared one (predicted
-// expectations) — settles, and checks the stream holds exactly the final
-// position with the write-through sequences reconciled to the actual ones.
+// Moves sent without awaiting their acks settle with the stream at the final
+// position and exact sequences, on a competitive board and a shared one.
 func TestPipelinedMoves(t *testing.T) {
 	for _, board := range []string{"competitive", "shared"} {
 		t.Run(board, func(t *testing.T) {
@@ -99,15 +93,15 @@ func TestPipelinedMoves(t *testing.T) {
 			defer g.mu.Unlock()
 			p := active{pt: 2, orient: 0, row: 2, col: g.spawnC}
 			var seed []cellUpd
-			for _, c := range pieceCells(p.pt, p.orient, p.row, p.col) {
-				seed = append(seed, cellUpd{at: c, c: g.activePayload(p)})
+			for _, c := range p.cells() {
+				seed = append(seed, cellUpd{at: c, c: pieceCell(p, g.idx)})
 			}
 			if err := g.publishBatch(ctx, seed, true); err != nil {
 				t.Fatal(err)
 			}
 			g.piece = &p
 
-			// A whole walk, pipelined: rotate, three shifts, two gravity rows.
+			// Rotate, three shifts, two gravity rows.
 			steps := []active{
 				{p.pt, 1, p.row, p.col},
 				{p.pt, 1, p.row, p.col + 1},
@@ -133,11 +127,8 @@ func TestPipelinedMoves(t *testing.T) {
 	}
 }
 
-// TestPipelineRepair loses a pipelined batch on purpose — a cell the next
-// move's CAS covers is rewritten behind the agent's back — with more batches
-// pipelined behind the loss, and checks the settle repairs the board back to
-// one consistent piece: stream truth adopted, every stray vacated, sequences
-// exact.
+// A batch lost with more behind it: the settle repairs the board back to one
+// consistent piece.
 func TestPipelineRepair(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -147,27 +138,25 @@ func TestPipelineRepair(t *testing.T) {
 	defer g.mu.Unlock()
 	p := active{pt: 1, orient: 0, row: 2, col: g.spawnC} // O piece: 2x2, easy geometry
 	var seed []cellUpd
-	for _, c := range pieceCells(p.pt, p.orient, p.row, p.col) {
-		seed = append(seed, cellUpd{at: c, c: g.activePayload(p)})
+	for _, c := range p.cells() {
+		seed = append(seed, cellUpd{at: c, c: pieceCell(p, g.idx)})
 	}
 	if err := g.publishBatch(ctx, seed, true); err != nil {
 		t.Fatal(err)
 	}
 	g.piece = &p
 
-	// Sabotage: the cell the first down-move writes into gets a value the
-	// agent has never seen, so the move's expectation (0) loses its CAS.
+	// A value the agent has never seen, so that the first move loses its CAS.
 	sab := cell{p.row + 2, p.col} // O occupies rows p.row..p.row+1
 	if _, err := g.a.js.Publish(ctx, g.cellSubject(sab), []byte(`{"o":true,"t":3}`)); err != nil {
 		t.Fatal(err)
 	}
 
-	// Three pipelined down-moves: the first is lost, the two behind it are
-	// poisoned (computed assuming it committed). A move may already observe
-	// the break — its false return means the settle+repair ran inside it.
+	// The first of three is lost, the two behind it poisoned. A false return
+	// means the repair ran inside the move.
 	repaired := false
 	for i := 1; i <= 3; i++ {
-		to := active{p.pt, p.orient, p.row + i, p.col}
+		to := p.at(p.row + i)
 		if !g.publishPieceMove(ctx, to) {
 			repaired = true
 			break

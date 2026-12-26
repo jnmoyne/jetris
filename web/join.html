@@ -49,11 +49,9 @@
   <main>
     <h1>JETRIS</h1>
 
-    <!-- The join form, shown once the link's server checks out. -->
     <form class="card" id="form" hidden>
       <p class="lead" id="lead">Connect to</p>
       <p class="server" id="server-name"></p>
-      <!-- A game link's "on <server>" line, under the game's ID. -->
       <p class="on" id="game-on" hidden></p>
       <p class="url mono" id="server-url"></p>
       <label for="player" id="player-label">Your name</label>
@@ -64,7 +62,6 @@
       <p class="err" id="err" role="alert"></p>
     </form>
 
-    <!-- Shown instead when the link carries no server we could dial. -->
     <div class="card" id="bad" hidden>
       <p class="lead">Can't use this link</p>
       <p class="err" id="bad-why" style="margin-top:8px"></p>
@@ -79,38 +76,21 @@
 
   <script>
     (() => {
-      // This page is the whole of what someone scanning a QR code has to do:
-      // it carries the server in its own URL (?server=…, optionally &name=…),
-      // asks for the one thing a link cannot know — who is playing — and
-      // hands all three to the game page, which loads the wasm module and
-      // goes straight to that server's lobby (cmd/jetris/flags_js.go reads
-      // them back off the query string). It deliberately loads no wasm
-      // itself: the game page carries the touch workarounds a tablet needs,
-      // and there is no sense in two copies of them.
+      // Asks for the player's name, which a link cannot know, and passes it on
+      // with what the link does say to the game page (cmd/jetris/flags_js.go).
       const params = new URLSearchParams(location.search);
       const server = (params.get("server") || "").trim();
       const label = (params.get("name") || "").trim();
-      // A replay's share link (the replay screen's Share, webdist.ReplayLink)
-      // names the game as well, and asks nothing: it goes straight on to
-      // the game page, which deals a Watcher_ name, connects and opens that
-      // replay the moment it lands in the lobby.
+      // The game to watch or to join (webdist.ReplayLink, webdist.GameLink).
       const replay = (params.get("replay") || "").trim();
-      // An open game's share link (the lobby row's Share, webdist.GameLink)
-      // names the game to JOIN: the card says which game — its name, or the
-      // first eight characters of a generated ID, as the lobby row shows it
-      // (gameLabel) — and on which server, the name is optional (blank plays
-      // anonymously), and the game page takes a seat in that game the moment
-      // it lands in the lobby.
       const game = (params.get("game") || "").trim();
       const form = document.getElementById("form");
       const input = document.getElementById("player");
       const errLine = document.getElementById("err");
       const NAME_KEY = "jetris.playerName";
 
-      // JOIN with the name blank deals one rather than demanding one:
-      // Anonymous_, a handle from this list (the game's
-      // internal/nativeui/playernames.go carries the same one) and two
-      // digits, e.g. Anonymous_TSpinGod07.
+      // For a player without a name. The game has the same list, in
+      // internal/nativeui/playernames.go.
       const HANDLES = [
         "TSpinGod", "PerfectClear", "BackToBack", "JetStreamer", "MatrixMaster",
         "DPC_Enthusiast", "Maxout", "HyperTapper", "RollingPro", "Sub40Sprint", "AllClearPro",
@@ -128,10 +108,6 @@
         return "Anonymous_" + handle + String(Math.floor(Math.random() * 100)).padStart(2, "0");
       }
 
-      // gameURL is the game page's address with what this link carried;
-      // player, when given, is who is joining. location.replace, not a
-      // plain navigation: the browser's Back button should reach whatever
-      // came before this link, not this page again.
       function gameURL(player) {
         const next = new URLSearchParams({ server: server });
         if (label) next.set("name", label);
@@ -146,10 +122,7 @@
         document.getElementById("bad").hidden = false;
       }
 
-      // What the game could only find out after a ~25 MB download is settled
-      // here, while it costs nothing: the scheme a browser can actually open
-      // a socket on, and the one pairing that is always refused — an https
-      // page may not open a plain ws:// socket (mixed content).
+      // Found out here rather than after the download.
       function serverProblem(url) {
         if (!url) return "This link has no server in it (no ?server= parameter).";
         let u;
@@ -164,10 +137,7 @@
         return "";
       }
 
-      // The same rule the game applies (config.ValidatePlayerName): a name is
-      // a NATS subject token, so it is at most 32 BYTES and holds none of the
-      // characters a subject gives meaning to. Checked here so a typo costs a
-      // keystroke rather than a download.
+      // The rule of config.ValidatePlayerName (32 is in bytes).
       function nameProblem(name) {
         if (new TextEncoder().encode(name).length > 32) return "That name is too long (32 characters at most).";
         for (const c of name) {
@@ -178,11 +148,8 @@
         return "";
       }
 
-      // gameLabel is how a game is named on the card, the rule the lobby row
-      // follows (nativeui.shortID): a game its creator NAMED is its name —
-      // the name IS the game's ID (config.GameName) — and a game that goes
-      // by a generated ID shows the first group of that UUID, which is as
-      // much of one as anyone reads.
+      // As the lobby shows it (nativeui.shortID): a generated ID is cut short,
+      // any other is the game's name.
       function gameLabel(id) {
         const uuid = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
         return uuid.test(id) ? id.slice(0, 8) : id;
@@ -196,7 +163,6 @@
 
       const urlLine = document.getElementById("server-url");
       if (game) {
-        // The game heads the card, the server stands under it as "on …".
         document.getElementById("lead").textContent = "You\u2019re about to join game";
         const name = document.getElementById("server-name");
         name.textContent = gameLabel(game);
@@ -211,14 +177,10 @@
       } else {
         document.getElementById("server-name").textContent = label || server;
       }
-      // With no name to head the card the URL is already the title; showing
-      // it twice just makes the card look broken.
+      // Without a label the URL is the title already.
       if (label) urlLine.textContent = server; else urlLine.hidden = true;
       if (replay) {
-        // Straight on to the replay: the card only says where, for the
-        // moment the game page takes to come up, and the game deals the
-        // watcher's name itself (the same Watcher_ name a desktop's --replay
-        // without --name gets).
+        // Straight on: the game gives the watcher a name.
         document.getElementById("lead").textContent = "Opening a replay on";
         document.title = "Jetris — watch a replay";
         location.replace(gameURL(""));
@@ -226,8 +188,7 @@
       }
       form.hidden = false;
 
-      // A rejoin — the same QR, scanned again after a game — is one tap.
-      // Storage throws outright in some private-browsing modes.
+      // Storage throws in some private browsing modes.
       try {
         const last = localStorage.getItem(NAME_KEY);
         if (last) input.value = last;
@@ -243,10 +204,9 @@
         errLine.textContent = bad;
         if (bad) { input.focus(); return; }
         try { localStorage.setItem(NAME_KEY, name); } catch {}
-        // No going back to a half-filled form: the game page takes over
-        // from here.
         document.getElementById("join").disabled = true;
         document.getElementById("join").textContent = "STARTING…";
+        // So that Back does not come back to this page.
         location.replace(gameURL(name));
       });
     })();

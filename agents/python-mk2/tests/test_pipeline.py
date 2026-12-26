@@ -1,6 +1,5 @@
-"""A pipelined batch's commit reply, folded without a server: an ack writes
-the sequences through, anything else (a lost CAS, a status reply nobody
-answered behind, silence) breaks the pipeline for the repair."""
+"""A pipelined batch's commit reply: an ack writes the sequences through, anything
+else breaks the pipeline for the repair."""
 
 from types import SimpleNamespace
 
@@ -27,8 +26,8 @@ async def _resolve(ack):
     g = make_game(mode=consts.MODE_COMPETITIVE)
     keys = [(5, 3), (5, 4)]
     g.inflight = 1
-    g.inflight_cells = {k: 1 for k in keys}
-    g.inflight_seq = {k: 99 for k in keys}
+    g.inflight_cells = dict.fromkeys(keys, 1)
+    g.inflight_seq = dict.fromkeys(keys, 99)
     await g.await_batch(ack, keys, keys)
     assert g.inflight == 0 and not g.inflight_cells and not g.inflight_seq
     return g, keys
@@ -47,8 +46,7 @@ async def test_a_lost_cas_breaks_the_pipeline_and_flashes():
 
 
 async def test_a_status_reply_is_not_an_ack():
-    # Nobody took the commit (the stream gone, or between leaders): the
-    # server answers 503 with an empty body, which must not read as success.
+    # Nobody took the commit (no leader, say): the 503's empty body is no success.
     g, _ = await _resolve(FakeAck(b"", {"Status": "503"}))
     assert g.pipe_broken and not g.seqs and g.st.cas_losses == 0
 

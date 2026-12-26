@@ -7,20 +7,9 @@ import (
 	"syscall/js"
 )
 
-// The browser backend: the Gamepad API. navigator.getGamepads() is a
-// snapshot the page asks for, not events it is sent, so the pad is read on
-// every animation frame (requestAnimationFrame — the browser's own frame
-// clock, which it pauses in a hidden tab) and the poller's tick makes the
-// edges. The page is told of a pad only after a button is pressed on it
-// while the page has the focus (every browser's rule, a privacy measure),
-// and the API needs a secure context — https, or localhost.
-//
-// The "standard" mapping is assumed: buttons 0..3 the face buttons by
-// compass point (0 South, 1 East, 2 West, 3 North), 4/5 the shoulders, 6/7
-// the triggers — already digitized by the browser, so their .pressed is
-// used — 8/9 Back/Start, 10/11 the stick clicks, 12..15 the D-pad up, down,
-// left, right; axes 0/1 the left stick, −1 up. A pad the browser reports
-// under another mapping is read as if it were standard, once logged.
+// The browser backend: the Gamepad API, read on every animation frame. Browsers
+// show a page the pad only after a button is pressed on it, and only over https
+// or on localhost. Another mapping than the "standard" one is read as if it were.
 
 // jsButtons is Button by standard-mapping index.
 var jsButtons = [...]Button{
@@ -32,14 +21,14 @@ var jsButtons = [...]Button{
 
 type jsSource struct {
 	*poller
-	frame    js.Func
-	stopped  bool
-	warned   bool
-	nav      js.Value
-	rafToken js.Value
+	nav     js.Value
+	frame   js.Func
+	raf     js.Value // the pending request
+	stopped bool
+	warned  bool // of a mapping
 }
 
-// Open is the platform's Source.
+// Open returns the platform's Source.
 func Open() Source {
 	return &jsSource{poller: newPoller(), nav: js.Global().Get("navigator")}
 }
@@ -47,18 +36,16 @@ func Open() Source {
 func (s *jsSource) Start(wake func()) {
 	s.setWake(wake)
 	if !s.nav.Truthy() || !s.nav.Get("getGamepads").Truthy() {
-		return // no Gamepad API: the pad is never connected
+		return // no Gamepad API: never a pad
 	}
-	win := js.Global().Get("window")
-	s.frame = js.FuncOf(func(this js.Value, args []js.Value) any {
-		if s.stopped {
-			return nil
+	s.frame = js.FuncOf(func(js.Value, []js.Value) any {
+		if !s.stopped {
+			s.tick(s.read())
+			s.raf = js.Global().Call("requestAnimationFrame", s.frame)
 		}
-		s.tick(s.read())
-		s.rafToken = win.Call("requestAnimationFrame", s.frame)
 		return nil
 	})
-	s.rafToken = win.Call("requestAnimationFrame", s.frame)
+	s.raf = js.Global().Call("requestAnimationFrame", s.frame)
 }
 
 // read is the first pad the browser lists, or none.
@@ -67,8 +54,7 @@ func (s *jsSource) read() (Raw, bool) {
 	if !pads.Truthy() {
 		return Raw{}, false
 	}
-	n := pads.Length()
-	for i := 0; i < n; i++ {
+	for i := range pads.Length() {
 		gp := pads.Index(i)
 		if !gp.Truthy() || !gp.Get("connected").Bool() {
 			continue
@@ -79,7 +65,7 @@ func (s *jsSource) read() (Raw, bool) {
 		}
 		var r Raw
 		btns := gp.Get("buttons")
-		for j := 0; j < min(btns.Length(), len(jsButtons)); j++ {
+		for j := range min(btns.Length(), len(jsButtons)) {
 			if btns.Index(j).Get("pressed").Bool() {
 				r.Buttons |= jsButtons[j].Bit()
 			}
@@ -98,11 +84,8 @@ func (s *jsSource) Stop() {
 		return
 	}
 	s.stopped = true
-	if s.rafToken.Truthy() {
-		js.Global().Get("window").Call("cancelAnimationFrame", s.rafToken)
-	}
-	if !s.frame.IsUndefined() {
+	if s.frame.Truthy() {
+		js.Global().Call("cancelAnimationFrame", s.raf)
 		s.frame.Release()
 	}
-	s.poller.Stop()
 }

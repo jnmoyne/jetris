@@ -5,12 +5,9 @@ import (
 	"testing"
 )
 
-// TestFormOf pins the form-factor reading (formfactor.go): a mouse is a
-// desktop whatever the window; a touch screen is a phone or a tablet by its
-// short side; the browser's own hint overrides the guess; and the compact
-// game screen is chosen for phones, for tablets held portrait, and for any
-// window too small for the full three-column one — the desktop app dragged
-// down to its minimum size included.
+// A mouse means a desktop whatever the window. A touch screen is a phone or a
+// tablet by its short side, unless the browser's hint says otherwise. Phones,
+// upright tablets and small windows are compact.
 func TestFormOf(t *testing.T) {
 	for _, c := range []struct {
 		name       string
@@ -29,8 +26,8 @@ func TestFormOf(t *testing.T) {
 		{name: "tablet portrait", sz: image.Pt(820, 1180), touch: true, wantDevice: deviceTablet, portrait: true, compact: true},
 		{name: "phone portrait", sz: image.Pt(390, 844), touch: true, wantDevice: devicePhone, portrait: true, compact: true},
 		{name: "phone landscape", sz: image.Pt(844, 390), touch: true, wantDevice: devicePhone, compact: true},
-		// The browser's hint wins: a phone's window is nearly a tablet's
-		// size in landscape, and a tablet's split-screen half is narrow.
+		// A phone in landscape is nearly a tablet's size, and half a tablet's
+		// screen is narrow: the hint decides.
 		{name: "hinted phone in a wide window", sz: image.Pt(1000, 760), touch: true,
 			hint: devicePhone, hinted: true, wantDevice: devicePhone, compact: true},
 		{name: "hinted tablet, narrow window", sz: image.Pt(500, 900), touch: true,

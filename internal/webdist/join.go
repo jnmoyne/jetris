@@ -3,39 +3,25 @@ package webdist
 import (
 	"fmt"
 	"net/url"
+	"path"
 	"strings"
 )
 
-// DefaultPage is where the browser build is served from when no other page
-// is known: the GitHub Pages copy under its own domain, always the latest
-// release. It is what a desktop build connected to a public server sends a
-// replay's or a game's share link to, and scripts/gen-qr.go's default -page.
-// The domain, not jnmoyne.github.io/jetris: GitHub answers that address with
-// a redirect to jetris.net over plain http (Enforce HTTPS off), and a page
-// landed on over http gets no microphone from the browser — the voice chat
-// would be listen-only for whoever opened the link.
+// DefaultPage is the latest release's browser build. Not by its github.io name,
+// which redirects over plain http: a page opened so gets no microphone.
 const DefaultPage = "https://jetris.net/"
 
-// JoinLink builds the join page's link: <page>/join.html?server=…[&name=…] —
-// the URL a QR code carries (the lobby's Show QR code, scripts/gen-qr.go).
-// page is where the browser build is served from, server the NATS server's
-// WebSocket URL, name what the join page calls it (optional).
+// JoinLink builds the link to a server, <page>/join.html?server=…[&name=…]: page
+// is where the browser build is served from, server a WebSocket URL, all a
+// browser can dial, and name what the join page calls it.
 //
-// It insists on a WebSocket URL — a browser can dial nothing else, so a
-// nats:// URL in the QR would take every scanner to a page that cannot
-// connect. (The one other combination that always fails, a plain ws:// server
-// from an https page, is the caller's to warn about: mixed content.)
+// A ws:// server from an https page fails too, as mixed content: that is the
+// caller's to warn about.
 func JoinLink(page, server, name string) (string, error) {
 	return joinPageLink(page, server, name, "", "")
 }
 
-// ReplayLink builds the link to one game's replay on a server:
-// <page>/join.html?server=…[&name=…]&replay=<gameID> — the replay screen's
-// Share. It is a join link with the game named: the join page asks nothing
-// and hands straight over to the game, which deals a Watcher_ name,
-// connects, lands in the lobby and opens that replay
-// (config.Config.ReplayGameID). The same rules as JoinLink's: the server
-// must be a WebSocket URL.
+// ReplayLink is JoinLink with &replay=<gameID>, which opens that game's replay.
 func ReplayLink(page, server, name, gameID string) (string, error) {
 	if gameID == "" {
 		return "", fmt.Errorf("replay link: no game ID")
@@ -43,13 +29,7 @@ func ReplayLink(page, server, name, gameID string) (string, error) {
 	return joinPageLink(page, server, name, "replay", gameID)
 }
 
-// GameLink builds the link into one OPEN game on a server:
-// <page>/join.html?server=…[&name=…]&game=<gameID> — the lobby row's Share.
-// It is a join link with the game named: the join page says which game the
-// link is for, asks for a name (blank plays anonymously) and hands over to
-// the game, which connects, lands in the lobby and takes a free seat in
-// that game (config.Config.JoinGameID). The same rules as JoinLink's: the
-// server must be a WebSocket URL.
+// GameLink is JoinLink with &game=<gameID>, which takes a seat in that open game.
 func GameLink(page, server, name, gameID string) (string, error) {
 	if gameID == "" {
 		return "", fmt.Errorf("game link: no game ID")
@@ -57,9 +37,7 @@ func GameLink(page, server, name, gameID string) (string, error) {
 	return joinPageLink(page, server, name, "game", gameID)
 }
 
-// joinPageLink is JoinLink, ReplayLink and GameLink's shared builder; key
-// and id name the game the link is for ("replay" or "game"), or are ""
-// for a plain join link.
+// joinPageLink adds &key=id to the join link, unless id is "".
 func joinPageLink(page, server, name, key, id string) (string, error) {
 	su, err := url.Parse(server)
 	if err != nil {
@@ -80,10 +58,9 @@ func joinPageLink(page, server, name, key, id string) (string, error) {
 	if base.Scheme == "" || base.Host == "" {
 		return "", fmt.Errorf("page URL %q: need a full URL, e.g. https://jetris.net/", page)
 	}
-	// A base that already names a page ("…/index.html") resolves to its
-	// directory; one that names a directory needs the trailing slash or
-	// ResolveReference would drop its last element.
-	if !strings.HasSuffix(base.Path, "/") && !strings.Contains(base.Path[strings.LastIndex(base.Path, "/")+1:], ".") {
+	// ResolveReference drops the last element, right for a page
+	// ("…/index.html") but not for a directory without its slash.
+	if !strings.HasSuffix(base.Path, "/") && path.Ext(base.Path) == "" {
 		base.Path += "/"
 	}
 	q := url.Values{"server": {server}}

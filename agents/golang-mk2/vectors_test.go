@@ -7,10 +7,8 @@ import (
 	"testing"
 )
 
-// TestWriteVectors writes the planner's answers on seeded random boards as
-// JSON, for a port of this agent to check itself against
-// (agents/python-mk2/tests/data/planner_vectors.json). It runs only when
-// MK2_VECTORS_OUT names the file to write:
+// TestWriteVectors writes the planner's answers on seeded random boards, for
+// agents/python-mk2 to check itself against:
 //
 //	MK2_VECTORS_OUT=../python-mk2/tests/data/planner_vectors.json go test -run TestWriteVectors .
 func TestWriteVectors(t *testing.T) {
@@ -32,16 +30,13 @@ func TestWriteVectors(t *testing.T) {
 		DepETA    map[string]int `json:"dep_eta"`
 		OwnSpawnC int            `json:"own_spawn_c"`
 		Boxes     [][4]int       `json:"boxes"` // seat, c0, c1, imminent
-		// What a claim says beyond the landing (coord.go): the walk's
-		// cost by (orientation, column), the teammates' tentative
-		// landings, our own announced placement, and the crew's well.
-		Route    [][3]float64 `json:"route"` // orient, col, cost; null = no route (the flat costs)
-		RouteNow bool         `json:"route_now"`
-		Tent     [][3]float64 `json:"tent"`   // row, col, weight
-		Intent   *[2]int      `json:"intent"` // orient, col
-		Well     int          `json:"well"`
-		WellOn   bool         `json:"well_on"`
-		WellHigh bool         `json:"well_high"`
+		Route     [][3]float64   `json:"route"` // orient, col, cost; null = no route (the flat costs)
+		RouteNow  bool           `json:"route_now"`
+		Tent      [][3]float64   `json:"tent"`   // row, col, weight
+		Intent    *[2]int        `json:"intent"` // orient, col
+		Well      int            `json:"well"`
+		WellOn    bool           `json:"well_on"`
+		WellHigh  bool           `json:"well_high"`
 	}
 	type planOut struct {
 		H        int         `json:"h"`
@@ -93,20 +88,20 @@ func TestWriteVectors(t *testing.T) {
 		}
 		var proj *projection
 		var po *projOut
-		routed := i%8 == 7 // a coordinated board planned as plan() plans it: routes, tentative landings, an intent, the well
+		routed := i%8 == 7 // a coordinated board as plan() has it: routes, tentative landings, an intent, the well
 		if routed && rnd.IntN(3) != 0 {
 			for r := 0; r < g.h; r++ { // the crew's well, kept open
 				g.set(r, w-1, 0)
 			}
 		}
 		if i%4 == 3 {
-			// A coordinated board: a foreign falling piece, a teammate's
-			// claimed landing, a silent teammate's straight drop, a spawn box.
+			// A coordinated board: a teammate's claimed landing, a silent one's
+			// straight drop, a spawn box.
 			proj = &projection{claimed: map[cell]int{}, soft: map[cell]int{}, depETA: map[int]int{}, pieces: map[int]int{}, ownSpawnC: spawnC}
 			po = &projOut{DepETA: map[string]int{}, OwnSpawnC: spawnC}
 			cpt, cor, ccol := rnd.IntN(7), rnd.IntN(4), rnd.IntN(w-3)
 			if g.canPlace(pieceCells(cpt, cor, spawnRow, ccol)) {
-				for _, x := range pieceCells(cpt, cor, g.dropRow(cpt, cor, spawnRow, ccol), ccol) {
+				for _, x := range g.drop(active{cpt, cor, spawnRow, ccol}).cells() {
 					g.set(x.r, x.c, gridClaimed)
 					proj.claimed[x] = 1
 					po.Claimed = append(po.Claimed, [3]int{x.r, x.c, 1})
@@ -116,7 +111,7 @@ func TestWriteVectors(t *testing.T) {
 			}
 			spt, sor, scol := rnd.IntN(7), rnd.IntN(4), rnd.IntN(w-3)
 			if g.canPlace(pieceCells(spt, sor, spawnRow, scol)) {
-				for _, x := range pieceCells(spt, sor, g.dropRow(spt, sor, spawnRow, scol), scol) {
+				for _, x := range g.drop(active{spt, sor, spawnRow, scol}).cells() {
 					proj.soft[x] = 2
 					po.Soft = append(po.Soft, [3]int{x.r, x.c, 2})
 				}
@@ -146,7 +141,7 @@ func TestWriteVectors(t *testing.T) {
 				tpt, tor, tcol := rnd.IntN(7), rnd.IntN(4), rnd.IntN(w-3)
 				if g.canPlace(pieceCells(tpt, tor, spawnRow, tcol)) {
 					weight := 1 / float64(1+rnd.IntN(2))
-					for _, x := range pieceCells(tpt, tor, g.dropRow(tpt, tor, spawnRow, tcol), tcol) {
+					for _, x := range g.drop(active{tpt, tor, spawnRow, tcol}).cells() {
 						proj.tent[x] = weight
 						po.Tent = append(po.Tent, [3]float64{float64(x.r), float64(x.c), weight})
 					}
@@ -196,10 +191,11 @@ func TestWriteVectors(t *testing.T) {
 			}
 			after, _, _ := simulateLock(g, ranked[0].dest)
 			p.PV = [][2]int{}
-			for _, x := range principalVariation(after, spawnC, upcoming, ws) {
+			var line []placement
+			p.PVScore, line = lookahead(after, spawnC, upcoming, ws)
+			for _, x := range line {
 				p.PV = append(p.PV, [2]int{x.orient, x.col})
 			}
-			p.PVScore = lookaheadWell(after, spawnC, upcoming, ws)
 		}
 		plans = append(plans, p)
 	}

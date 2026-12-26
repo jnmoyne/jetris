@@ -2,36 +2,28 @@ package engine
 
 import (
 	"context"
+	"maps"
 	"time"
 
 	"jetris/internal/config"
 	"jetris/internal/game"
 )
 
-// Guideline lock delay. A piece that lands on locked cells or the floor does
-// not lock on the spot: it locks config.LockDelay after landing, and every
-// successful shift or rotation made while it rests restarts that timer — up
-// to config.LockDelayMoveResets times per piece, the allowance renewed each
-// time the piece falls to a new lowest row. A piece that leaves the stack (a
-// shift over a hole, a kick upward) stops the timer, which restarts fresh when
-// it lands again. Only a hard drop locks a piece at once.
+// Lock delay: a piece locks config.LockDelay after landing. A successful shift or
+// rotation at rest restarts the timer, up to config.LockDelayMoveResets times until the
+// piece reaches a new lowest row. Leaving the stack stops it. A piece resting on
+// another player's falling piece has not landed.
 //
-// Everything here runs on runInput's goroutine — the one that moves the piece
-// and drives gravity — so the lock can never race the engine's own publishes;
-// e.mu is taken only to read the playfield. "Grounded" is the test the
-// immediate lock used to make: the piece cannot move down and the obstacle is
-// locked cells or the bottom edge (game.CanPlace, which ignores every active
-// piece — a piece resting on another player's still-falling piece is waiting,
-// not landing, and the delay does not start until that piece locks).
+// All of it runs on runInput, so a lock never races the engine's own moves.
 
-// lockDelayState is the timing of the current piece's lock (runInput only).
+// lockDelayState times the current piece's lock (runInput only).
 type lockDelayState struct {
 	timer    *time.Timer
-	fire     <-chan time.Time // nil while no lock is pending; runInput selects on it
-	tracking bool             // a piece is being timed (false between pieces)
-	gen      uint64           // Engine.spawnGen of the piece the counters describe (a spawn or a hold swap starts a new one)
-	lowest   int              // lowest playfield row any cell of the piece has reached
-	resets   int              // timer restarts spent since lowest last advanced
+	fire     <-chan time.Time // nil while no lock is pending
+	tracking bool
+	gen      uint64 // spawnGen of the piece being timed
+	lowest   int    // lowest row any of its cells has reached
+	resets   int    // restarts since then
 }
 
 func (s *lockDelayState) arm(d time.Duration) {
@@ -48,10 +40,8 @@ func (s *lockDelayState) disarm() {
 	s.fire = nil
 }
 
-// pieceSnapshot is the active piece before one of the engine's own moves, for
-// updateLockDelay to tell a successful shift or rotation (which restarts the
-// timer) from a step that was blocked or lost its CAS race (which does not).
-// The zero snapshot means "no move was attempted".
+// pieceSnapshot is the piece before a move, to tell whether it moved. The zero value
+// means no move was made.
 type pieceSnapshot struct {
 	p  game.Piece
 	ok bool
@@ -66,27 +56,20 @@ func (e *Engine) activePieceSnapshot() pieceSnapshot {
 	return pieceSnapshot{}
 }
 
-// lowestRow returns the playfield row of the piece's lowest cell.
 func lowestRow(p game.Piece) int {
 	low := -1
 	for _, c := range p.Cells() {
-		if c[0] > low {
-			low = c[0]
-		}
+		low = max(low, c[0])
 	}
 	return low
 }
 
-// updateLockDelay re-times the lock after anything that may have moved the
-// piece or changed the stack under it: a player move, a gravity tick, an
-// own-board echo. before is the piece as it was before the engine's own move,
-// if one was attempted.
+// updateLockDelay re-times the lock after anything that may have moved the piece or
+// the stack. before is the piece before a move, if one was made.
 func (e *Engine) updateLockDelay(before pieceSnapshot) {
 	s := &e.lockState
 	e.mu.Lock()
-	// The piece where it is headed: with steps pipelined (pipeline.go) the
-	// acked replica lags the moves, and the delay times the piece the player
-	// is actually steering.
+	// the piece as steered, steps in flight included
 	base := e.projectionBase()
 	p := base.ActivePieceForPlayer(e.playerIdx)
 	var grounded bool
@@ -95,7 +78,7 @@ func (e *Engine) updateLockDelay(before pieceSnapshot) {
 		down.Row++
 		grounded = !game.CanPlace(down, base)
 	}
-	gen := e.spawnGen.Load() // bumped under e.mu by every spawn and hold swap
+	gen := e.spawnGen.Load() // changes under e.mu
 	e.mu.Unlock()
 
 	if p == nil {
@@ -105,14 +88,12 @@ func (e *Engine) updateLockDelay(before pieceSnapshot) {
 	}
 	low := lowestRow(*p)
 	if !s.tracking || s.gen != gen {
-		// A new piece (spawned, swapped in from the hold slot, or one the
-		// watchdog respawned): a fresh allowance.
 		s.tracking, s.gen, s.lowest, s.resets = true, gen, low, 0
 	} else if low > s.lowest {
 		s.lowest, s.resets = low, 0
 	}
 	if !grounded {
-		s.disarm() // airborne: the delay restarts when it lands again
+		s.disarm()
 		return
 	}
 	if s.fire == nil {
@@ -125,15 +106,10 @@ func (e *Engine) updateLockDelay(before pieceSnapshot) {
 	}
 }
 
-// lockPieceIfGrounded is the lock timer's expiry: lock the piece where it
-// rests — unless the stack changed under it meanwhile (a clear collapsed the
-// rows it stood on) and it can fall again, in which case gravity carries on.
-// The publish is the same in-place lock the blocked gravity step used to make.
+// lockPieceIfGrounded locks the piece where it rests when the timer fires, unless the
+// stack changed and it can fall again.
 func (e *Engine) lockPieceIfGrounded(ctx context.Context) {
-	// A barrier: the lock is written where the piece has been acked to be,
-	// after every pipelined step landed (pipeline.go). A repair's replay
-	// goes first: the lock re-times behind it (runInput calls
-	// updateLockDelay right after).
+	// A repair's replay goes first; the lock is re-timed after it.
 	if e.settlePipeline(ctx) {
 		return
 	}
@@ -145,49 +121,29 @@ func (e *Engine) lockPieceIfGrounded(ctx context.Context) {
 	}
 	down := *p
 	down.Row++
-	if game.CanPlace(down, e.playfield) {
+	// With a transform in part it is no board to settle a piece on: the lock is
+	// re-timed.
+	if game.CanPlace(down, e.playfield) || e.sharedBoard() && e.transformOpenLocked() {
 		e.mu.Unlock()
 		return
 	}
-	if e.sharedBoard() && e.transformOpenLocked() {
-		// A crewmate's transform the replica holds in part: not a board to
-		// settle a piece on. The lock is re-timed (runInput) and made on
-		// the board the transform leaves.
-		e.mu.Unlock()
-		return
-	}
-	e.armLockAward(*p) // the lock's worth: its T-spin and drop points (award.go)
+	e.noteHardDrop(*p, *p, true)
 	affected := affectedRowsUnion(p, nil)
 	rows := e.playfield.ProjectLock(affected, e.playerIdx)
-	for r, row := range e.playfield.ProjectMove(e.strayRowsLocked(e.playfield, affected), nil, e.playerIdx) {
-		rows[r] = row // a cell of ours left elsewhere goes with the lock's batch, vacated
-	}
-
+	// Our stray cells go with the lock.
+	maps.Copy(rows, e.playfield.ProjectMove(e.strayRowsLocked(e.playfield, affected), nil, e.playerIdx))
 	cells := diffCells(e.playfield.Rows, rows)
-	flashCells := p.Cells()
-	shared := e.sharedBoard()
 	lock := e.intentLocked(*p, *p, cells, true)
 	e.mu.Unlock()
 
-	if shared {
-		// Coop shares cell subjects: CAS+merge-retry so this lock can't
-		// clobber another player's mid-flight piece with our stale view —
-		// published as it was decided (intentLocked), so it can't
-		// settle the piece over rows a crewmate's clear has taken, through
-		// a stack a raise brought up, or beside the piece a transform
-		// moved, either: then nothing is written, the piece is still the
-		// player's, and gravity carries on from where the transform left
-		// it.
+	if e.sharedBoard() {
+		// If the board moved under the lock nothing is written, and the piece falls on.
 		if e.testHookBeforeLockPublish != nil {
 			e.testHookBeforeLockPublish()
 		}
-		e.publishLockCells(ctx, cells, flashCells, lock)
-		e.noteLockSent(false)
-		return
+		e.publishMergeRetry(ctx, cells, nil, p.Cells(), false, lock)
+	} else {
+		e.publishProjectedCellsNoCAS(ctx, cells)
 	}
-	// In-place lock: all messages convert active cells to locked in place, so
-	// lock-in fires at the batch's last message with every locked cell
-	// already applied (see orderedCellKeys).
-	e.publishProjectedCellsNoCAS(ctx, cells, false)
 	e.noteLockSent(false)
 }

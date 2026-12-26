@@ -1,8 +1,5 @@
-// Package prefs persists the player's local preferences — the NATS server
-// browser's favorites and the keyboard's DAS/ARR handling tuning. Files live
-// under the same parent directory the NATS CLI uses for its contexts
-// (<XDG_CONFIG_HOME|~/.config>), in a jetris/ subdirectory, so a machine's
-// NATS configuration and its Jetris preferences sit side by side.
+// Package prefs keeps the player's preferences: in files under ConfigDir on the
+// desktop, in localStorage in the browser.
 package prefs
 
 import (
@@ -11,17 +8,13 @@ import (
 	"strings"
 )
 
-// Favorite is one bookmarked NATS server in the login screen's server browser:
-// a display label and the URL Jetris dials for it.
+// Favorite is one bookmarked NATS server.
 type Favorite struct {
 	Label string `json:"label"`
 	URL   string `json:"url"`
 }
 
-// The official servers — the bookmarks every fresh install starts with, and
-// the entries of a saved list this source owns (their labels included): the
-// Jetris servers in EU central, US west and AP south and the public nats.io
-// demo server (US central), each over WebSocket and over plain NATS.
+// The official servers, each over WebSocket and over plain NATS.
 var (
 	JetrisEUWS     = Favorite{Label: "Jetris EU central", URL: "wss://eu-central.jetris.net:4223"}
 	JetrisUSWestWS = Favorite{Label: "Jetris US west", URL: "wss://us-west.jetris.net:4223"}
@@ -33,20 +26,13 @@ var (
 	JetrisUS       = Favorite{Label: "Demo.nats.io (US central)", URL: "nats://demo.nats.io:4222"}
 )
 
-// DefaultFavorites is the pre-populated favorites list of a fresh install, in
-// display order: the four WebSocket entries, then their nats:// counterparts
-// — the same list on the desktop and in the browser. The desktop dials both
-// kinds (nats.go speaks WebSocket natively); a browser can only reach the
-// WebSocket rows, and lists the others greyed out (nats.Dialable), which is
-// why those come first: the first favorite the build can dial is the login
-// screen's default selection.
+// DefaultFavorites is a fresh install's list. The WebSocket entries come first:
+// they are all a browser can dial, and the first dialable one is selected.
 func DefaultFavorites() []Favorite {
 	return []Favorite{JetrisEUWS, JetrisUSWestWS, JetrisAPWS, JetrisUSWS, JetrisEU, JetrisUSWest, JetrisAP, JetrisUS}
 }
 
-// The official servers of the releases before the jetris.net names, under
-// the jetris.johnnyxmas.com ones: retired (retiredDefaults), and what the
-// releases before the seeded-defaults marker offered (originalDefaults).
+// The official servers under their former names.
 var (
 	oldJetrisEUWS     = Favorite{Label: "Jetris EU central", URL: "wss://eu-central.jetris.johnnyxmas.com:4223"}
 	oldJetrisUSWestWS = Favorite{Label: "Jetris US west", URL: "wss://us-west.jetris.johnnyxmas.com:4223"}
@@ -56,28 +42,13 @@ var (
 	oldJetrisAP       = Favorite{Label: "Jetris AP south", URL: "nats://ap-south.jetris.johnnyxmas.com:4222"}
 )
 
-// originalDefaults are the defaults of the releases before the seeded-defaults
-// marker existed (the jetris.johnnyxmas.com names, before US west joined):
-// what a saved favorites list without a marker (loadSeededData finds
-// nothing) is taken to have been offered already. Their absence from such a
-// list means the player deleted them, and they must stay deleted. Only the
-// demo server is still a default; the rest are retired, so listing them
-// here just keeps the record straight.
+// originalDefaults are what a list saved without the seeded marker, by an early
+// release, was offered: one it lacks was deleted, and stays so.
 var originalDefaults = []Favorite{oldJetrisEUWS, oldJetrisAPWS, JetrisUSWS, oldJetrisEU, oldJetrisAP, JetrisUS}
 
-// retiredDefaults are the official servers of earlier releases that have
-// since left DefaultFavorites — the Jetris servers under their
-// jetris.johnnyxmas.com names, and by their bare IPs before they had names —
-// as they were shipped. A favorites list saved by one of those releases (a
-// binary's file, a browser's localStorage) may still carry them, and nothing
-// else tells them from the player's own bookmarks: they are what Outdated
-// flags, so the login screen can tag them and offer to remove them
-// (RemoveOutdated). Never dropped on load — the player decides.
-//
-// Maintenance: when an official server changes URL or leaves the defaults,
-// move its old entry here (the new URL, if any, reaches existing lists
-// through seedNewDefaults). A URL both here and in DefaultFavorites counts
-// as current.
+// retiredDefaults are earlier releases' official servers, which Outdated flags
+// in a saved list. When an official server changes URL or goes, move its old
+// entry here.
 var retiredDefaults = []Favorite{
 	oldJetrisEUWS, oldJetrisUSWestWS, oldJetrisAPWS, oldJetrisEU, oldJetrisUSWest, oldJetrisAP,
 	{Label: "Jetris (EU central)", URL: "nats://172.105.76.148:4222"},
@@ -88,20 +59,18 @@ var retiredDefaults = []Favorite{
 	{Label: "Jetris AP south", URL: "ws://172.104.188.44:4223"},
 }
 
-// Official reports whether url is one of the current official servers
-// (DefaultFavorites).
+// Official reports whether url is a current official server.
 func Official(url string) bool {
 	return slices.ContainsFunc(DefaultFavorites(), func(f Favorite) bool { return f.URL == url })
 }
 
-// Outdated reports whether url was an official server of an earlier release
-// and is one no longer (retiredDefaults): a saved favorite worth cleaning up.
+// Outdated reports whether url is a former official server.
 func Outdated(url string) bool {
 	return !Official(url) && slices.ContainsFunc(retiredDefaults, func(f Favorite) bool { return f.URL == url })
 }
 
-// RemoveOutdated returns favs without its outdated entries (Outdated), the
-// rest in their order, and how many it dropped. The result is never nil.
+// RemoveOutdated returns favs without its outdated entries, never nil, and how
+// many it dropped.
 func RemoveOutdated(favs []Favorite) ([]Favorite, int) {
 	out := make([]Favorite, 0, len(favs))
 	for _, f := range favs {
@@ -112,36 +81,21 @@ func RemoveOutdated(favs []Favorite) ([]Favorite, int) {
 	return out, len(favs) - len(out)
 }
 
-// LoadFavorites reads the saved favorites — from ~/.config/jetris on the
-// desktop, from the browser's localStorage in the wasm build. A missing store
-// is not an error: it yields DefaultFavorites (a fresh install starts with
-// the default servers). A store that exists but lists nothing yields an empty
-// list — the player deleted every bookmark on purpose, and the defaults must
-// not come back. Entries without a URL are dropped; a missing label falls
-// back to the URL.
+// LoadFavorites reads the saved list: the defaults when there is none or, with
+// the error, when it does not read. An empty one stays empty.
 //
-// The official list is the source's, and a saved list follows it: a default
-// server added in a later release reaches existing installs too — the store
-// remembers which default URLs it has offered (the seeded marker, written
-// with every save), and a saved list is loaded with every default it was
-// never offered inserted in its default position, once — so a player who
-// then deletes it is not handed it again; and an official server the player
-// still has is listed by its current label, whatever the release that saved
-// it called it (refreshOfficialLabels). Either change is saved back. What
-// is never done for the player is removing a server: one that left the
-// official list stays in the saved list, flagged Outdated, until they clean
-// it up.
+// A saved list follows the source's official one, and is saved back when that
+// changed it: a default it was never offered (the seeded marker says) is
+// inserted, once, and official servers take their current labels. Nothing is
+// ever removed.
 func LoadFavorites() ([]Favorite, error) {
-	data, found, err := loadFavoritesData()
-	if err != nil {
+	data, found, err := readStore(favoritesStore)
+	if err != nil || !found {
 		return DefaultFavorites(), err
-	}
-	if !found {
-		return DefaultFavorites(), nil
 	}
 	favs, err := decodeFavorites(data)
 	if err != nil {
-		return favs, err
+		return DefaultFavorites(), err
 	}
 	merged, added := seedNewDefaults(favs, loadSeeded())
 	relabeled := refreshOfficialLabels(merged)
@@ -153,12 +107,8 @@ func LoadFavorites() ([]Favorite, error) {
 	return merged, nil
 }
 
-// refreshOfficialLabels gives every favorite that is a current official
-// server (Official) the label the source ships it with, and reports whether
-// it changed any: a server renamed in a later release reads by its new name
-// in a list saved under the old one. An official server's label is not the
-// player's to keep — there is no renaming in the login screen, only the
-// source names these.
+// refreshOfficialLabels gives the official servers in favs their current labels,
+// and reports whether it changed any.
 func refreshOfficialLabels(favs []Favorite) bool {
 	changed := false
 	for i := range favs {
@@ -172,23 +122,22 @@ func refreshOfficialLabels(favs []Favorite) bool {
 	return changed
 }
 
-// seedNewDefaults inserts into favs every default whose URL is neither in
-// seeded (offered before) nor already in the list, right after the nearest
-// preceding default that is in the list (at the front when none is), and
-// reports whether it added anything.
+// seedNewDefaults inserts into favs every default neither offered before nor in
+// it, after the nearest preceding default it has, else at the front. It reports
+// whether it added any.
 func seedNewDefaults(favs []Favorite, seeded []string) ([]Favorite, bool) {
-	has := func(url string) bool {
-		return slices.ContainsFunc(favs, func(f Favorite) bool { return f.URL == url })
+	index := func(url string) int {
+		return slices.IndexFunc(favs, func(f Favorite) bool { return f.URL == url })
 	}
 	added := false
 	defaults := DefaultFavorites()
 	for i, d := range defaults {
-		if slices.Contains(seeded, d.URL) || has(d.URL) {
+		if slices.Contains(seeded, d.URL) || index(d.URL) >= 0 {
 			continue
 		}
 		at := 0
-		for j := i - 1; j >= 0; j-- {
-			if k := slices.IndexFunc(favs, func(f Favorite) bool { return f.URL == defaults[j].URL }); k >= 0 {
+		for _, prev := range slices.Backward(defaults[:i]) {
+			if k := index(prev.URL); k >= 0 {
 				at = k + 1
 				break
 			}
@@ -199,29 +148,21 @@ func seedNewDefaults(favs []Favorite, seeded []string) ([]Favorite, bool) {
 	return favs, added
 }
 
-// SaveFavorites writes the favorites list. An empty (or nil) list is written
-// as "[]" so that LoadFavorites keeps it empty instead of reviving the
-// defaults. The seeded marker is written alongside: every current default
+// SaveFavorites writes the list, and the seeded marker: every current default
 // has now been offered.
 func SaveFavorites(favs []Favorite) error {
 	if favs == nil {
-		favs = []Favorite{}
+		favs = []Favorite{} // "[]", not "null"
 	}
-	data, err := json.MarshalIndent(favs, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := saveFavoritesData(append(data, '\n')); err != nil {
+	if err := save(favoritesStore, favs); err != nil {
 		return err
 	}
 	return saveSeeded()
 }
 
-// loadSeeded returns the default URLs the store has offered so far: the
-// marker's list, or originalDefaults for a store without one (a list saved
-// before the marker existed).
+// loadSeeded returns the default URLs offered so far.
 func loadSeeded() []string {
-	data, found, err := loadSeededData()
+	data, found, err := readStore(seededStore)
 	var urls []string
 	if err == nil && found && json.Unmarshal(data, &urls) == nil {
 		return urls
@@ -234,7 +175,7 @@ func loadSeeded() []string {
 
 // saveSeeded marks every current default as offered.
 func saveSeeded() error {
-	urls := make([]string, 0, len(DefaultFavorites()))
+	var urls []string
 	for _, f := range DefaultFavorites() {
 		urls = append(urls, f.URL)
 	}
@@ -242,13 +183,15 @@ func saveSeeded() error {
 	if err != nil {
 		return err
 	}
-	return saveSeededData(append(data, '\n'))
+	return writeStore(seededStore, append(data, '\n'))
 }
 
+// decodeFavorites drops entries without a URL, and labels by it those without a
+// label.
 func decodeFavorites(data []byte) ([]Favorite, error) {
 	var favs []Favorite
 	if err := json.Unmarshal(data, &favs); err != nil {
-		return DefaultFavorites(), err
+		return nil, err
 	}
 	out := make([]Favorite, 0, len(favs))
 	for _, f := range favs {

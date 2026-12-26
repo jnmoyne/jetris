@@ -2,8 +2,9 @@ package nativeui
 
 import (
 	"image"
-	"reflect"
+	"slices"
 	"testing"
+	"time"
 
 	"gioui.org/f32"
 	"gioui.org/io/event"
@@ -16,14 +17,11 @@ import (
 
 	"jetris/internal/config"
 	"jetris/internal/engine"
-	"jetris/internal/lobby"
 	"jetris/internal/prefs"
 )
 
-// TestBoardKeyFiltersIncludeFocusFilter guards the exact regression that broke
-// the controls: without a key.FocusFilter the board tag never becomes a focus
-// target, so key.FocusCmd can't focus it and the movement keys are never
-// delivered.
+// Without a key.FocusFilter the board tag cannot take the focus, and no key
+// arrives.
 func TestBoardKeyFiltersIncludeFocusFilter(t *testing.T) {
 	var tag int
 	fs := boardKeyFilters(&tag, newKeyBinds(prefs.DefaultKeymap()).names())
@@ -38,10 +36,8 @@ func TestBoardKeyFiltersIncludeFocusFilter(t *testing.T) {
 			}
 		case key.Filter:
 			names[ff.Name] = true
-			// Shift and Ctrl are game keys now, so every game key has to
-			// match while one of them is held — and their own presses carry
-			// their own bit. A filter naming no modifier matches only an
-			// unmodified event.
+			// Every key must match while Shift or Ctrl, game keys themselves,
+			// is held.
 			if want := key.ModShift | key.ModCtrl; ff.Optional&want != want {
 				t.Errorf("boardKeyFilters: %q does not tolerate Shift/Ctrl (Optional=%v); it will not match while either is held", ff.Name, ff.Optional)
 			}
@@ -62,40 +58,31 @@ func TestBoardKeyFiltersIncludeFocusFilter(t *testing.T) {
 	}
 }
 
-// TestMoveForAction locks the moves: each action maps to the right engine
-// call.
-func TestMoveForAction(t *testing.T) {
-	cases := []struct {
-		act  prefs.KeyAction
-		want func(*engine.Engine)
-	}{
-		{prefs.KeyMoveLeft, (*engine.Engine).MoveLeft},
-		{prefs.KeyMoveRight, (*engine.Engine).MoveRight},
-		{prefs.KeySoftDrop, (*engine.Engine).MoveDown},
-		{prefs.KeyRotateCW, (*engine.Engine).RotateCW},
-		{prefs.KeyRotateCCW, (*engine.Engine).RotateCCW},
-		{prefs.KeyRotate180, (*engine.Engine).Rotate180},
-		{prefs.KeyHardDrop, (*engine.Engine).HardDrop},
-		{prefs.KeyHold, (*engine.Engine).Hold},
+// Every action's press reaches the engine as its move, and no release does.
+func TestMoveEdges(t *testing.T) {
+	a := newTestApp()
+	eng := queuedEngine()
+	want := map[prefs.KeyAction]engine.MoveType{
+		prefs.KeyMoveLeft:  engine.MoveLeft,
+		prefs.KeyMoveRight: engine.MoveRight,
+		prefs.KeySoftDrop:  engine.MoveDown,
+		prefs.KeyRotateCW:  engine.RotateCW,
+		prefs.KeyRotateCCW: engine.RotateCCW,
+		prefs.KeyRotate180: engine.Rotate180,
+		prefs.KeyHardDrop:  engine.MoveHardDrop,
+		prefs.KeyHold:      engine.MoveHold,
 	}
-	for _, c := range cases {
-		got, ok := moveForAction(c.act)
-		if !ok {
-			t.Errorf("moveForAction(%q): ok=false, want true", c.act)
-			continue
+	edge := a.moveEdges(C{Now: time.Unix(1000, 0)}, eng)
+	for i, act := range prefs.KeyActions {
+		edge(act, true)
+		edge(act, false)
+		if got := eng.BufferedMoves(); len(got) != i+1 || got[i] != want[act] {
+			t.Fatalf("after %s the buffered moves are %v, want %v last of %d", act, got, want[act], i+1)
 		}
-		if reflect.ValueOf(got).Pointer() != reflect.ValueOf(c.want).Pointer() {
-			t.Errorf("moveForAction(%q): mapped to the wrong action", c.act)
-		}
-	}
-	if _, ok := moveForAction("jump"); ok {
-		t.Error("moveForAction(\"jump\"): ok=true, want false for an unknown action")
 	}
 }
 
-// TestDefaultKeysActions locks the default scheme — the Guideline's keys
-// and their WASD twins, each on the move it makes — and that an unbound key
-// makes none.
+// The default scheme: the Guideline's keys and their WASD twins.
 func TestDefaultKeysActions(t *testing.T) {
 	b := newKeyBinds(prefs.DefaultKeymap())
 	for _, c := range []struct {
@@ -120,70 +107,37 @@ func TestDefaultKeysActions(t *testing.T) {
 	}
 }
 
-// TestBoardKeysDeliverWhenFocused drives a real Gio input.Router (mirroring
-// gioui.org/io/input TestDeferred) to prove that, with boardKeyFilters, a queued
-// arrow-key press is actually delivered once the tag is focused. With the buggy
-// filter set (no FocusFilter) the key is NOT delivered.
+// With boardKeyFilters a queued key press reaches the focused tag of a real
+// router.
 func TestBoardKeysDeliverWhenFocused(t *testing.T) {
 	var r input.Router
 	var tag int
-	// register re-declares the filters each frame (as the real frame loop does)
-	// and drains pending events.
 	names := newKeyBinds(prefs.DefaultKeymap()).names()
-	register := func() []event.Event { return drainEvents(&r, boardKeyFilters(&tag, names)...) }
-	// frame commits ops that register the board tag as a key-input handler —
-	// focus-gated key events only route to a tag present in the frame's ops
-	// (mirrors event.Op(gtx.Ops, &a.boardTag) in layoutGame).
+	register := func() []event.Event {
+		return slices.Collect(drain[event.Event](C{Source: r.Source()}, boardKeyFilters(&tag, names)...))
+	}
+	// Focus-gated keys only route to a tag in the frame's ops.
 	frame := func() {
 		ops := new(op.Ops)
 		event.Op(ops, &tag)
 		r.Frame(ops)
 	}
 
-	// Register filters and request focus, then commit a frame so the focus takes
-	// effect (the focusability granted by key.FocusFilter is what lets this work).
 	register()
 	r.Source().Execute(key.FocusCmd{Tag: &tag})
 	frame()
-	if !containsFocus(register(), true) {
+	if !slices.Contains(register(), event.Event(key.FocusEvent{Focus: true})) {
 		t.Fatal("tag did not gain focus; key.FocusFilter is not making it focusable")
 	}
 
-	// Now focused: a queued arrow press is delivered to the focus-gated filter.
 	r.Queue(key.Event{Name: key.NameLeftArrow, State: key.Press})
-	got := register()
-	for _, e := range got {
-		if ke, ok := e.(key.Event); ok && ke.Name == key.NameLeftArrow && ke.State == key.Press {
-			return // delivered — success
-		}
+	if got := register(); !slices.Contains(got, event.Event(key.Event{Name: key.NameLeftArrow, State: key.Press})) {
+		t.Fatalf("LeftArrow press was not delivered while focused; got %#v", got)
 	}
-	t.Fatalf("LeftArrow press was not delivered while focused; got %#v", got)
 }
 
-func containsFocus(evs []event.Event, want bool) bool {
-	for _, e := range evs {
-		if fe, ok := e.(key.FocusEvent); ok && fe.Focus == want {
-			return true
-		}
-	}
-	return false
-}
-
-func drainEvents(r *input.Router, f ...event.Filter) []event.Event {
-	var out []event.Event
-	for {
-		e, ok := r.Source().Event(f...)
-		if !ok {
-			break
-		}
-		out = append(out, e)
-	}
-	return out
-}
-
-// gameFrame lays the current screen out through router r and commits the
-// frame the way the window loop does, so the focus commands, key filters and
-// pointer areas registered during layout take effect for the next one.
+// gameFrame lays the screen out through r and commits the frame as the window
+// loop does.
 func gameFrame(a *App, r *input.Router) {
 	ops := new(op.Ops)
 	gtx := layout.Context{
@@ -196,7 +150,7 @@ func gameFrame(a *App, r *input.Router) {
 	r.Frame(ops)
 }
 
-// press queues a primary mouse click (press + release) at window position x,y.
+// press queues a mouse click.
 func press(r *input.Router, x, y float32) {
 	r.Queue(
 		pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(x, y)},
@@ -204,40 +158,22 @@ func press(r *input.Router, x, y float32) {
 	)
 }
 
-// Window positions used by the focus tests: the chat panel is the strip at
-// the bottom of the 1200×820 window (its pointer area includes the panel's
-// own inset, so a point right at the bottom edge is inside the panel yet over
-// no widget — it tests the panel area itself, not the editor's own click
-// handling), and the board area's top-left corner is empty space: pure paint,
-// so a press there falls through to the screen-wide board area. (The middle
-// of the window is no longer safe: the control pad flanks the playfield
-// there, and a pad button — a Clickable — takes the keys itself for the frame
-// of its press, handleKeys handing them back on the next.)
+// Window positions, in the 1200×820 window, for the focus tests.
 const (
-	// The bar's chat button, at the top right of the game screen; and a point
-	// on the board that is clear of it AND clear of the chat strip when that
-	// is up — the strip takes the foot of the body, so this sits well above
-	// it.
+	// The bar's chat button, and a point clear of it, the pad and the chat
+	// strip.
 	chatBtnPressX, chatBtnPressY = 1200 - 6 - (gameBarH-14)/2, gameBarH / 2
 	boardPressX, boardPressY     = 250, gameBarH + 40
-	// Inside the chat strip, on widgets that consume the press themselves:
-	// the editor and the Send button (the press still reaches the strip's
-	// area, which encloses them). The strip spans the window's foot.
+	// Widgets inside the chat strip, which consume the press themselves.
 	editorPressX, editorPressY = 600, 788
 	sendPressX, sendPressY     = 1147, 787
 )
 
-// TestTouchPressSizesPad checks the runtime half of the touch detection: the
-// first press from a touch screen anywhere on the game screen (here, on the
-// playfield's empty surroundings) switches the control pad to its thumb-sized
-// metrics for good; mouse presses never do.
+// The first touch press sizes the pad for thumbs, for good; a mouse press never
+// does.
 func TestTouchPressSizesPad(t *testing.T) {
 	a := newTestApp()
-	a.eng = engine.New(nil, "g1", "alice", "bob", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
-	a.gamePlayers = []lobby.PlayerSummary{{PlayerID: "alice", Name: "alice", Ready: true}}
-	a.readyPlayers = a.gamePlayers
-	a.screen = screenGame
-	a.gameStatus = string(config.GameStatusInProgress)
+	enterGame(a, queuedEngine(), seatAlice)
 	var r input.Router
 	gameFrame(a, &r)
 	press(&r, boardPressX, boardPressY)
@@ -260,24 +196,14 @@ func TestTouchPressSizesPad(t *testing.T) {
 	}
 }
 
-// TestGameFocusFollowsClicks drives the real game screen through a Gio
-// input.Router: once the game is playable the board owns the keys; a press
-// inside the chat panel hands them to the chat editor, a press anywhere else
-// hands them back, and so does Escape while typing; Tab switches either
-// way. Before the start there is no contest (the chat editor is the only key
-// consumer), so no press moves the keys to the board.
+// Clicks, Escape and Tab move the keys between the board and the chat, only
+// once the game is playable.
 func TestGameFocusFollowsClicks(t *testing.T) {
 	a := newTestApp()
-	a.eng = engine.New(nil, "g1", "alice", "bob", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
-	a.gamePlayers = []lobby.PlayerSummary{
-		{PlayerID: "alice", Name: "alice", Ready: true},
-		{PlayerID: "bob", Name: "bob"},
-	}
-	a.readyPlayers = a.gamePlayers
-	a.screen = screenGame
+	enterGame(a, queuedEngine(), seatAlice, seatBob)
 	var r input.Router
 
-	// Pre-start: the board never takes the keys.
+	a.gameStatus = string(config.GameStatusCreated)
 	gameFrame(a, &r)
 	press(&r, boardPressX, boardPressY)
 	gameFrame(a, &r)
@@ -285,16 +211,14 @@ func TestGameFocusFollowsClicks(t *testing.T) {
 		t.Fatal("board took the keys before the game started")
 	}
 
-	// Start: the keys jump to the board.
+	// Start.
 	a.gameStatus = string(config.GameStatusInProgress)
 	gameFrame(a, &r)
 	if !r.Source().Focused(&a.boardTag) {
 		t.Fatal("board did not take the keys when the game became playable")
 	}
 
-	// This window has room, so the chat strip is up from the start and the
-	// bar's button is a hide/show for it — never a focus change: the keys
-	// stay with the board until a click or a Tab moves them.
+	// The bar's button shows and hides the strip, and never moves the keys.
 	if !a.chatVisible() {
 		t.Fatal("a 1200x820 window does not show the chat strip by default")
 	}
@@ -324,8 +248,7 @@ func TestGameFocusFollowsClicks(t *testing.T) {
 	if r.Source().Focused(&a.boardTag) {
 		t.Fatal("board kept the keys while the chat panel was open")
 	}
-	// A press on the board takes the keys back, and leaves the strip up: the
-	// bar shows and hides it, nothing else does.
+	// The strip stays up.
 	press(&r, boardPressX, boardPressY)
 	gameFrame(a, &r)
 	if !r.Source().Focused(&a.boardTag) {
@@ -350,9 +273,8 @@ func TestGameFocusFollowsClicks(t *testing.T) {
 		t.Fatal("Escape hid the chat strip; it only moves the keys")
 	}
 
-	// Tab toggles — a shifted Tab too. The window delivers Tab keys wrapped
-	// as an input.SystemEvent (so that, unclaimed, they drive Gio's generic
-	// focus traversal); the switch's explicit filters claim them.
+	// The window delivers Tab as an input.SystemEvent, which would drive Gio's
+	// focus traversal if unclaimed.
 	tab := input.SystemEvent{Event: key.Event{Name: key.NameTab, State: key.Press}}
 	shiftTab := input.SystemEvent{Event: key.Event{Name: key.NameTab, Modifiers: key.ModShift, State: key.Press}}
 	r.Queue(tab)
@@ -376,17 +298,12 @@ func TestGameFocusFollowsClicks(t *testing.T) {
 		t.Fatal("Shift-Tab in the chat did not hand the keys back to the board")
 	}
 
-	// Presses on the panel's own widgets count as presses in the panel. The
-	// Send button is a Clickable, which takes the keys itself at the end of
-	// the press frame (its focus command is deferred behind the editor's
-	// event processing); the switch hands them on to the editor at the top
-	// of the next frame — one the pending focus events make Gio schedule at
-	// once — so give each press that second frame.
+	// The Send button takes the keys itself for the press frame, and they reach
+	// the editor the frame after.
 	for _, pt := range []struct {
 		name string
 		x, y float32
 	}{{"editor", editorPressX, editorPressY}, {"Send button", sendPressX, sendPressY}} {
-		// From the board each time, then press the widget.
 		press(&r, boardPressX, boardPressY)
 		gameFrame(a, &r)
 		gameFrame(a, &r)
@@ -401,13 +318,12 @@ func TestGameFocusFollowsClicks(t *testing.T) {
 			t.Fatalf("the chat editor did not keep the keys after a press on the %s", pt.name)
 		}
 	}
-	// Back to the board for the fresh-screen check below.
 	press(&r, boardPressX, boardPressY)
 	gameFrame(a, &r)
 	gameFrame(a, &r)
 
-	// A new game screen (new engine) observes the start edge afresh: the
-	// keys go to the board again even though the chat held them last.
+	// A new engine is a new game screen: its start edge gives the board the
+	// keys.
 	a.eng = engine.New(nil, "g2", "alice", "bob", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
 	gameFrame(a, &r)
 	if !r.Source().Focused(&a.boardTag) {

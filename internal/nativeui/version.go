@@ -8,23 +8,18 @@ import (
 	"gioui.org/unit"
 )
 
-// version is the build's version string, shown in the window's top-right
-// corner. It stays "dev" for a plain `go build`; releases stamp
-// -X main.version and cmd/jetris hands it here via SetVersion.
+// version stays "dev" for a plain go build; releases stamp main.version.
 var version = "dev"
 
-// SetVersion records the build version for the corner badge. Called once from
-// main before the window opens.
+// SetVersion records the build version. Call it before the window opens.
 func SetVersion(v string) {
 	if v = strings.TrimSpace(v); v != "" {
 		version = v
 	}
 }
 
-// NotifyUpdate records that release tag (a newer build than this one, as found
-// by cmd/jetris's startup check) is available at url: the version plate turns
-// gold and names it, and the login screen says where to get it. Safe from any
-// goroutine.
+// NotifyUpdate records that the newer release tag is available at url. Safe
+// from any goroutine.
 func (a *App) NotifyUpdate(tag, url string) {
 	a.mu.Lock()
 	a.updateTag, a.updateURL = tag, url
@@ -39,38 +34,32 @@ func (a *App) update() (tag, url string) {
 	return a.updateTag, a.updateURL
 }
 
-// versionLabel is the badge text: an arcade-cabinet "VER" plate, with the
-// leading "v" of a release tag folded into the label ("v1.2.3" → "VER 1.2.3").
-// With a newer release known, the plate names it: "VER 1.2.3 · 1.3.0 AVAILABLE".
+// versionLabel is the plate's text: "VER 1.2.3 · 1.3.0 AVAILABLE".
 func versionLabel(update string) string {
-	s := "VER " + strings.ToUpper(strings.TrimPrefix(version, "v"))
+	s := "VER " + plainVersion(version)
 	if update != "" {
-		s += " · " + strings.ToUpper(strings.TrimPrefix(update, "v")) + " AVAILABLE"
+		s += " · " + plainVersion(update) + " AVAILABLE"
 	}
 	return s
 }
 
-// versionLabelShort is the plate where there is no room for the whole thing —
-// a phone, where the badge sits in the same row as the brand banner and a
-// two-line plate covers it. The build metadata goes ("0.11.1-13-GF206014-DIRTY"
-// is a developer's string, not a player's), and once a newer release is known
-// the plate says only that, which is the part worth the corner.
+// plainVersion is a release tag without its "v", in capitals.
+func plainVersion(tag string) string {
+	return strings.ToUpper(strings.TrimPrefix(tag, "v"))
+}
+
+// versionLabelShort is the plate for a phone, where the full one would cover
+// the banner: no build metadata, and only the newer release once one is known.
 func versionLabelShort(update string) string {
 	if update != "" {
-		return "NEW " + strings.ToUpper(strings.TrimPrefix(update, "v"))
+		return "NEW " + plainVersion(update)
 	}
-	v := strings.ToUpper(strings.TrimPrefix(version, "v"))
-	if i := strings.IndexByte(v, '-'); i > 0 {
-		v = v[:i]
-	}
+	v, _, _ := strings.Cut(plainVersion(version), "-")
 	return "VER " + v
 }
 
 // versionBadge draws the version plate in the window's top-right corner, over
-// whatever screen is showing: pixel-face text on its own panel chip so it stays
-// readable above a board, framed like the rest of the 8-bit chrome. Muted
-// normally; gold while a newer release is available, so the hint follows the
-// player onto every screen.
+// every screen; gold while a newer release is available.
 func (a *App) versionBadge(gtx C) {
 	update, _ := a.update()
 	col := colMuted
@@ -83,15 +72,15 @@ func (a *App) versionBadge(gtx C) {
 	}
 	lbl := a.pixel(unit.Sp(8), txt, col)
 	lbl.MaxLines = 1
-	inset := layout.Inset{Top: unit.Dp(6), Right: unit.Dp(8)}
-	inset.Layout(gtx, func(gtx C) D {
+	layout.Inset{Top: unit.Dp(6), Right: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
 		return layout.NE.Layout(gtx, func(gtx C) D {
 			return layout.Background{}.Layout(gtx,
 				func(gtx C) D {
-					fillRect(gtx.Ops, image.Rect(0, 0, gtx.Constraints.Min.X, gtx.Constraints.Min.Y), colPanel)
-					fillRect(gtx.Ops, image.Rect(0, 0, gtx.Constraints.Min.X, gtx.Dp(1)), colBorder)
-					fillRect(gtx.Ops, image.Rect(0, gtx.Constraints.Min.Y-gtx.Dp(1), gtx.Constraints.Min.X, gtx.Constraints.Min.Y), colBorder)
-					return D{Size: gtx.Constraints.Min}
+					sz := gtx.Constraints.Min
+					fillRect(gtx.Ops, image.Rect(0, 0, sz.X, sz.Y), colPanel)
+					fillRect(gtx.Ops, image.Rect(0, 0, sz.X, gtx.Dp(1)), colBorder)
+					fillRect(gtx.Ops, image.Rect(0, sz.Y-gtx.Dp(1), sz.X, sz.Y), colBorder)
+					return D{Size: sz}
 				},
 				func(gtx C) D {
 					return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(6), Right: unit.Dp(6)}.Layout(gtx, lbl.Layout)

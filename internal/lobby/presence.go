@@ -14,7 +14,6 @@ import (
 	natspkg "jetris/internal/nats"
 )
 
-// PresenceStatus represents the player's current state.
 type PresenceStatus int
 
 const (
@@ -23,13 +22,13 @@ const (
 	StatusSpectating
 )
 
-// PlayerPresence is the KV value for each player's presence entry.
+// PlayerPresence is the KV value of a player's presence.
 type PlayerPresence struct {
 	PlayerID string         `json:"player_id"`
 	Name     string         `json:"name"`
 	Status   PresenceStatus `json:"status"`
 	GameID   string         `json:"game_id,omitempty"`
-	Agent    bool           `json:"agent,omitempty"` // this peer is an agent player (e.g. golang-mk1)
+	Agent    bool           `json:"agent,omitempty"`
 	LastSeen time.Time      `json:"last_seen"`
 }
 
@@ -37,53 +36,45 @@ func (l *Lobby) runHeartbeat(ctx context.Context) {
 	ticker := time.NewTicker(config.PresenceHeartbeat)
 	defer ticker.Stop()
 
-	// Publish immediately on start
-	l.publishPresence(ctx)
-
 	for {
+		l.publishPresence(ctx)
 		select {
 		case <-ctx.Done():
-			// Best-effort removal on any context cancellation (Leave already
-			// deletes it explicitly on a clean quit; this covers the rest).
-			// Otherwise the presence TTL removes it a few minutes later.
-			// presenceMu keeps an in-flight publish from landing after the
-			// delete and resurrecting the entry as a TTL-long ghost.
+			// Best effort for a stop without Leave; the TTL covers the rest.
 			delCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			l.presenceMu.Lock()
-			l.journalDepartureLocked(delCtx)
-			_ = l.kv.Delete(delCtx, config.LobbyPlayerKey(l.playerID))
-			l.presenceMu.Unlock()
-			cancel()
+			defer cancel()
+			_ = l.removePresence(delCtx)
 			return
 		case <-ticker.C:
-			l.publishPresence(ctx)
 		}
 	}
 }
 
-// Leave removes this player's presence entry from the lobby KV immediately, so
-// other clients' KV watchers get a delete event and drop the player from their
-// display right away instead of waiting for the presence TTL to expire. Call it
-// (synchronously, while the connection is still up) before tearing down.
+// Leave removes this player's presence at once rather than at its TTL. Call it
+// before closing the connection.
 func (l *Lobby) Leave(ctx context.Context) {
 	if l.kv == nil {
 		return
 	}
-	// presenceMu: see runHeartbeat's delete — same publish-after-delete race.
-	l.presenceMu.Lock()
-	defer l.presenceMu.Unlock()
-	l.journalDepartureLocked(ctx)
-	if err := l.kv.Delete(ctx, config.LobbyPlayerKey(l.playerID)); err != nil {
+	if err := l.removePresence(ctx); err != nil {
 		log.Printf("delete presence on leave: %v", err)
 	}
 }
 
-// IsNameInUse scans the lobby KV for a player presence entry with a matching
-// display name. A present key means an active player: stale entries self-expire
-// via the presence TTL, so mere existence is the liveness test — no last-seen
-// check. Used by the login flow to warn before accepting a duplicate name. The
-// lookup is case-insensitive and trims whitespace to match
-// config.ValidatePlayerName.
+// removePresence journals the departure, once, and deletes the presence key.
+// presenceMu keeps a publish in flight from landing after the delete.
+func (l *Lobby) removePresence(ctx context.Context) error {
+	l.presenceMu.Lock()
+	defer l.presenceMu.Unlock()
+	if !l.departed {
+		l.departed = true
+		l.journal(ctx, l.selfEntry(config.LogKindDisconnected), "")
+	}
+	return l.kv.Delete(ctx, config.LobbyPlayerKey(l.playerID))
+}
+
+// IsNameInUse reports whether a player of that name is present, ignoring case
+// and surrounding spaces. Presence expires by TTL, so existing is being alive.
 func IsNameInUse(ctx context.Context, kv jetstream.KeyValue, name string) (bool, error) {
 	target := strings.ToLower(strings.TrimSpace(name))
 	if target == "" {
@@ -91,8 +82,6 @@ func IsNameInUse(ctx context.Context, kv jetstream.KeyValue, name string) (bool,
 	}
 	keys, err := kv.Keys(ctx)
 	if err != nil {
-		// An empty bucket returns ErrNoKeysFound from the JetStream client
-		// — treat that as "no one in the lobby" rather than a hard error.
 		if errors.Is(err, jetstream.ErrNoKeysFound) {
 			return false, nil
 		}
@@ -118,11 +107,8 @@ func IsNameInUse(ctx context.Context, kv jetstream.KeyValue, name string) (bool,
 }
 
 func (l *Lobby) publishPresence(ctx context.Context) {
-	// presenceMu is held from the state read through the publish, so payloads
-	// land in the order their state was read. Without it, a heartbeat that
-	// read the status just before a JoinGame/LeaveGame flipped it could land
-	// its write AFTER the fresh publish and hold the stale status in the KV
-	// for a full heartbeat interval.
+	// Held from the state read through the publish, so a heartbeat cannot
+	// land a status it read before a join after the join's own.
 	l.presenceMu.Lock()
 	defer l.presenceMu.Unlock()
 
@@ -142,9 +128,7 @@ func (l *Lobby) publishPresence(ctx context.Context) {
 		log.Printf("marshal presence: %v", err)
 		return
 	}
-	// Write with a per-key TTL (not a plain Put) so the entry self-expires if
-	// this client stops heart-beating — the server then removes it and every
-	// watcher is notified, no last-seen bookkeeping needed.
+	// With a per-key TTL: the entry expires if the heartbeats stop.
 	if err := natspkg.PutLobbyPresence(ctx, l.js, config.LobbyPlayerKey(l.playerID), data); err != nil {
 		log.Printf("publish presence: %v", err)
 	}

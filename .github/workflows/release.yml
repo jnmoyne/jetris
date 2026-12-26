@@ -1,40 +1,19 @@
-# Release pipeline: push a tag matching v* (e.g. v0.1.0) and this workflow
-# builds the jetris binary for every supported platform, publishes a GitHub
-# release with the archives and a SHA256SUMS file, and deploys the browser
-# (WebAssembly) build to GitHub Pages at https://jetris.net/.
+# A tag matching v* builds the jetris binary for every platform and the browser
+# version, publishes them as a GitHub release, and deploys the browser version to
+# GitHub Pages at https://jetris.net/.
 #
-# Gio (gioui.org) constrains how we build:
-#   - Linux: cgo against X11/Wayland/EGL headers, so the build must run on a
-#     Linux runner with the dev packages installed (no cross-compiling).
-#   - macOS: cgo against Apple frameworks, so it must build on a macOS runner.
-#     Both arm64 and amd64 build there (the SDK is multi-arch).
-#   - Windows amd64: cgo, for the voice chat's audio (miniaudio, through
-#     gen2brain/malgo) — Gio's own Windows backend is pure Go, so miniaudio is
-#     the only C in the binary and the runner's MinGW-w64 gcc builds it.
-#   - Windows arm64: pure Go (win32 syscalls), CGO_ENABLED=0 — the x64 runner
-#     has no aarch64 MinGW to cross-compile miniaudio with, so that build
-#     carries the voice package's no-audio stub (internal/voice/device_none.go)
-#     and reports voice as unavailable.
-#   - Browser: GOOS=js GOARCH=wasm, no cgo, any runner (scripts/build-wasm.sh).
-# linux/arm64 builds on ubuntu-24.04-arm, which requires the repo to be public
-# (GitHub's free arm64 runners are public-repo only).
+# Gio (gioui.org) and the voice chat's audio (miniaudio) constrain the builds:
+#   - Linux and macOS: cgo against the system's headers, so on a runner of that
+#     system. macOS builds both architectures, linux/arm64 needs its own runner
+#     (free for public repositories only).
+#   - Windows amd64: cgo for miniaudio alone, with the runner's MinGW gcc.
+#   - Windows arm64: no cgo, as the runner has no aarch64 MinGW, and so no voice
+#     chat (internal/voice/device_none.go).
 #
-# The browser build is attached to the release as jetris-<tag>-web.tar.gz (for
-# self-hosting) and, once the release is published, deployed to GitHub Pages.
-# One-time repository setup for that deploy:
+# One-time setup of the repository for the deployment:
 #   - Settings > Pages: source "GitHub Actions".
-#   - The github-pages environment must allow deployments from tags: under its
-#     "Deployment branches and tags", add a tag rule "v*" (the default policy
-#     only allows the default branch, and this workflow runs on tags).
-#
-# Every Go job downloads the module graph in a step of its own, retried, before
-# it builds or tests anything. A release fans out over seven runners and any one
-# of them can lose a coin flip with the module proxy — v0.11.1's darwin/arm64
-# build died on "github.com/klauspost/compress@v1.19.2: ... net/http: TLS
-# handshake timeout" while the other six were fine — and with the download
-# folded into `go build` that one blip fails the whole release, artifacts and
-# Pages deploy included, until someone re-runs the job by hand. Pulled out and
-# retried, a blip costs ten seconds instead.
+#   - Environment github-pages, "Deployment branches and tags": add a tag rule
+#     "v*" (by default only the default branch can deploy).
 
 name: Release
 
@@ -54,19 +33,13 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Download modules
+      - name: Download modules # retried, as the module proxy times out at times
         shell: bash
         run: |
-          # The module proxy is a network service and occasionally times out on
-          # one runner. Retry rather than lose a release to it.
-          for attempt in 1 2 3; do
-            if go mod download; then exit 0; fi
-            if [ "$attempt" -lt 3 ]; then
-              echo "go mod download failed (attempt $attempt of 3); retrying in $((attempt * 10))s"
-              sleep $((attempt * 10))
-            fi
+          for wait in 10 20 0; do
+            go mod download && exit
+            sleep "$wait"
           done
-          echo "go mod download failed three times — the module proxy is not reachable from this runner"
           exit 1
       - name: Install Gio build dependencies
         run: |
@@ -95,19 +68,13 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Download modules
+      - name: Download modules # retried, as the module proxy times out at times
         shell: bash
         run: |
-          # The module proxy is a network service and occasionally times out on
-          # one runner. Retry rather than lose a release to it.
-          for attempt in 1 2 3; do
-            if go mod download; then exit 0; fi
-            if [ "$attempt" -lt 3 ]; then
-              echo "go mod download failed (attempt $attempt of 3); retrying in $((attempt * 10))s"
-              sleep $((attempt * 10))
-            fi
+          for wait in 10 20 0; do
+            go mod download && exit
+            sleep "$wait"
           done
-          echo "go mod download failed three times — the module proxy is not reachable from this runner"
           exit 1
       - name: Install Gio build dependencies
         if: matrix.goos == 'linux'
@@ -118,9 +85,6 @@ jobs:
             libegl1-mesa-dev libffi-dev libxcursor-dev libvulkan-dev
       - name: Build browser version (embedded in the binary)
         shell: bash
-        # The desktop binary carries the browser build (internal/webdist) and
-        # serves it in LAN party mode, so it is built first, here, on every
-        # platform — the same script and version the web job publishes.
         run: VERSION="${GITHUB_REF_NAME}" ./scripts/build-wasm.sh
       - name: Build
         shell: bash
@@ -166,19 +130,13 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Download modules
+      - name: Download modules # retried, as the module proxy times out at times
         shell: bash
         run: |
-          # The module proxy is a network service and occasionally times out on
-          # one runner. Retry rather than lose a release to it.
-          for attempt in 1 2 3; do
-            if go mod download; then exit 0; fi
-            if [ "$attempt" -lt 3 ]; then
-              echo "go mod download failed (attempt $attempt of 3); retrying in $((attempt * 10))s"
-              sleep $((attempt * 10))
-            fi
+          for wait in 10 20 0; do
+            go mod download && exit
+            sleep "$wait"
           done
-          echo "go mod download failed three times — the module proxy is not reachable from this runner"
           exit 1
       - name: Build
         run: VERSION="${GITHUB_REF_NAME}" ./scripts/build-wasm.sh

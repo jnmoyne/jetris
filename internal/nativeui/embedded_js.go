@@ -2,6 +2,5 @@
 
 package nativeui
 
-// embeddedAvailable: a browser cannot listen for connections, so the LAN
-// party mode tab is not offered.
+// embeddedAvailable: no LAN tab, as a browser cannot listen for connections.
 const embeddedAvailable = false

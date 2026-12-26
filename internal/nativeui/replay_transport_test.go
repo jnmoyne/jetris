@@ -16,10 +16,7 @@ import (
 	"jetris/internal/config"
 )
 
-// replayRig drives the replay screen through a real Gio router, so the
-// transport's keys and its scrub track are hit-tested exactly as they are in
-// the app — and the frame clock is the test's, so playback can be advanced a
-// second at a time without waiting one.
+// replayRig drives the replay screen through a real input router and its own clock.
 type replayRig struct {
 	a   *App
 	rv  *replayView
@@ -41,8 +38,7 @@ func newReplayRig(t *testing.T) *replayRig {
 	return g
 }
 
-// frame lays the screen out through the router after d of wall time, the way
-// the window loop does.
+// frame lays the screen out after d of wall time.
 func (g *replayRig) frame(d time.Duration) {
 	g.now = g.now.Add(d)
 	ops := new(op.Ops)
@@ -57,7 +53,6 @@ func (g *replayRig) frame(d time.Duration) {
 	g.r.Frame(ops)
 }
 
-// tap presses and releases the transport key carrying a label.
 func (g *replayRig) tap(t *testing.T, label string) {
 	t.Helper()
 	r, ok := buttonBounds(g.r, label)
@@ -71,8 +66,7 @@ func (g *replayRig) tap(t *testing.T, label string) {
 	g.frame(0)
 }
 
-// scrubTo presses the scrub track at a fraction of its width, the way a thumb
-// or a mouse cues the replay.
+// scrubTo presses the scrub track at a fraction of its width.
 func (g *replayRig) scrubTo(t *testing.T, f float64) {
 	t.Helper()
 	r, ok := semanticBounds(g.r, replayScrubLabel)
@@ -88,9 +82,8 @@ func (g *replayRig) scrubTo(t *testing.T, f float64) {
 	g.frame(0)
 }
 
-// buttonBounds is the window-px rectangle of the semantic BUTTON whose label
-// text is s. The label itself is a child node whose bounds are the text's own
-// (unclipped, and so useless for a tap); the button around it is the widget.
+// buttonBounds is the rectangle, in window px, of the button labeled s. The label
+// itself is a child node with the text's own bounds.
 func buttonBounds(r *input.Router, s string) (image.Rectangle, bool) {
 	var labelled func([]input.SemanticNode) bool
 	labelled = func(ns []input.SemanticNode) bool {
@@ -116,15 +109,10 @@ func buttonBounds(r *input.Router, s string) (image.Rectangle, bool) {
 	return find(r.AppendSemantics(nil))
 }
 
-// The transport drives the playhead and nothing else: the keys move it, the
-// speed multiplies the frame clock, and the ending is wherever the playhead
-// happens to be — reached by playing to the end, and gone again the moment it
-// is scrubbed away from.
 func TestReplayTransportDrivesThePlayhead(t *testing.T) {
 	g := newReplayRig(t)
 	rv, dur := g.rv, g.rv.tl.dur
 
-	// Loaded and playing: a second of wall clock is a second of game.
 	if !rv.playing {
 		t.Fatal("a loaded replay does not open playing")
 	}
@@ -133,7 +121,6 @@ func TestReplayTransportDrivesThePlayhead(t *testing.T) {
 		t.Fatalf("after a second at 1x the playhead is at %v, want ≈1s", got)
 	}
 
-	// PAUSE stops the clock dead.
 	g.tap(t, "PAUSE")
 	if rv.playing {
 		t.Fatal("PAUSE did not pause")
@@ -144,7 +131,7 @@ func TestReplayTransportDrivesThePlayhead(t *testing.T) {
 		t.Fatalf("a paused playhead moved from %v to %v", held, rv.head)
 	}
 
-	// Skipping works paused, forwards and back, and never leaves the tape.
+	// Skipping, paused.
 	g.tap(t, "10s >>")
 	if want := held + replaySkip; rv.head != want {
 		t.Fatalf("skip forward left the playhead at %v, want %v", rv.head, want)
@@ -158,7 +145,6 @@ func TestReplayTransportDrivesThePlayhead(t *testing.T) {
 		t.Fatalf("skipping back past the start left the playhead at %v, want 0", rv.head)
 	}
 
-	// The slider cues straight to a moment, forwards or backwards.
 	for _, f := range []float64{0.5, 0.25, 0.9, 0} {
 		g.scrubTo(t, f)
 		want := time.Duration(f * float64(dur))
@@ -167,7 +153,6 @@ func TestReplayTransportDrivesThePlayhead(t *testing.T) {
 		}
 	}
 
-	// Speed multiplies the clock: at 4× a second of wall time is four of game.
 	g.scrubTo(t, 0)
 	g.tap(t, "4x")
 	if rv.speed != 4 {
@@ -179,8 +164,8 @@ func TestReplayTransportDrivesThePlayhead(t *testing.T) {
 		t.Errorf("after a second at 4x the playhead is at %v, want ≈4s", got)
 	}
 
-	// The end key runs the tape out: the playhead stops at the end, playback
-	// stops with it, and the ending is revealed.
+	// At the end playback stops and the ending is revealed, until the playhead
+	// leaves it.
 	g.tap(t, ">|")
 	if rv.head != dur || rv.playing {
 		t.Fatalf("the end key left the playhead at %v (playing=%v), want %v stopped", rv.head, rv.playing, dur)
@@ -188,12 +173,11 @@ func TestReplayTransportDrivesThePlayhead(t *testing.T) {
 	if !rv.done {
 		t.Fatal("the playhead at the end did not reveal the ending")
 	}
-	// ... and scrubbing back into the game packs it away again.
 	g.scrubTo(t, 0.5)
 	if rv.done {
 		t.Fatal("the ending outlived the playhead being scrubbed off it")
 	}
-	// PLAY from the end starts over rather than sitting on the last frame.
+	// PLAY from the end starts over.
 	g.tap(t, ">|")
 	g.tap(t, "PLAY")
 	if rv.head != 0 || !rv.playing {
@@ -201,14 +185,12 @@ func TestReplayTransportDrivesThePlayhead(t *testing.T) {
 	}
 }
 
-// Playing past the end stops there — the tape does not run off its reel. And
-// no single frame carries it more than a second, so a window that stopped
-// painting for a minute comes back where it was, not at the end.
+// Playback stops at the end, and no single frame carries it more than a second.
 func TestReplayPlaybackStopsAtTheEnd(t *testing.T) {
 	g := newReplayRig(t)
 	rv := g.rv
 	rv.head = rv.tl.dur - 5*time.Second
-	g.frame(time.Minute) // a long stall carries a second, no more
+	g.frame(time.Minute)
 	if got, want := rv.head, rv.tl.dur-4*time.Second; got != want || !rv.playing {
 		t.Fatalf("after a stalled frame the playhead is at %v (playing=%v), want %v still playing", got, rv.playing, want)
 	}
@@ -220,16 +202,12 @@ func TestReplayPlaybackStopsAtTheEnd(t *testing.T) {
 	}
 }
 
-// press queues a key press and release and runs the frames that dispatch it.
 func (g *replayRig) press(name key.Name) {
 	g.r.Queue(key.Event{Name: name, State: key.Press}, key.Event{Name: name, State: key.Release})
 	g.frame(0)
 	g.frame(0)
 }
 
-// The keyboard drives the same deck the buttons do: space plays and pauses,
-// the arrows skip and change speed, HOME and END run to either end, and ESC
-// leaves the replay.
 func TestReplayKeysDriveTheTransport(t *testing.T) {
 	g := newReplayRig(t)
 	rv, dur := g.rv, g.rv.tl.dur
@@ -248,7 +226,6 @@ func TestReplayKeysDriveTheTransport(t *testing.T) {
 		t.Fatalf("← left the playhead at %v, want %v", rv.head, at)
 	}
 
-	// Up and down step through the speeds and stop at the ends.
 	for _, want := range []float64{2, 4, 8, 8} {
 		g.press(key.NameUpArrow)
 		if rv.speed != want {
@@ -266,7 +243,7 @@ func TestReplayKeysDriveTheTransport(t *testing.T) {
 	if rv.head != dur || !rv.done {
 		t.Fatalf("END left the playhead at %v (done=%v), want %v revealed", rv.head, rv.done, dur)
 	}
-	g.press(key.NameSpace) // playing from the end starts over
+	g.press(key.NameSpace)
 	if rv.head != 0 || !rv.playing {
 		t.Fatalf("space at the end left the playhead at %v (playing=%v), want it playing from 0", rv.head, rv.playing)
 	}
@@ -276,8 +253,7 @@ func TestReplayKeysDriveTheTransport(t *testing.T) {
 		t.Fatalf("HOME left the playhead at %v, want 0", rv.head)
 	}
 
-	// A click borrows the keys and the screen takes them straight back: an
-	// arrow — which no button answers — still moves the playhead afterwards.
+	// A click gives the button the keys, and the screen takes them back.
 	g.tap(t, "PLAY")
 	at = rv.head
 	g.press(key.NameRightArrow)
@@ -285,29 +261,23 @@ func TestReplayKeysDriveTheTransport(t *testing.T) {
 		t.Fatalf("after a click the keys are still the button's: → left the playhead at %v, want %v", rv.head, want)
 	}
 
-	// ESC leaves.
 	g.press(key.NameEscape)
 	if g.a.replayView != nil || g.a.screen == screenReplay {
 		t.Fatal("ESC did not leave the replay")
 	}
 }
 
-// ESC works before there is anything to play: a replay that is still loading
-// can be walked away from with the keyboard.
 func TestReplayKeysLeaveWhileLoading(t *testing.T) {
 	g := newReplayRig(t)
 	g.a.replayView, g.a.screen = newReplayView(sampleReplayRecord()), screenReplay
 	g.frame(0)
-	g.press(key.NameSpace) // nothing to drive: must not panic on a nil timeline
+	g.press(key.NameSpace) // no timeline yet: must not panic
 	g.press(key.NameEscape)
 	if g.a.replayView != nil || g.a.screen == screenReplay {
 		t.Fatal("ESC while loading did not leave the replay")
 	}
 }
 
-// The countdown is drawn from the timeline as the playhead crosses it, at
-// whatever speed and in whichever direction it crosses — including scrubbed
-// backwards into it from the middle of the game.
 func TestReplayCountdownFollowsThePlayhead(t *testing.T) {
 	g := newReplayRig(t)
 	rv := g.rv
@@ -326,9 +296,7 @@ func TestReplayCountdownFollowsThePlayhead(t *testing.T) {
 	}
 }
 
-// A replay of a game whose recording is one long moment still lays out, and
-// its transport still cues: a zero-length timeline is a division waiting to
-// happen in the scrubber.
+// A zero-length timeline must not have the scrubber divide by zero.
 func TestReplayZeroLengthTimeline(t *testing.T) {
 	a := newTestApp()
 	rv := newReplayView(config.ArchiveRecord{GameID: "g", Mode: config.ModeCooperative, PlayerCount: 1})

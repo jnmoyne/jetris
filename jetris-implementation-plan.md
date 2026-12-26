@@ -462,10 +462,8 @@ type Row struct {
 
 func NewRow(width int) Row        // empty row of the given width
 func (r Row) Clone() Row          // deep copy (Cell is all scalars)
-func (r Row) Equal(other Row) bool
 func CloneRows(rows []Row) []Row  // deep copies, safe for concurrent reads
 func (r Row) IsFull() bool        // all occupied, none active, no adversarial
-func (r Row) IsEmpty() bool
 ```
 
 The wire payload of a playfield message is a single `Cell` JSON. Key invariant:
@@ -594,10 +592,10 @@ For J, L, S, T, Z pieces:
 For I piece, separate kick table (see Guideline SRS).
 
 ```go
-// Rotate applies a CW (clockwise==true) or CCW rotation to the piece,
-// trying SRS wall kick offsets in order. Returns the rotated piece and
-// true on success, or the original piece and false if all kicks fail.
-func Rotate(p Piece, clockwise bool, pf *Playfield) (Piece, bool)
+// RotateKick turns the piece, trying the SRS wall kick offsets in order.
+// Returns the rotated piece, the kick that fitted and true, or the original
+// piece and false if all kicks fail.
+func RotateKick(p Piece, t Turn, pf *Playfield) (Piece, int, bool)
 ```
 
 Kick offsets are (dRow, dCol). Try each: newPiece = piece with new orientation and
@@ -770,22 +768,16 @@ to `natscontext.Connect`.
 
 ### 2.1 `internal/nats`
 
-Seven files. Implement in order: `connection.go` → `streams.go` → `kv.go` →
-`consumer.go` → `publish.go` → `fetch.go` → `subjects.go`.
+Implement in order: `connection.go` → `streams.go` → `kv.go` →
+`consumer.go` → `publish.go` → `fetch.go`.
 
 #### `connection.go`
 
 ```go
-func Connect(contextName string, opts ...nats.Option) (*nats.Conn, jetstream.JetStream, natscontext.Settings, error) {
-    nc, settings, err := natscontext.Connect(contextName, opts...)
-    if err != nil { return nil, nil, settings, err }
-    var js jetstream.JetStream
-    if settings.JSDomain != "" {
-        js, err = jetstream.NewWithDomain(nc, settings.JSDomain)
-    } else {
-        js, err = jetstream.New(nc)
-    }
-    return nc, js, settings, err
+func Connect(contextName string, opts ...nats.Option) (*nats.Conn, jetstream.JetStream, error) {
+    nc, settings, err := natscontext.Connect(contextName, append(linkOptions(), opts...)...)
+    if err != nil { return nil, nil, err }
+    return withJetStream(nc, settings.JSDomain) // closes nc on an error
 }
 ```
 
@@ -801,7 +793,7 @@ HUD's `LINK LOST 2.3s` stat: every move waits behind the stalled publish
 
 #### `streams.go`
 
-`EnsureGameStream` creates a stream with these **required** config fields:
+`CreateGameStream` creates a stream with these **required** config fields:
 ```go
 jetstream.StreamConfig{
     Name:               config.GameStream(gameID),
@@ -1128,25 +1120,8 @@ the server's 1024-response cap.
 `.cell.<row>.<col>` — split on "." and parse the LAST TWO tokens. Returns
 `(-1, -1)` if the subject doesn't end in two numeric tokens.
 
-#### `subjects.go`
-
-Re-export the config builders for convenience:
-```go
-var (
-    GameStream                   = config.GameStream
-    GameSubjectFilter            = config.GameSubjectFilter
-    CoopCellSubject              = config.CoopCellSubject
-    CoopCellSubjectFilter        = config.CoopCellSubjectFilter
-    CompetitiveCellSubject       = config.CompetitiveCellSubject
-    CompetitiveCellSubjectFilter = config.CompetitiveCellSubjectFilter
-    TeamCellSubject              = config.TeamCellSubject
-    TeamCellSubjectFilter        = config.TeamCellSubjectFilter
-    // ... all others
-)
-```
-
 **Integration tests** (`internal/nats/nats_test.go`):
-- `EnsureGameStream` creates a stream that accepts atomic batch publishes.
+- `CreateGameStream` creates a stream that accepts atomic batch publishes.
 - `EnsureChatStream` creates a stream with correct MaxAge.
 - `EnsureLobbyKV` creates a bucket; a `Put` value is readable back via `Get`.
 - `PublishMeta` succeeds on first publish, returns `ErrCASFailure` on a stale
@@ -1215,21 +1190,21 @@ buffer; the write-through and the echo converge on the same content.
 **Concurrency model.** `e.mu` guards the structured state — `e.playfield`
 (`Rows`/`LastSeq`, via `pf.Apply`), `e.opponentPlayfields`, and
 `e.eliminatedPlayers`. Every read of `LastSeq` that feeds a CAS expectation
-(`buildBatchUpdates`) and every write-through takes `e.mu` (or relies on the
+(`buildBatch`) and every write-through takes `e.mu` (or relies on the
 caller's lock via the `locked` flag the publish helpers thread through). The
 scalar fields that several goroutines touch with no single covering lock —
 `mode`, `score`, `level`, `totalLines`, `pieceIdx` — are `sync/atomic` values
 rather than `e.mu`-guarded, because `transitionToSpectator` (which sets `mode`)
 runs both under and without the lock and locking it would deadlock. The
 accessors that hand playfield state to the UI/tests (`Playfield`,
-`OpponentPlayfields`, `Snapshot`, `OpponentSnapshots`) return **deep copies**
+`Snapshot`, `OpponentSnapshots`) return **deep copies**
 (`Playfield.Clone` / `CloneRows`) taken under `e.mu`, so a caller can read the
 result without the lock while the consumer and write-through keep mutating the
 live playfield. Player input is serialized and buffered on the engine's move
 queue, the `bufferedMu`-guarded FIFO `bufferedMoves` — **unbounded, never
 dropping a move** (a burst of gestures on a high-RTT server just makes it
 longer): `dispatch` appends and wakes `runInput` through the 1-slot `moveReady`
-channel; `runInput` takes one move per wake-up (`takeBufferedMove`, which
+channel; `runInput` takes one move per wake-up (`takeMoveGroup`, which
 re-arms the wake-up while more are queued, so the lock timer, echoes and
 gravity interleave between moves) and each publish blocks on its commit ack
 before the next is taken, so a player never has two input batches in flight.
@@ -1282,19 +1257,19 @@ Mapping from engine action to publish path (every path takes a `diffCells`/
 | Gravity tick (competitive) | `publishProjectedCells` | yes, per-subject (drop on fail) |
 | Gravity tick (coop/teams) | `publishMergeRetry` with the step's intent (`publishStep`) | yes, per-subject; merge-retried only while the stream still holds the piece where the step was computed from and no settled cell where it goes (dropped otherwise — the next tick falls from where the transform left the piece) |
 | Spawn (competitive) | `publishProjectedCells` | yes, per-subject (drop on fail) |
-| Spawn (coop/teams) | `publishProjectedCellsWithMergeRetry` | yes, per-subject (merge-retry; never over a settled cell — the spawn is deferred and tried again) |
-| Lock-on-blocked-down (coop/teams) | `publishLockCells` | yes, per-subject at the sequences of the decision **+ the landing's footing** (behind the gate: the txn register, asserted on the footing's message; not made while a transform is delivered in part); merge-retried only while the stream still holds the footing, the piece and a free landing (dropped otherwise) |
+| Spawn (coop/teams) | `publishMergeRetry` | yes, per-subject (merge-retry; never over a settled cell — the spawn is deferred and tried again) |
+| Lock-on-blocked-down (coop/teams) | `publishMergeRetry` with the lock's intent | yes, per-subject at the sequences of the decision **+ the landing's footing** (behind the gate: the txn register, asserted on the footing's message; not made while a transform is delivered in part); merge-retried only while the stream still holds the footing, the piece and a free landing (dropped otherwise) |
 | Lock-on-blocked-down (competitive) | `publishProjectedCellsNoCAS` | no |
-| Hard drop (coop/teams) | `publishLockCells` | yes, per-subject at the sequences of the decision **+ the landing's footing** (behind the gate: the txn register, asserted on the footing's message; waits out a transform delivered in part); merge-retried only while the stream still holds the footing, the piece and a free landing (the drop made again on the board as it is otherwise) |
+| Hard drop (coop/teams) | `publishMergeRetry` with the lock's intent | yes, per-subject at the sequences of the decision **+ the landing's footing** (behind the gate: the txn register, asserted on the footing's message; waits out a transform delivered in part); merge-retried only while the stream still holds the footing, the piece and a free landing (the drop made again on the board as it is otherwise) |
 | Hard drop (competitive) | `publishProjectedCellsNoCAS` | no |
-| Line clear (coop) | `publishProjectedCellsWithMergeRetry`, **changed cells only** | yes, per-subject (merge-retry — coop has no registers) |
+| Line clear (coop) | `publishCoopTransform`, **changed cells only** | yes, per-subject (recomputed from a fresh server snapshot on a rejection — coop has no registers) |
 | Line clear (competitive/teams) | `publishGatedTransform` (op `clear`), **changed cells only, full 0..H−1 row range** | txn gate: register CAS; cells NoCAS on a competitive board, **every cell per-subject CAS at the snapshot sequence on a team board** (**recompute from a fresh server snapshot on any rejection**) |
 | Garbage attack (attacker bumps every victim board's garbage register) | `bumpVictimLedgers` → `bumpLedger` → `PublishMoveAtomically` (one register message) | yes, per-subject CAS-add (read `total`, publish `total+lines` expecting the read seq; refresh-and-re-add on a lost race, ≤ 20 attempts) |
 | Garbage application (victim applies owed−applied on its own board, competitive/teams) | `applyOwedGarbage` → `publishGatedTransform` (op `shrink`), **changed cells only, full row range** | txn gate; cells NoCAS on a competitive board — the raise overrides in-flight moves — and **every cell per-subject CAS at the snapshot sequence on a shared board** (the teammates' pieces, the headroom, and the stack: a lock the snapshot did not see) |
 | Elimination vacate (teams — topped-out player erases own active piece) | `handleTeamTopOut` → `publishGatedTransform` (op `vacate`) | txn gate — a racing garbage application can never resurrect the dead piece from a stale snapshot — and, the board being shared, per-subject CAS on every cell. From the moment it is out the engine runs no lock-in and spawns nothing (`eliminatedPlayers`): it is still in `ModePlayer` while the vacate is made, and the vacate's echo — its zero-active edge — otherwise read as a lock and spawned a next piece |
 
 **A shared-board lock asserts its footing** (`lockFootingLocked`,
-`publishLockCells`, `internal/engine/engine.go`; the callers are
+`publishMergeRetry`, `internal/engine/engine.go`; the callers are
 `publishHardDropCoop` in `move.go` and `lockPieceIfGrounded` in
 `lockdelay.go`). Per-subject CAS guards the cells a batch WRITES; a landing
 is decided from the cells UNDER it. A crewmate's clear that takes the rows a
@@ -1305,13 +1280,13 @@ them — and settled the piece in the air over the rows that came down. So the
 lock's batch carries one more message: the lowest settled cell right under
 the landing, written again with its own content, expecting the sequence the
 replica held for it **when the landing was computed** (taken under the same
-`e.mu` hold — `buildBatchUpdates` re-reads sequences when the batch is built,
+`e.mu` hold — `buildBatch` re-reads sequences when the batch is built,
 by which time the consumer may have applied the clear, and would hand the
 footing a fresh one). The same holds for every cell the lock writes: the
 whole **intent** of the lock is taken with the landing (`intentLocked` —
 the piece where it stood, the landing, the footing, the sequence of every
 cell of the batch), and the first attempt expects those sequences, not the
-ones `buildBatchUpdates` reads. A lock is never merged onto a board it was
+ones `buildBatch` would read. A lock is never merged onto a board it was
 not decided on: on a CAS rejection `refetchAndMerge` hands the stream's
 account of the lock's cells to `pieceIntent.stale`, which reports `moved` —
 nothing is published, the piece is still the player's — unless (1) the
@@ -1358,14 +1333,14 @@ While it is open the lock delay's lock is not made (re-timed by `runInput`),
 a hard drop waits (`awaitTransformWhole`), and `awaitMoved` does not return.
 
 **A batch expects the board it was computed on** (`decidedSeqsLocked`,
-`expectDecided`). Every write is projected under `e.mu` and published with
-it released, and `buildBatchUpdates` used to read the expectations when the
+`buildBatch`). Every write is projected under `e.mu` and published with
+it released, and the batch builder used to read the expectations when the
 batch was built: the consumer could apply a crewmate's write in the gap and
 hand the batch a fresh sequence for a cell it was not computed on. The
 sequences are now taken with the projection, in the same hold — at the step
 sites of `move.go`, the spawn, the hold, the pipeline's repair — and
 threaded through `publishStep` to all three ways a step goes out:
-`publishProjectedCellsFlash` (a player's move), `publishMergeRetry` (a
+`publishProjectedCells` (a player's move), `publishMergeRetry` (a
 gravity step on a shared board, where they are also its intent's), and
 `buildStepUpdates` (a pipelined step: a cell that was in flight then has no
 sequence of then and keeps the pipeline's rule). Tests:
@@ -1527,11 +1502,11 @@ while a flash is active. Expired entries are pruned each frame.
 
 CAS failure handling for **engine-driven (internal) writes** — the two such
 writes that use CAS are **piece spawn** and **gravity ticks** (the gravity arm
-of `runInput` calls `attemptMove(MoveDown, internal=true)`). In cooperative mode both writes
+of `runInput` calls `attemptMoves` with a `MoveDown`). In cooperative mode both writes
 share the same cell subjects with the other player and may race, and both
 **must succeed** — the spawn loser must not be left pieceless, and a gravity
 tick that silently drops would make the piece appear stuck for one tick
-interval, then snap down. So both use `publishProjectedCellsWithMergeRetry` in
+interval, then snap down. So both use `publishMergeRetry` in
 coop mode: on CAS failure, refetch the latest state of every affected cell in
 ONE batched round trip (`refetchAndMerge` via `FetchPlayfieldState`), keep our
 cells except where the latest stream content is the other player's active
@@ -1562,9 +1537,9 @@ The mode→path mapping for CAS publishes is:
 
 | Path | Mode | On CAS failure |
 | ---- | ---- | -------------- |
-| Player moves (`runInput` moves arm → `attemptMove(internal=false)`) | all | drop + local rainbow flash, no retry |
-| Gravity (`runInput` gravity arm → `attemptMove(MoveDown, internal=true)`) | competitive | drop + flash (serialized with input on `runInput`, so it cannot self-race) |
-| Gravity (`runInput` gravity arm → `attemptMove(MoveDown, internal=true)`) | cooperative/teams | merge-retry; flash only if all retries exhausted |
+| Player moves (`runInput` moves arm → `attemptMoves`) | all | drop + local rainbow flash, no retry |
+| Gravity (`runInput` gravity arm → `attemptMoves`) | competitive | drop + flash (serialized with input on `runInput`, so it cannot self-race) |
+| Gravity (`runInput` gravity arm → `attemptMoves`) | cooperative/teams | merge-retry; flash only if all retries exhausted |
 | Spawn (`spawnPiece`) | competitive | drop + flash (cannot race in practice) |
 | Spawn (`spawnPiece`) | cooperative/teams | merge-retry; flash only if all retries exhausted. Placement first: spawn cells blocked ONLY by another player's active piece → deferred (`spawnPending`) and retried on the gravity tick, not a top-out |
 | Gated transform (`publishGatedTransform`: clear / garbage application / vacate) | competitive/teams | gate (or teammate-guard) rejection = the WHOLE batch atomically rejected → recompute from a fresh `fetchBoardSnapshot`, retry (≤ 6 attempts, tiny settle backoff); a recompute with nothing left to do no-ops. Never flashes — a transform is engine-driven, and losing the gate means the work was (or is being) done by someone else |
@@ -1582,7 +1557,6 @@ const (
     UpdateLineClear
     UpdateGameOver
     UpdateOpponentField
-    UpdateOpponentShrink
     UpdateScore
     UpdateLevel
     UpdateGameStatus
@@ -1686,7 +1660,6 @@ type Engine struct {
 
     seq      *rng.Sequence
     pieceIdx atomic.Uint64
-    metaSeq  uint64 // last known sequence of meta message
 
     // mode/score/level/totalLines/pieceIdx are sync/atomic: they are read and
     // written across the consumer, runInput, events and UI goroutines with no
@@ -1782,7 +1755,7 @@ func (e *Engine) dispatch(m MoveType) {
     e.bufferedMu.Lock()
     e.bufferedMoves = append(e.bufferedMoves, m) // unbounded: never dropped
     e.bufferedMu.Unlock()
-    e.signalMoves() // non-blocking send on the 1-slot moveReady wake-up
+    signal(e.moveReady) // non-blocking send on the 1-slot moveReady wake-up
     e.emitUpdate(EngineUpdate{Kind: UpdateBufferedMoves})
 }
 
@@ -1806,7 +1779,7 @@ func (e *Engine) Start() error {
     e.cancelFn = cancel
 
     // 1. Fetch meta to get seed and pieceIdx
-    meta, metaSeq, err := natspkg.FetchGameMeta(ctx, e.js, e.gameID)
+    meta, _, err := natspkg.FetchGameMeta(ctx, e.js, e.gameID)
     if err != nil { cancel(); return err }
     e.playerCount = meta.PlayerCount
     // Set visibleRowStart based on game mode
@@ -1838,12 +1811,11 @@ func (e *Engine) Start() error {
             config.CompetitiveTotalRows(meta.PlayerCount),
         )
     }
-    e.metaSeq = metaSeq
 
     // 2. Fetch the board snapshot — one message per cell PLUS the board
-    // registers (snapshotSubjects = cellSubjects + boardRegisterSubjects;
+    // registers (snapshotSubjects = boardCellSubjects + boardRegisterSubjects;
     // never-written subjects are absent and stay empty/zero). The engine
-    // builds its own cell subjects (row-major, via cellSubjects) with the
+    // builds its own cell subjects (row-major, via boardCellSubjects) with the
     // mode-appropriate scheme — coop: CoopCellSubject (shared board, no player
     // token); competitive: CompetitiveCellSubject (scoped by own UUID).
     cells, err := natspkg.FetchPlayfieldState(ctx, e.js, e.gameID, e.snapshotSubjects())
@@ -1859,7 +1831,7 @@ func (e *Engine) Start() error {
             // reconnect reconcile: a (re)joining engine applies everything
             // still owed before playing, and a Full txn register tells a late
             // joiner its board was already lost.
-            e.captureRegisterSnapshot(ctx, "", false, c.Subject, c.Payload, c.Seq)
+            e.captureRegisterSnapshot(ctx, "", c.Subject, c.Payload, c.Seq)
             continue
         }
         data, _ := game.UnmarshalCell(c.Payload)
@@ -1869,8 +1841,8 @@ func (e *Engine) Start() error {
 
     // 3. Start own cell consumer from maxSeq+1. The 3rd arg of runConsumer is a
     // FILTER SUBJECT (coop: shared cells; competitive: own player-scoped cells);
-    // the 4th is the opponentID ("" for our own board); the last is isOpponent.
-    go e.runConsumer(ctx, e.playfield, e.cellFilterSubject(), "", maxSeq+1, false)
+    // the 4th is the opponentID ("" for our own board).
+    go e.runConsumer(ctx, e.playfield, e.cellFilterSubject(), "", maxSeq+1)
 
     // 4. Competitive: start a consumer for the known opponent (if any) and run a
     // roster consumer that DISCOVERS the rest dynamically (one consumer per
@@ -1940,9 +1912,9 @@ The engine runs ONE ordered consumer per concern, not a single wildcard consumer
   when the game transitions to `in_progress`.
 - **Countdown consumer** (`runCountdownConsumer`): filter `…countdown`.
 
-`runConsumer(ctx, pf, filterSubject, opponentID string, startSeq uint64, isOpponent bool)`:
+`runConsumer(ctx, pf, filterSubject, opponentID string, startSeq uint64)`:
 the 3rd argument is a FILTER SUBJECT (not a playerID), the 4th tags emitted
-`UpdateOpponentField` events, and `isOpponent` selects whether this consumer runs
+`UpdateOpponentField` events, and an empty one means this consumer runs
 lock-in detection (own board) or just re-renders the opponent's board. Each
 delivered message is one cell: parse the position with
 `natspkg.ParseCellFromSubject(subject)`, decode with `game.UnmarshalCell`, and
@@ -1984,7 +1956,7 @@ ONLY by another player's active piece is NOT a top-out: `spawnPiece` sets
 800ms gravity tick starved deferred players), with `runInput`'s gravity tick
 via `retrySpawnIfPending` as the backstop, until the blocker falls clear or
 the cells become locked (then a genuine top-out) — the same locked-vs-active
-distinction `attemptMoveCoop` makes.
+distinction `attemptMoves` makes.
 `spawnPiece` also sets `hadActivePiece = true` after its publish so the
 consumer's lock-in edge detector cannot miss a piece hard-dropped before its
 spawn echo is processed. `retrySpawnIfPending` doubles as the piece-less
@@ -2073,7 +2045,7 @@ protocol is register-based, attacker side and victim side:
   fold the register into the `e.mu`-guarded mirrors
   (`garbageOwed`/`garbageOwedSeq`/`garbageOwedBy`; `txnApplied`/`txnSeq`, each
   behind a strictly-higher sequence guard), and whenever
-  `garbageOwed − txnApplied > 0` nudge `signalGarbageApply()` (non-blocking
+  `garbageOwed − txnApplied > 0` nudge `signal(e.applyGarbage)` (non-blocking
   send into the cap-1 `applyGarbage` channel; a signal sent before `runInput`
   starts is retained — the late-join reconcile). The txn echo also carries the
   remote elimination signals: `Topped` listing this player sets
@@ -2182,7 +2154,7 @@ func (e *Engine) runInput(ctx context.Context) {
             // Garbage backstop: rows still owed re-arm the application.
             if e.gameMode != config.ModeCooperative {
                 if deficit := e.garbageOwed - e.txnApplied; deficit > 0 { // under e.mu
-                    e.signalGarbageApply()
+                    signal(e.applyGarbage)
                 }
             }
         }
@@ -2190,14 +2162,13 @@ func (e *Engine) runInput(ctx context.Context) {
 }
 ```
 
-`attemptMoveStandard` / `attemptMoveCoop` (both enter holding `e.mu` and release
-it before publishing):
+`attemptMoves` (works under `e.mu` and releases it before publishing):
 
 - Read the active piece via `e.playfield.ActivePieceForPlayer(e.playerIdx)`;
   return if nil.
 - `MoveHardDrop` delegates to `publishHardDrop` / `publishHardDropCoop`.
 - For directional moves, compute `newPiece` and validate with `CanPlace`
-  (standard) / `CanPlaceCoop` (coop); rotations use `Rotate` / `RotateCoop`.
+  (standard) / `CanPlaceCoop` (coop); rotations use `RotateKick` / `RotateCoopKick` (`stepPiece`).
 - If a `MoveDown` is invalid, the piece locks: project the lock with
   `ProjectLock(affected, e.playerIdx)`, diff it to cells (`diffCells`) and
   publish them. Competitive publishes NoCAS; coop uses merge-retry. (Coop
@@ -2207,13 +2178,13 @@ it before publishing):
 - A valid move projects with `ProjectMove(affected, &newPiece, e.playerIdx)`,
   diffs to cells with `diffCells(e.playfield.Rows, rows)` (still under `e.mu`)
   and publishes via `publishProjectedCells` (competitive / coop player input,
-  drop+flash) or `publishProjectedCellsWithMergeRetry` (coop gravity). The
+  drop+flash) or `publishMergeRetry` (coop gravity). The
   `orderedCellKeys` batch order (new active cells before vacates) means a
   single-row horizontal-I never transiently vanishes mid-relocate.
 
 There is no `buildMoveUpdates` or `lockIn` helper; the projected rows come from
 the `Project*` methods, `diffCells` reduces them to the changed cells, and
-`buildBatchUpdates` turns the ordered keys + cell map into a
+`buildBatch` turns the ordered keys + cell map into a
 `[]natspkg.CellUpdate` with per-subject CAS expectations sourced from
 `e.playfield.CellLastSeq(row, col)`. Line-clear detection and the cleared-row shift live in
 `consumer.go`'s `handleLockIn` (fired by the cell consumer's lock-in detector),
@@ -2280,13 +2251,13 @@ garbage ledger in `ledger.go` (register types + echo folding in
 output of `diffCells`/`changedCells`) and orders the batch with
 `orderedCellKeys`:
 
-- `publishProjectedCells(ctx, cells, flashCells, locked)` — single atomic batch
+- `publishProjectedCells(ctx, cells, seqs, flashCells, targetCells, locked)` — single atomic batch
   with per-subject CAS from `e.playfield.CellLastSeq`. On success it
   write-throughs the committed cells (`applyPublishedCells`); on CAS failure it
   DROPS the step (no retry) and calls `emitCASFlash(flashCells)` so the local
   player gets a rainbow flash. Used for player moves in both modes and for
   competitive spawn/gravity.
-- `publishProjectedCellsWithMergeRetry(ctx, cells, flashCells, locked)` — the
+- `publishMergeRetry(ctx, cells, seqs, flashCells, locked, lock)` — the
   ONLY retrying CAS path. On failure it refetches the latest state of every
   affected cell in ONE batched round trip (`refetchAndMerge` via
   `FetchPlayfieldState`), keeps our content for each cell UNLESS the latest
@@ -2302,8 +2273,7 @@ output of `diffCells`/`changedCells`) and orders the batch with
   whole, an empty one would have vacated a cell of the stack. And a write of
   the player's own piece carries its **intent** (`pieceIntent`: the piece
   where it stood, where the write puts it; for a lock also the footing and
-  the sequences of the decision — `publishMergeRetry`, called by
-  `publishStep` for a gravity step and by `publishLockCells`): it is merged
+  the sequences of the decision): it is merged
   only while the stream still holds what it was decided on
   (`pieceIntent.stale`), and dropped otherwise — a step merged from where
   the piece WAS, after a collapse carried it down or a raise brought the
@@ -2313,7 +2283,7 @@ output of `diffCells`/`changedCells`) and orders the batch with
   Used for the shared-cell writes that must land (spawn, gravity, lock, hard
   drop, the pipeline's repair); the line clear is a transform. Tests:
   `mergeretrystale_test.go`.
-- `publishProjectedCellsNoCAS(ctx, cells, locked)` — atomic batch with no CAS,
+- `publishProjectedCellsNoCAS(ctx, cells)` — atomic batch with no CAS,
   for authoritative competitive writes (lock, hard-drop landing) where the
   publisher owns the per-player subjects. Write-throughs on
   success. A batch above the server's atomic-batch limit (1000 messages — only
@@ -2349,7 +2319,7 @@ output of `diffCells`/`changedCells`) and orders the batch with
   commitSeq−(N−1−i)`), advancing the board and the CAS expectation without
   waiting for the echo. Takes `e.mu` unless `locked` (spawn/clear publish under
   the consumer's lock).
-- `buildBatchUpdates(keys, cells, locked)` builds the `[]natspkg.CellUpdate`
+- `buildBatch(keys, cells, seqs, locked)` builds the `[]natspkg.CellUpdate`
   (per-subject CAS) from the ordered keys + cell map; it snapshots
   `CellLastSeq` under `e.mu` (unless `locked`) before marshalling the payloads.
 - `orderedCellKeys(m map[game.CellPos]game.Cell) []game.CellPos` — the batch
@@ -2388,9 +2358,8 @@ default:
 `publishCoopRowCells` helper (`cleartiming_test.go`), which publishes one message
 per occupied cell of a row. The current suite is:
 - `TestEngineStart` — engine start fetches meta and playfield state and spawns a piece.
-- `TestEngineMoveLeftRight` — directional moves produce the expected cell updates.
+- `TestEngineMoveLeft` — a move produces the expected cell updates.
 - `TestEngineHardDrop` — hard drop places the piece at the correct destination and locks it.
-- `TestEngineUpdatesChannel` — updates are emitted on the `Updates` channel.
 - `TestCoopLineClearRerendersOtherPlayer` / `TestCoopLineClearKeepsOtherPlayersPiece`
   — a coop line clear repaints the shared board without corrupting the other player's piece.
 - `TestCoopHardDropClearsCompletingLineImmediately` — a hard drop that completes a
@@ -2509,7 +2478,7 @@ by the user in the create game form (no longer hardcoded to 2). For
 `ModeTeams` the UI passes the per-team size and `playerCount =
 config.TeamCount × teamSize`; other modes pass `teamSize = 0`:
 1. Generate `gameID = uuid.New().String()`
-2. Call `natspkg.EnsureGameStream(ctx, l.js, gameID)`
+2. Call `natspkg.CreateGameStream(ctx, l.js, gameID)`
 3. Create `config.GameMeta` with the new ID, mode, player count, team size, seed, status=created, creatorID
 4. Publish to `config.MetaSubject(gameID)` with `ExpectLastSeq: 0`
 5. Update own roster entry
@@ -2687,7 +2656,7 @@ A Gio (`gioui.org`) desktop window — the sole front end. It reuses `engine`, `
 - `gesture.go` — touch gestures on the playfield, the phone versions' scheme: swipe
   left/right shifts a column per cell of travel, a tap on the left/right half rotates
   CCW/CW, a drag down soft-drops a row per cell (still steerable), a flick down
-  hard-drops, a swipe up holds. `gestureArea` registers the playfield (and only it —
+  hard-drops, a swipe up holds. `gestureSurface` registers the playfield (and only it —
   never a press a pad button, the HOLD box or the chat took) as the `fieldTag` pointer
   area with a `playfield` semantic label; `boardGesture` is the router-free recognizer
   (`feed` per pointer event, touch presses only, every finger its own
@@ -2739,7 +2708,7 @@ A Gio (`gioui.org`) desktop window — the sole front end. It reuses `engine`, `
 - `fireworks.go` — the victory fireworks overlay: `newFireworksShow` (rolled once in
   `pumpEngine` when `UpdateGameOver{Won: true}` arrives for a competitive/teams win,
   or when a cooperative game ends having strictly beaten the best archived co-op
-  `TotalScore` for the same seat count — `beatsCoopBest` over `lobby.Archives()`,
+  `TotalScore` for the same seat count — `earnsFireworks` over `lobby.Archives()`,
   pure predicate `coopScoreIsRecord` in `bridge.go`: own `GameID` excluded since the
   game's archive may already have round-tripped, zero scores never count, and the
   check runs BEFORE `a.mu` is taken because `getLobby` locks it; every coop member's
@@ -2784,7 +2753,7 @@ co-op total, best team total for teams, best player score for competitive),
 then, between games with the same score, the one with the **shorter duration**
 ranks higher (`archiveDuration`), with most-recently-finished breaking any
 remaining tie. Each history row carries an accent-bordered
-**"View board"** button (`viewBoardButton`) on the right that opens
+**"View board"** button on the right that opens
 the `screenArchive` viewer (`archive_view.go`), which rebuilds the saved
 `ArchiveRecord.Boards` into `engine.BoardSnapshot`s (`boardSnapshotFromPicture`) and
 redraws the playfield exactly as it stood when that game ended — the single wide board
@@ -2871,7 +2840,7 @@ boards). It returns a `CellAppearance` (fill, outline color, outline width, and 
 native drawer fills the cell with `Fill`, strokes a 1px-inset border of width
 `OutlineW` in `Outline`, and — when `Panels` is set — splits the fill into the four
 panels of the NATS mark, each a tint of it. Fill is the tetromino's base color composited over the board
-background (`blendHex(fg, "#111111", alpha)`; active ≈0.9, locked ≈0.7, adversarial
+background (`blend` onto `#111111` at an alpha; active ≈0.9, locked ≈0.7, adversarial
 ≈0.8) so opacity layering becomes a concrete color. Outline rules: own active piece →
 white 2px; spectator → per-player color on active/locked; other player's active
 piece (player view) → grid line only; locked non-adversarial → per-player color 2px
@@ -2894,27 +2863,23 @@ single combined login screen (name + CONNECT TO chooser) drives the connection.
 
 ```go
 func main() {
-    cfg := parseFlags()
-    ctx, cancel := context.WithCancel(context.Background())
-    defer cancel()
+    cfg, noUpdateCheck := parseFlags()
 
     // The App dials NATS itself when the player hits Play; the flags only
     // seed the picker's defaults.
     names, selected, _ := natspkg.ListContexts()
-    runNative(ctx, cancel, nativeui.NewWithPicker(cfg, names, selected))
-}
+    a := nativeui.NewWithPicker(cfg, names, selected, favorites)
 
-// Gio's app.Main() owns the OS main thread and blocks forever, so App.Run runs on a
-// goroutine and the process exits when the window closes (or on Ctrl-C via a
-// signal.Notify goroutine — the OS main loop has no signal hook). The App owns
-// the connection it dials; shutdown calls a.DrainConn() (nil-safe).
-func runNative(ctx context.Context, cancel context.CancelFunc, a *nativeui.App) {
+    // Gio's app.Main() owns the OS main thread and blocks forever, so App.Run
+    // runs on a goroutine and the process exits when the window closes (or on a
+    // signal, watchSignals). The App owns the connection it dials; a.Shutdown
+    // drains it.
     go func() {
-        defer cancel()
-        _ = a.Run(ctx)   // creates the window, runs the frame loop
-        a.DrainConn()
+        _ = a.Run(context.Background())
+        a.Shutdown()
         os.Exit(0)
     }()
+    go watchSignals(a)
     app.Main()
 }
 ```
@@ -2971,7 +2936,6 @@ board-dimension helpers, and the `TeamCellSubject`/`TeamCellSubjectFilter`
 builders — like coop the subjects carry no player token (per-cell ownership
 lives in the payload via `Cell.PlayerIdx`, which holds the GLOBAL roster
 index), scoped by team index so the two boards are disjoint.
-`internal/nats/subjects.go` re-exports both builders.
 
 ### 8.2 `internal/game`
 
@@ -3011,7 +2975,7 @@ competitive garbage machinery — the register mirrors
 channel (all specified in §3.1 above). `New(..., playerIdx, teamIdx, teamSlot)`
 takes the `JoinResult` fields. The `sharedBoard()` helper (`coop || teams`)
 replaces most former `ModeCooperative` checks — move routing
-(`attemptMove` → `attemptMoveCoop`), lock/hard-drop merge-retry,
+(`attemptMoves`), lock/hard-drop merge-retry,
 anchor shifting on clears, shared level sync.
 
 **`Start()` teams branch.** Board dims
@@ -3298,12 +3262,12 @@ returns to this same screen.
 - `CheckConnection(cfg)` (`connection.go`) — dial, `CoreNATSPing` RTT, close;
   provisions nothing (backs the "Check connection" button). Returns a
   `CheckResult{ServerURL, ServerID, RTT}`.
-- `CoreNATSPing(nc, timeout)` (`connection.go`) — inbox subscribe, publish the
-  send timestamp to it, wait for the message back; a real publish→subscribe
+- `CoreNATSPing(nc, timeout)` (`connection.go`) — inbox subscribe, publish
+  to it, wait for the message back; a real publish→subscribe
   round trip rather than the protocol PING/PONG of `(*nats.Conn).RTT`.
 
 **cmd/jetris/main.go:** never connects — `ListContexts` +
-`nativeui.NewWithPicker(cfg, names, selected)`; `runNative(ctx, cancel, a)`;
+`nativeui.NewWithPicker(cfg, names, selected)`, then `App.Run` beside `app.Main`;
 shutdown calls `App.DrainConn()` (nil-safe) for the app-owned connection.
 
 **internal/nativeui:** `NewWithPicker` (app.go) starts the App disconnected
@@ -3333,16 +3297,16 @@ the same combined screen to pick another server. `doCheckConn`/`checkConn` run
 `CheckConnection` and render `✓ <server> · Core NATS ping <rtt>` (green,
 `formatRTT`) or `✗ <error>` (red) under the button; in LAN mode the button
 reads "Check embedded server" and the check starts the embedded server
-(`ensureEmbeddedServer`) before dialing and pinging it.
+(`ensureLANServers`) before dialing and pinging it.
 
 **Embedded server option** ("LAN party mode (embedded NATS server)").
 `pickerConfig` maps the third radio to `cfg.RunEmbedded` plus the parsed
 `cfg.EmbeddedHost` (`pickerHost`, login.go: empty field → "" = auto-detect at
 connect time, otherwise an IP/host name — a pasted scheme or port errors) and
-`cfg.EmbeddedPort` (`pickerPort`, login.go: empty field →
+`cfg.EmbeddedPort` (`pickerPorts`, login.go: empty field →
 `config.DefaultEmbeddedPort`, otherwise a valid 1–65535 port or a login
 error); `doConnectAndLogin` then calls
-`ensureEmbeddedServer(cfg.EmbeddedHost, cfg.EmbeddedPort)`
+`ensureLANServers(cfg)`
 (lifecycle.go), which starts
 `nats.StartEmbeddedServer(config.EmbeddedStoreDir, port)` — an in-process
 JetStream-enabled `nats-server` (default account, no auth) on
@@ -3353,7 +3317,7 @@ probe with an interface-scan fallback) in `embAddr`, and rewrites the config to
 same address other players dial. The IP override only picks the advertised and
 dialed address — the bind stays every interface — so it needs no restart and
 any address that really reaches the machine works. A running server is reused when the
-requested port matches (`embeddedPortOrDefault` maps 0 to the default); a
+requested port matches (`lanPorts` maps 0 to the default); a
 different port shuts it down and restarts it there. NOT loopback: a foreign
 nats-server holding a `127.0.0.1:<port>`-specific bind would intercept a
 loopback dial even though our `0.0.0.0` bind succeeded (a real setup on NATS
@@ -3363,7 +3327,7 @@ fails the login with a clear "port already in use by another NATS server"
 error on a mismatch. `usingEmbedded` marks the CURRENT connection as being to
 the embedded server; while it is set the lobby header shows `YOUR SERVER'S
 URL IS nats://<ip>:<port> — share this address so others can join you`
-(`embeddedAddr`, lobby.go), which is how the host invites other players (they
+(`lanAddrs`, app.go), which is how the host invites other players (they
 connect via the NATS URL option) — the login screen previews the same URL
 while the option is selected. `disconnect` clears only the mark — the server
 itself runs until `teardown` shuts it down, so friends stay connected across
@@ -3414,7 +3378,7 @@ Invite-only games and player invitations, layered on the existing lobby KV.
   `MyInvites` (own pending, oldest first), `InviteTo(gameID)`, and
   `SentInvites(gameID)` (pending + declined, for the creator's status view), all
   pinged via `LobbyUpdateInvite`. `JoinGame` guards invite-only games inside its
-  CAS loop — creator or fresh-invitation holder only (`inviteFor` reads KV
+  CAS loop — creator or fresh-invitation holder only (`invited` reads KV
   directly to beat watcher lag), the invitation exempting the joiner from
   `MaxAgents`; `ErrNotInvited` otherwise. Join consumes the invitation.
 - **Agent:** invitations are the resident's DEFAULT (and, without
@@ -3607,7 +3571,7 @@ keeps the engine's move queue (unbounded; nothing is ever dropped) short.
 ### 12.2 Planner + eval (`planner.go`, `eval.go`)
 
 Pure functions over `game.Playfield` copies. Enumeration simulates the executor's
-exact script — SRS `game.Rotate` (kicks included) at the current position, one-column
+exact script — the SRS turn, kicks included, at the current position, one-column
 `CanPlace`-gated slides, `HardDropDestination` — so every returned `Placement` is
 reachable; orientations with duplicate cell shapes (O ×4, I/S/Z pairs) are pruned.
 `simulateLock` stamps the destination as locked stack and clears `Row.IsFull` rows
@@ -3807,10 +3771,9 @@ maxAgents, nextCount, inviteOnly)` clamps to 0..MaxNextCount and writes both
 records; unlike `MaxAgents` (join policy, listing-only) this is gameplay and
 lives in meta.
 
-**Engine:** captures `meta.NextCount` at `Start` (`e.nextCount`); accessors
-`NextCount() int` and `NextPieces() []game.PieceType` — the latter a pure read
-of the seekable sequence (`seq.Piece(pieceIdx+1+i)`, i < NextCount), empty for
-no-preview games. No queue state exists anywhere; the preview advances the
+**Engine:** captures `meta.NextCount` at `Start` (`e.nextCount`); the accessor
+`NextPieces() []game.PieceType` is a pure read of the seekable sequence
+(`seq.Piece(pieceIdx+1+i)`, i < NextCount), empty for no-preview games. No queue state exists anywhere; the preview advances the
 moment a lock-in bumps `pieceIdx`. Coop/teams correctness is by construction:
 each seat runs its own `pieceIdx` over the shared sequence, so "next" is
 per-seat.
@@ -3904,7 +3867,7 @@ third-party agents live by. **`agents/golang-mk1`** replaces it: an independent 
 module (own `go.mod`; depending only on `nats.go` + the orbit `natscontext` helper,
 nothing from `internal/`) that
 implements the whole protocol from `jetris-agent-guide.md` — lobby KV CAS flows,
-presence, invitations, a bit-exact PCG + 7-bag RNG port, its own engine, atomic CAS
+presence, invitations, the game's PCG + 7-bag RNG, its own engine, atomic CAS
 cell batches, the garbage ledger, events, flashes, finish→archive→cleanup — with the
 `mk1` planner brain carried over (Dellacherie/El-Tetris evaluation, beam-pruned
 preview lookahead, the easy/medium/hard tunings and blunder model). It plays all
@@ -4010,7 +3973,7 @@ and pre-field metas read as off), mirrored as `GameListing.GuidelineGarbage`
 for the lobby row's `modern attacks` tag; `lobby.CreateGame` gains a
 `guidelineGarbage` bool (after `randomHoles`).
 
-**Rule (`internal/game/attack.go`):** `AttackRows(lines, guideline)` — `lines`
+**Rule (`internal/game/scoring.go`):** `AttackRows(lines, guideline)` — `lines`
 by default, else `{1: 0, 2: 1, 3: 2, ≥4: 4}`. **Engine:** captures the flag at
 `Start` (`e.guidelineGarbage`, accessor `GuidelineGarbage()`); `handleLockIn`
 bumps the victims' ledgers with `game.AttackRows(clearedLines, ...)`, and
@@ -4047,7 +4010,7 @@ the 7-bag, so a preset with any other bag is custom rules), mirrored as
 `GameListing.Bag` for the lobby row's `double bag` / `no bag` tag.
 
 **Randomizer (`internal/rng`):** `NewBag(seed, set, bag)` — the standard bag is
-`New` / `NewSet` bit for bit; the double bag shuffles the set doubled with
+`New` bit for bit; the double bag shuffles the set doubled with
 PCG(seed, bag) as ever; no bag seeds PCG(seed, index) and takes one uniform
 pick. **Engine:** captures the kind at `Start` (`e.bag`, accessor `Bag()`) and
 hands it to `rng.NewBag` in every mode, ration included; the offline engine

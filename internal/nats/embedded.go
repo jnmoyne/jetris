@@ -10,15 +10,11 @@ import (
 	natsserver "github.com/nats-io/nats-server/v2/server"
 )
 
-// StartEmbeddedServer runs a JetStream-enabled nats-server inside this
-// process, listening on every interface at the given port — and, when wsPort
-// is not 0, for WebSocket clients (the browser build) at wsPort, plain
-// (no TLS: a LAN party has no certificates) — and storing stream data under
-// storeDir. The returned server is ready for connections; stop it with
-// Shutdown(). Backs the login screen's "LAN party mode (embedded NATS server)"
-// option (ports from the picker, defaults config.DefaultEmbeddedPort and
-// config.DefaultEmbeddedWSPort; storage config.EmbeddedStoreDir). A port of -1
-// asks for a free one (the tests).
+// StartEmbeddedServer runs a JetStream nats-server in this process, storing
+// under storeDir and listening on every interface at port and, unless wsPort
+// is 0, for the browser build's WebSockets at wsPort (no TLS: a LAN party has
+// no certificates). It returns once the server accepts connections. Port -1
+// is a free one.
 func StartEmbeddedServer(storeDir string, port, wsPort int) (*natsserver.Server, error) {
 	opts := &natsserver.Options{
 		Host:      "0.0.0.0",
@@ -44,10 +40,9 @@ func StartEmbeddedServer(storeDir string, port, wsPort int) (*natsserver.Server,
 	return s, nil
 }
 
-// LanIP returns the machine's primary IPv4 address on the local network — the
-// address other players should dial to reach an embedded server. The UDP dial
-// sends nothing; it only resolves which local address routes outward. Falls
-// back to scanning the interfaces, then to the loopback address.
+// LanIP returns the machine's IPv4 address on the local network, for other
+// players to dial: the one that routes outward (the UDP dial sends nothing),
+// else the first of the interfaces', else loopback.
 func LanIP() string {
 	if conn, err := net.Dial("udp4", "192.0.2.1:9"); err == nil {
 		ip, _ := conn.LocalAddr().(*net.UDPAddr)

@@ -15,10 +15,6 @@ import (
 	"jetris/internal/testutil"
 )
 
-// TestPublishMoveAtomicallyAsync: an async batch commits as one atomic batch
-// — consecutive sequences, the batch headers on every message, the commit
-// ack's sequence the last message's — and a lost expectation rejects it whole,
-// classified like the sync publish's.
 func TestPublishMoveAtomicallyAsync(t *testing.T) {
 	url, _ := testutil.StartServer(t)
 	nc, err := natsclient.Connect(url)
@@ -32,7 +28,7 @@ func TestPublishMoveAtomicallyAsync(t *testing.T) {
 	}
 	ctx := context.Background()
 	gameID := "async-batch-game"
-	if err := EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 	subj := func(col int) string { return config.CoopCellSubject(gameID, 5, col) }
@@ -72,10 +68,9 @@ func TestPublishMoveAtomicallyAsync(t *testing.T) {
 		}
 	}
 
-	// A stale expectation on one cell rejects the whole batch: nothing stored.
 	stale := []CellUpdate{
 		{Subject: subj(3), Payload: []byte("d")},
-		{Subject: subj(0), Payload: []byte("x"), ExpectLastSeq: seq + 10}, // not col 0's sequence
+		{Subject: subj(0), Payload: []byte("x"), ExpectLastSeq: seq + 10},
 	}
 	fut, err = PublishMoveAtomicallyAsync(js, stale)
 	if err != nil {
@@ -88,7 +83,6 @@ func TestPublishMoveAtomicallyAsync(t *testing.T) {
 		t.Fatal("a rejected batch stored a message")
 	}
 
-	// ExpectNone on an already-written cell: no expectation, it commits.
 	free := []CellUpdate{
 		{Subject: subj(0), Payload: []byte("y"), Expect: ExpectNone},
 		{Subject: subj(1), Payload: []byte("z"), ExpectLastSeq: seq - 1},

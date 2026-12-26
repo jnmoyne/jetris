@@ -1,10 +1,7 @@
 package nativeui
 
-// A join link (web/join.html, the QR codes of scripts/gen-qr.go) and the
-// desktop's --name both arrive as config.Config.PlayerName: the login screen
-// has nothing left to ask, so it plays its own Play button and the player
-// lands in the lobby. These pin that it happens, that it happens once, and
-// that everything it can get wrong is still shown on the screen it skipped.
+// A connection that brings a player name (a join link, --name) presses Play
+// itself: once, and with every error still shown on the login screen.
 
 import (
 	"context"
@@ -16,9 +13,8 @@ import (
 	"jetris/internal/testutil"
 )
 
-// linkApp is an App built the way main.go builds it — the combined login
-// screen, seeded from a link — with a live context and no favorites (the
-// defaults would probe the real Jetris servers from a unit test).
+// linkApp is an App built the way main.go builds it, but without favorites,
+// which would probe the real Jetris servers.
 func linkApp(t *testing.T, cfg config.Config) *App {
 	t.Helper()
 	a := NewWithPicker(cfg, nil, "", nil)
@@ -32,9 +28,8 @@ func linkApp(t *testing.T, cfg config.Config) *App {
 	return a
 }
 
-// The whole flow: a link naming a server and a player reaches the lobby off
-// one frame of the login screen, and the name the link gave the server heads
-// the lobby's connection line.
+// A link naming a server and a player reaches the lobby from one login frame,
+// under the server name the link gave.
 func TestAutoLoginFromLink(t *testing.T) {
 	url, _ := testutil.StartServer(t)
 	a := linkApp(t, config.Config{NATSURL: url, ServerLabel: "LAN party", PlayerName: "alice"})
@@ -59,8 +54,6 @@ func TestAutoLoginFromLink(t *testing.T) {
 	}
 }
 
-// Without a name from the link nothing is submitted: the screen waits, as it
-// always has.
 func TestNoAutoLoginWithoutAName(t *testing.T) {
 	url, _ := testutil.StartServer(t)
 	a := linkApp(t, config.Config{NATSURL: url, ServerLabel: "LAN party"})
@@ -74,8 +67,7 @@ func TestNoAutoLoginWithoutAName(t *testing.T) {
 	}
 }
 
-// One shot. Quitting the lobby comes back to the login screen, and the frames
-// drawn there must not rejoin behind the player's back — leaving is leaving.
+// Quitting the lobby returns to the login screen, whose frames must not rejoin.
 func TestAutoLoginIsOneShot(t *testing.T) {
 	url, _ := testutil.StartServer(t)
 	a := linkApp(t, config.Config{NATSURL: url, PlayerName: "alice"})
@@ -105,8 +97,7 @@ func TestAutoLoginIsOneShot(t *testing.T) {
 	}
 }
 
-// A name a link cannot use is refused by the screen it skipped, not swallowed:
-// the player sees why, with the name still there to fix.
+// A name the server cannot accept is reported, and stays in the field to fix.
 func TestAutoLoginSurfacesBadName(t *testing.T) {
 	url, _ := testutil.StartServer(t)
 	a := linkApp(t, config.Config{NATSURL: url, PlayerName: "bad name"})
@@ -119,9 +110,8 @@ func TestAutoLoginSurfacesBadName(t *testing.T) {
 	}
 }
 
-// A URL this build cannot dial is never selected (NewWithPicker), so the
-// auto-submit finds nothing selected — and must say which URL and why, rather
-// than sending the player to a list to work it out.
+// A URL this build cannot dial is never selected, so the auto-submit finds
+// nothing selected: the error must name the URL and the reason.
 func TestAutoLoginUndialableURLExplainsItself(t *testing.T) {
 	origDialable := dialable
 	dialable = func(url string) bool { return strings.HasPrefix(url, "ws") } // play the browser
@@ -137,9 +127,8 @@ func TestAutoLoginUndialableURLExplainsItself(t *testing.T) {
 	}
 }
 
-// The browser row for a link's server: named by the link when it named one
-// (and named rows are the ones whose label heads the lobby), by where it came
-// from otherwise.
+// A link's server row is labelled with the name the link gave, or with where it
+// came from.
 func TestLinkNamedServerRow(t *testing.T) {
 	const url = "wss://lan.example:443"
 	for _, tc := range []struct {
@@ -159,8 +148,7 @@ func TestLinkNamedServerRow(t *testing.T) {
 			t.Errorf("label %q: row = %q (named %v, detail %q), want %q (named %v, detail %q)",
 				tc.label, e.label, e.named, e.detail, tc.wantLabel, tc.wantNamed, url)
 		}
-		// And the SELECTED line under the browser, which is what tells the
-		// player what Play will dial, says the same.
+		// The SELECTED line says the same.
 		wantCaption := [2]string{url, "from --server"}
 		if tc.wantNamed {
 			wantCaption = [2]string{tc.label, url}
@@ -170,8 +158,7 @@ func TestLinkNamedServerRow(t *testing.T) {
 		}
 	}
 
-	// A favorite is named too: that is what has always put its label in the
-	// lobby header.
+	// A favorite is named too.
 	a := NewWithPicker(config.Config{}, nil, "", []prefs.Favorite{{Label: "home lab", URL: url}})
 	if e, ok := a.connEntry(urlKey(url)); !ok || !e.named || e.label != "home lab" {
 		t.Errorf("favorite row = %+v (found %v), want a named 'home lab' row", e, ok)

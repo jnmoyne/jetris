@@ -5,9 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Jetris: a real-time multiplayer, modern-rules cooperative/competitive block-stacking game — and a peer-to-peer blackboard system built with nothing but NATS.io JetStream. Play it in your browser.">
   <title>Jetris — play in your browser</title>
-  <!-- The tab icon and the home-screen / bookmark icon iOS asks for (a
-       bevelled J tetromino, scripts/gen-icons.go); without them Safari
-       requests /favicon.ico and /apple-touch-icon*.png on every load. -->
+  <!-- scripts/gen-icons.go -->
   <link rel="icon" href="favicon.ico?v=__JETRIS_VERSION__">
   <link rel="apple-touch-icon" href="apple-touch-icon.png?v=__JETRIS_VERSION__">
   <style>
@@ -21,10 +19,8 @@
 
     /* Landing page */
     #landing { max-width: 880px; margin: 0 auto; padding: 48px 24px 64px; text-align: center; }
-    /* A page opened straight at the game (a join link, or #play) never shows
-       the landing page at all: play() hides it, but only once the script at
-       the foot of the body has run, and on a phone coming off the join form
-       that is long enough to see it flash past. */
+    /* Opened straight at the game, the page must not flash the landing page
+       before play() hides it. */
     html.direct #landing { display: none; }
     h1 { margin: 0 0 12px; font: 700 56px/1 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .1em;
          color: var(--accent); text-shadow: 0 0 28px rgba(143, 255, 221, .35); }
@@ -41,14 +37,11 @@
     .meta { margin-top: 32px; color: var(--muted); font-size: 14px; }
     .meta span + span::before { content: " · "; color: #3a4a47; }
 
-    /* The game: Gio renders into #giowindow, full viewport. On a touch
-       screen the browser must keep its hands off the canvas: no scrolling,
-       rubber-banding, pinch/double-tap zoom, text selection or long-press
-       callout — each of those takes the finger's touches away from the game
-       until the gesture settles (Gio preventDefaults the touch events, but
-       touch-action is what iOS honours regardless of listener passivity). */
+    /* The game: Gio renders into #giowindow. Every gesture of the browser's
+       own (scroll, zoom, selection, callout) would take touches away from it,
+       and iOS heeds touch-action more than preventDefault. */
     html, body { overscroll-behavior: none; }
-    html { touch-action: manipulation; } /* pan and pinch only: no double-tap zoom anywhere on the page */
+    html { touch-action: manipulation; } /* no double-tap zoom */
     body.playing { position: fixed; width: 100%; height: 100%; }
     #giowindow { position: fixed; inset: 0; display: none;
                  touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
@@ -68,8 +61,7 @@
     #status { max-width: 80vw; text-align: center; }
   </style>
   <script>
-    // Set before the body is parsed, so the rule above applies to the first
-    // paint. The condition is the one play() uses at the foot of this file.
+    // Here, before the body is parsed, for the first paint.
     if (location.hash === "#play" || new URLSearchParams(location.search).has("server")) {
       document.documentElement.classList.add("direct");
     }
@@ -90,11 +82,9 @@
   <script src="wasm_exec.js?v=__JETRIS_VERSION__"></script>
   <script>
     (() => {
-      // Both placeholders are stamped by scripts/build-wasm.sh. The version
-      // cache-busts wasm_exec.js and jetris.wasm (they must come from the same
-      // build); the size drives the progress bar, as the server may gzip the
-      // module on the wire, which makes Content-Length the compressed size
-      // while the stream below sees decompressed bytes.
+      // Stamped by scripts/build-wasm.sh. The version keeps the cache from
+      // mixing two builds; the size is for the progress bar, as Content-Length
+      // may be the gzipped one.
       const VERSION = "__JETRIS_VERSION__";
       const WASM_SIZE = Number("__JETRIS_WASM_SIZE__") || 0;
 
@@ -107,10 +97,8 @@
       const mb = (n) => (n / 1048576).toFixed(1);
       let started = false;
 
-      // progressResponse counts the module's bytes as they stream past and
-      // hands WebAssembly a fresh Response (typed application/wasm, which
-      // instantiateStreaming insists on), so compilation still overlaps the
-      // download.
+      // Shows the progress of a response as WebAssembly streams it. The type
+      // is one that instantiateStreaming insists on.
       function progressResponse(resp) {
         const encoded = resp.headers.get("content-encoding");
         const total = WASM_SIZE || (encoded ? 0 : Number(resp.headers.get("content-length")) || 0);
@@ -135,8 +123,7 @@
         return new Response(stream, { headers: { "Content-Type": "application/wasm" } });
       }
 
-      // Gio creates its canvas inside #giowindow once the module runs; give it
-      // keyboard focus so the first key press moves a piece rather than the page.
+      // Gives the keyboard to Gio's canvas as soon as there is one.
       function focusCanvas() {
         let tries = 0;
         (function attempt() {
@@ -154,47 +141,22 @@
         console.error(err);
       }
 
-      // Touch diagnostic (?touchdebug=1): a badge that counts the raw DOM
-      // touch events the game's element receives (start/move/end/cancel)
-      // beside what the game itself reports (window.jetrisTouch, set every
-      // frame by the wasm build: touch presses that reached the game screen,
-      // frames laid out, moves queued), plus the page's zoom, selection and
-      // focused element — so a stall can be placed: touches not reaching the
-      // page (the browser took the gesture), not reaching the game, or
-      // reaching it and going nowhere.
       const params = new URLSearchParams(location.search);
 
-      // WebKit workaround — iPad, Safari and Chrome alike (both are WebKit
-      // there). Gio's touch handlers call canvas.getBoundingClientRect() on
-      // every touch event: a synchronous layout in the middle of the
-      // gesture. After a fast flick — a 30-50 ms touch, the hard-drop
-      // gesture — that left WebKit delivering NO touch events to the page
-      // for several seconds, until the finger had stayed off the glass.
-      // Found by bisection on the game itself (Aug 2026): the same flicks
-      // with the call answered from a cache played fine, a plain page
-      // without the call never showed it, and deferring or swallowing Gio's
-      // handlers, the frame requests, the viewport, the drop's processing,
-      // the link and the engine were all cleared one by one. So while one of
-      // the canvas's touch handlers runs, getBoundingClientRect() answers
-      // from a cache, kept warm OUTSIDE the handlers: filled by any call
-      // made outside one (Gio's resize does one), refreshed on the next
-      // frame after a resize or an orientation change. The canvas fills the
-      // viewport, so the cached rectangle is exact. ?nocacherect=1 turns the
-      // cache off (the A/B that found it); ?touchdebug=1 shows the handler
-      // timings beside it.
+      // Two workarounds for WebKit on the iPad (Safari and Chrome), which
+      // after a fast flick, a hard drop, can stop sending touch events for
+      // seconds:
+      //   - Gio's touch handlers call getBoundingClientRect() on the canvas,
+      //     forcing a layout in the middle of the gesture. While one runs, the
+      //     answer comes from a cache filled outside of them, exact as the
+      //     canvas fills the viewport. ?nocacherect=1 turns it off.
+      //   - Frames requested less than delayFrame ms after a touch starts wait
+      //     until then, so that a flick (30-50 ms) is over before 15-40 ms of
+      //     WebGL gets in its way. ?delayframe=N changes it, 0 turns it off.
+      // ?nocursor=1, a diagnostic, drops cursor changes in touch handlers.
       const touchHandler = { inTouch: false, last: 0, max: 0, n: 0, cacheRect: !params.has("nocacherect"),
-        // Frames requested within delayFrame ms of a touch's start run
-        // after those ms instead: a fast flick's whole sequence (30-50 ms)
-        // then completes before Gio's frame — 15-40 ms of WebGL on an iPad,
-        // requested on every touch event — can land between its events and
-        // hold up their dispatch. With the cached rectangle above this took
-        // the remaining blackouts from seconds to under a second; taps and
-        // drags only see their first frame 60 ms later. ?delayframe=N
-        // changes it, 0 turns it off. ?nocursor=1: no cursor style writes
-        // on the canvas while a touch handler runs (a diagnostic).
         delayFrame: params.has("delayframe") ? Number(params.get("delayframe")) : 60, lastTouchStartAt: 0,
         noCursor: params.has("nocursor") };
-      window.jetrisTouchHandler = touchHandler;
       {
         const origRect = Element.prototype.getBoundingClientRect;
         let cached = null;
@@ -213,21 +175,11 @@
           return cached;
         };
       }
-      // Every touch listener on an element (Gio's, on its canvas) is wrapped
-      // to mark the handler's span for the cache above — and timed, for the
-      // badge. Mouse and wheel listeners are wrapped for the frame hold
-      // below only.
-      //
-      // Frame hold. The game marks each frame's span (window.jetrisInFrame,
-      // nativeui/view_js.go). A frame can park mid-way on an engine lock held
-      // across a NATS round trip — the engine spawning the next piece after
-      // a lock does that — and a parked wasm frame hands the event loop back
-      // to the browser: an input event delivered then lands in Gio's router
-      // after the frame's handlers have drained, and Gio discards it at the
-      // frame's end. So an event arriving while a frame is in progress is
-      // answered at once (preventDefault) but handed to Gio only once the
-      // frame has ended, in order — the touch made right after a hard drop
-      // is no longer lost in the spawn's round trip.
+      // The game marks its frames (window.jetrisInFrame, nativeui/view_js.go).
+      // One can wait on an engine lock for a NATS round trip, during which the
+      // browser delivers events, and Gio discards at its end those that come
+      // after it read its input. So events that arrive during a frame are kept
+      // for Gio until it is over.
       const inFrameQueue = [];
       let inFrameFlushPending = false;
       const flushInFrameQueue = () => {
@@ -236,48 +188,34 @@
         const batch = inFrameQueue.splice(0);
         for (const [fn, self, e] of batch) fn.call(self, e);
       };
-      const heldInFrame = { n: 0 };
-      window.jetrisHeldInFrame = heldInFrame;
+      let heldInFrame = 0;
       const origAddEventListener = EventTarget.prototype.addEventListener;
       EventTarget.prototype.addEventListener = function (type, fn, opts) {
-        if (this !== window && typeof fn === "function" && /^(mouse(down|move|up)|wheel)$/.test(type)) {
-          const wrapped = function (e) {
-            if (window.jetrisInFrame) {
-              if (e.cancelable) e.preventDefault();
-              inFrameQueue.push([fn, this, e]); heldInFrame.n++;
-              if (!inFrameFlushPending) { inFrameFlushPending = true; setTimeout(flushInFrameQueue, 0); }
-              return;
-            }
-            return fn.call(this, e);
-          };
-          return origAddEventListener.call(this, type, wrapped, opts);
+        const input = /^(mouse(down|move|up)|wheel|touch(start|move|end|cancel))$/.test(type);
+        if (this === window || typeof fn !== "function" || !input) {
+          return origAddEventListener.call(this, type, fn, opts);
         }
-        if (this !== window && typeof fn === "function" && /^touch(start|move|end|cancel)$/.test(type)) {
-          const wrapped = function (e) {
-            if (window.jetrisInFrame) {
-              if (e.cancelable) e.preventDefault();
-              inFrameQueue.push([fn, this, e]); heldInFrame.n++;
-              if (!inFrameFlushPending) { inFrameFlushPending = true; setTimeout(flushInFrameQueue, 0); }
-              return;
-            }
-            const t = performance.now();
-            if (type === "touchstart") touchHandler.lastTouchStartAt = t;
-            touchHandler.inTouch = true;
-            try { return fn.call(this, e); } finally {
-              touchHandler.inTouch = false;
-              const d = performance.now() - t;
-              touchHandler.last = d; touchHandler.n++;
-              if (d > touchHandler.max) touchHandler.max = d;
-            }
-          };
-          return origAddEventListener.call(this, type, wrapped, opts);
-        }
-        return origAddEventListener.call(this, type, fn, opts);
+        const wrapped = function (e) {
+          if (window.jetrisInFrame) {
+            if (e.cancelable) e.preventDefault();
+            inFrameQueue.push([fn, this, e]); heldInFrame++;
+            if (!inFrameFlushPending) { inFrameFlushPending = true; setTimeout(flushInFrameQueue, 0); }
+            return;
+          }
+          if (!type.startsWith("touch")) return fn.call(this, e);
+          const t = performance.now();
+          if (type === "touchstart") touchHandler.lastTouchStartAt = t;
+          touchHandler.inTouch = true;
+          try { return fn.call(this, e); } finally {
+            touchHandler.inTouch = false;
+            const d = performance.now() - t;
+            touchHandler.last = d; touchHandler.n++;
+            touchHandler.max = Math.max(touchHandler.max, d);
+          }
+        };
+        return origAddEventListener.call(this, type, wrapped, opts);
       };
-      // Gio's frames run inside requestAnimationFrame callbacks (the whole
-      // frame: layout, WebGL rendering); timed for the badge.
-      const raf = { last: 0, max: 0, n: 0, maxAt: 0 };
-      window.jetrisRAF = raf;
+      const raf = { last: 0, max: 0, n: 0, maxAt: 0 }; // timings, for the badge
       const origRAF = window.requestAnimationFrame.bind(window);
       const timedRAF = (cb) => origRAF((ts) => {
         const s = performance.now();
@@ -301,35 +239,29 @@
           });
         }
       }
+      // ?touchdebug=1 shows a badge with the events the page gets and what the
+      // game makes of them (window.jetrisTouch), to tell where touches get lost.
       if (params.has("touchdebug")) {
         window.jetrisTouchDebug = true;
-        // Counted at the window, capture phase: every event the page gets,
-        // whatever element it targets. WebKit sends a finger as both touch
-        // and pointer events; a pointercancel is its word for "a native
-        // gesture took this touch over", gesturestart for a second finger
-        // it reads as a pinch/rotate.
+        // WebKit sends a finger as both touch and pointer events; a
+        // pointercancel means that a gesture of its own took the touch, a
+        // gesturestart a pinch or a rotation.
+        const short = { touchstart: "ts", touchmove: "tm", touchend: "te", touchcancel: "TC",
+          pointerdown: "pd", pointermove: "pm", pointerup: "pu", pointercancel: "PC",
+          mousedown: "md", mouseup: "mu", click: "ck", gesturestart: "GS", gestureend: "ge", scroll: "SC", blur: "bl", focus: "fo" };
+        const kinds = Object.keys(short);
         const counts = {};
-        const kinds = ["touchstart", "touchmove", "touchend", "touchcancel",
-          "pointerdown", "pointermove", "pointerup", "pointercancel",
-          "mousedown", "mouseup", "click", "gesturestart", "gestureend", "scroll", "blur", "focus"];
         for (const k of kinds) counts[k] = 0;
         const t0 = performance.now();
         let lastTouch = 0, maxTouches = 0, lastPointerType = "-";
-        const trace = []; // the latest events, coalesced: "type×n@s"
-        // The visual viewport: a native pan or zoom that WebKit starts moves
-        // it even on a page that cannot scroll — the one trace such a
-        // gesture leaves on the page.
+        const trace = []; // the latest events, moves in a row counted as one
+        // The visual viewport moves with WebKit's own pans and zooms.
         const vv = window.visualViewport;
         const vvCounts = { scroll: 0, resize: 0 };
         if (vv) for (const k of Object.keys(vvCounts)) vv.addEventListener(k, () => { vvCounts[k]++; });
-        // Per-touch shape: how long each finger stayed on the glass and how
-        // fast it moved — a hard-drop flick is a 30-50 ms contact, and the
-        // blackouts follow those.
         const touchStarts = new Map();
         let brief = 0, vmax = 0, lastDur = 0, lastV = 0;
-        // Where the last touch began (CSS px), and silent gaps: after a brief
-        // touch (a flick), no touch for over 2.5 s while the player keeps
-        // swiping is the blackout; briefGapAt records when it last began.
+        // A gap is over 2.5 s without a touch after a brief one, a flick.
         let lastStartX = 0, lastStartY = 0, lastEndAt = 0, lastWasBrief = false, gaps = 0, gapFlagged = false;
         const shape = (k, ev) => {
           const t = ev.changedTouches && ev.changedTouches[0];
@@ -348,12 +280,12 @@
         const note = (k, ev) => {
           counts[k]++;
           const now = performance.now();
-          if (k.startsWith("touch")) shape(k, ev);
-          if (k !== "touchmove" && k !== "pointermove" && k !== "mousemove") console.log(`[touch] ${k} @${((now - t0) / 1000).toFixed(3)}s`);
           if (k.startsWith("touch")) {
+            shape(k, ev);
             lastTouch = now;
             if (ev.touches) maxTouches = Math.max(maxTouches, ev.touches.length);
           }
+          if (k !== "touchmove" && k !== "pointermove") console.log(`[touch] ${k} @${((now - t0) / 1000).toFixed(3)}s`);
           if (k.startsWith("pointer") && ev.pointerType) lastPointerType = ev.pointerType;
           if (k === "touchmove" || k === "pointermove") {
             const last = trace[trace.length - 1];
@@ -367,9 +299,6 @@
         badge.style.cssText = "position:fixed;left:8px;bottom:8px;z-index:9999;padding:6px 8px;background:rgba(0,0,0,.75);" +
           "color:#8fd;font:12px/1.4 ui-monospace,Menlo,monospace;pointer-events:none;white-space:pre";
         document.body.appendChild(badge);
-        const short = { touchstart: "ts", touchmove: "tm", touchend: "te", touchcancel: "TC",
-          pointerdown: "pd", pointermove: "pm", pointerup: "pu", pointercancel: "PC",
-          mousedown: "md", mouseup: "mu", click: "ck", gesturestart: "GS", gestureend: "ge", scroll: "SC", blur: "bl", focus: "fo" };
         setInterval(() => {
           const g = window.jetrisTouch || {};
           const sel = document.getSelection();
@@ -380,10 +309,10 @@
             `TOUCH start ${c.touchstart}  move ${c.touchmove}  end ${c.touchend}  cancel ${c.touchcancel}  fingers≤${maxTouches}  idle ${lastTouch ? ((now - lastTouch) / 1000).toFixed(1) : "-"}s  last ${lastDur.toFixed(0)}ms ${lastV.toFixed(1)}px/ms  brief ${brief}  vmax ${vmax.toFixed(1)}  at ${lastStartX.toFixed(0)},${lastStartY.toFixed(0)}  GAPS-after-flick ${gaps}${gapFlagged ? " NOW" : ""}\n` +
             `PTR   down ${c.pointerdown}  move ${c.pointermove}  up ${c.pointerup}  CANCEL ${c.pointercancel}  type ${lastPointerType}  mouse ${c.mousedown}/${c.mouseup}/${c.click}  gesture ${c.gesturestart}/${c.gestureend}  scroll ${c.scroll}\n` +
             `GAME  presses ${g.presses ?? "-"}  frames ${g.frames ?? "-"}  queued ${g.queued ?? "-"}  spawn gap last ${g.spawnGapLast ?? "-"}ms max ${g.spawnGapMax ?? "-"}ms  held ${g.held ?? "-"} (peak ${g.heldPeak ?? "-"})  CAS-drops ${g.casDrops ?? "-"}  watchdog ${g.watchdogSpawns ?? "-"}  zoom ${vv ? vv.scale.toFixed(2) : "?"}  sel ${sel ? sel.type : "?"}  focus ${document.activeElement ? document.activeElement.tagName : "-"}  hasFocus ${document.hasFocus()}  vis ${document.visibilityState}\n` +
-            `GIO   touch handler last ${touchHandler.last.toFixed(1)}ms  max ${touchHandler.max.toFixed(1)}ms  calls ${touchHandler.n}  rect cache ${touchHandler.cacheRect ? "on" : "OFF"}  delayframe ${touchHandler.delayFrame}ms  held-in-frame ${heldInFrame.n}  nocursor ${touchHandler.noCursor}\n` +
+            `GIO   touch handler last ${touchHandler.last.toFixed(1)}ms  max ${touchHandler.max.toFixed(1)}ms  calls ${touchHandler.n}  rect cache ${touchHandler.cacheRect ? "on" : "OFF"}  delayframe ${touchHandler.delayFrame}ms  held-in-frame ${heldInFrame}  nocursor ${touchHandler.noCursor}\n` +
             `RAF   frame last ${raf.last.toFixed(1)}ms  max ${raf.max.toFixed(1)}ms @${((raf.maxAt - t0) / 1000).toFixed(1)}s  frames ${raf.n}\n` +
             `VIEW  vv scroll ${vvCounts.scroll}  resize ${vvCounts.resize}  offset ${vv ? vv.offsetLeft.toFixed(0) + "," + vv.offsetTop.toFixed(0) : "?"}  page ${vv ? vv.pageLeft.toFixed(0) + "," + vv.pageTop.toFixed(0) : "?"}  size ${vv ? vv.width.toFixed(0) + "x" + vv.height.toFixed(0) : "?"}  scrollY ${window.scrollY}  inner ${innerWidth}x${innerHeight}\n` +
-            `LAST  ` + trace.map((e) => `${short[e.k] || e.k}${e.n > 1 ? "×" + e.n : ""}@${((e.at - t0) / 1000).toFixed(1)}`).join(" ");
+            `LAST  ` + trace.map((e) => `${short[e.k]}${e.n > 1 ? "×" + e.n : ""}@${((e.at - t0) / 1000).toFixed(1)}`).join(" ");
         }, 250);
       }
       async function play() {
@@ -392,16 +321,9 @@
         playBtn.blur();
         landing.hidden = true;
         document.body.classList.add("playing");
-        // From here on the page is a game surface, not a document: a
-        // viewport that forbids user scaling makes WebKit stand down its
-        // tap-zoom gesture recognizers altogether (two quick touches — a
-        // flick-drop followed at once by another — otherwise engage its
-        // double-tap machinery, which on iPad was seen to swallow every
-        // touch that followed until the finger stayed off the glass), and
-        // touch-action: none on the root leaves nothing for the browser to
-        // pan or zoom. The landing page keeps its zoomable viewport.
-        const viewport = document.querySelector('meta[name="viewport"]');
-        if (viewport) viewport.setAttribute("content", "width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no");
+        // No zoom from here on: two quick drops would look like a double tap
+        // to WebKit on the iPad, which then swallows the touches that follow.
+        document.querySelector('meta[name="viewport"]').content = "width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no";
         document.documentElement.style.touchAction = "none";
         try {
           const go = new Go();
@@ -423,19 +345,12 @@
         }
       }
 
-      // The wss://-only caveat applies to https pages (the GitHub Pages site);
-      // a self-hosted copy over plain http can dial ws:// too.
       if (location.protocol !== "https:") {
         document.getElementById("note-https").hidden = true;
         document.getElementById("note-http").hidden = false;
       }
       playBtn.addEventListener("click", play);
-      // Direct links skip the landing page: …/#play, or a preselected server
-      // (…/?server=wss://host:port, which the game reads from
-      // location.search, with &name= naming it and &player= giving the
-      // player's name — with that last one the game skips its login screen
-      // and joins the lobby outright, which is what join.html sends here).
-      if (location.hash === "#play" || new URLSearchParams(location.search).has("server")) play();
+      if (document.documentElement.classList.contains("direct")) play();
       window.addEventListener("hashchange", () => { if (location.hash === "#play") play(); });
     })();
   </script>

@@ -1,14 +1,10 @@
 package nativeui
 
-// The How to play tour (tutorial.go): every step finds the part it points
-// at on screen, the keys and the buttons move through it, the scrim keeps
-// every press off what is under it, and closing it puts the lobby back the
-// way it was.
-
 import (
 	"fmt"
 	"image"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,7 +12,6 @@ import (
 	"gioui.org/io/input"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
-	"gioui.org/io/semantic"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/unit"
@@ -24,8 +19,7 @@ import (
 	"jetris/internal/lobby"
 )
 
-// tutRig is a lobby through a real Gio router, with the tour's read of the
-// frame after each one, the way the window loop runs it (App.Run).
+// tutRig runs the lobby's frames through a real input router, as App.Run does.
 type tutRig struct {
 	a  *App
 	r  *input.Router
@@ -57,30 +51,24 @@ func (g *tutRig) frame() {
 	g.r.Frame(ops)
 }
 
-// frames runs n frames.
 func (g *tutRig) frames(n int) {
 	for range n {
 		g.frame()
 	}
 }
 
-// press queues a key press and runs the frames that deliver it.
 func (g *tutRig) press(name key.Name) {
 	g.r.Queue(key.Event{Name: name, State: key.Press})
 	g.frames(2)
 }
 
-// tap queues a click at a window position and runs the frames that
-// dispatch it.
 func (g *tutRig) tap(x, y float32) {
 	touch(g.r, pointer.Press, 1, x, y, 0)
 	touch(g.r, pointer.Release, 1, x, y, 60*time.Millisecond)
 	g.frames(2)
 }
 
-// settle runs frames until the step's target is in view — its scroll done
-// or given up — and at least enough for the frame-old rectangles to be the
-// step's own.
+// settle runs frames until the step's target is in view, or as far as it goes.
 func (g *tutRig) settle() {
 	g.frames(3)
 	for i := 0; i < 80 && !g.a.tut.scrollStuck; i++ {
@@ -98,11 +86,8 @@ func (g *tutRig) settle() {
 	}
 }
 
-// TestTutorialWalksEveryStep walks the whole tour with Next, at the default
-// window and at the smallest one: every step's parts are found on screen
-// (so every id the steps name is marked by a screen the step shows), a part
-// inside a scrolling column ends up in its viewport, the game steps stand
-// on the tour's engine and never a real one, and Finish closes the tour.
+// Every part every step names is on screen, scrolled into view, and Finish closes
+// the tour.
 func TestTutorialWalksEveryStep(t *testing.T) {
 	for _, sz := range []image.Point{{X: 1280, Y: 820}, {X: 760, Y: 720}} {
 		g := newTutRig(t, sz)
@@ -151,9 +136,7 @@ func TestTutorialWalksEveryStep(t *testing.T) {
 	}
 }
 
-// TestTutorialKeysAndRestore: the arrow keys move through the tour and Esc
-// closes it, and what the tour changed — the tab, the columns, the game
-// screen's switches, the wizard's choices — comes back as it was.
+// The keys move through the tour, and Esc puts back all that it changed.
 func TestTutorialKeysAndRestore(t *testing.T) {
 	g := newTutRig(t, image.Pt(1280, 820))
 	a := g.a
@@ -185,7 +168,6 @@ func TestTutorialKeysAndRestore(t *testing.T) {
 	if a.tut.step != 1 {
 		t.Fatalf("← before the first step moved to %d", a.tut.step)
 	}
-	// Deep into the game scene, then out with Esc.
 	for i := 0; i < 30; i++ {
 		g.press(key.NameRightArrow)
 	}
@@ -218,15 +200,12 @@ func TestTutorialKeysAndRestore(t *testing.T) {
 	}
 }
 
-// gtxFocused reports whether the tour's tag holds the rig router's focus,
-// read the way the layout reads it.
+// gtxFocused reports whether the tour has the keys.
 func gtxFocused(g *tutRig) bool {
 	return g.r.Source().Focused(&g.a.tut.tag)
 }
 
-// TestTutorialButtonAndScrim: the lobby's How to play button opens the
-// tour, and while it is up a press on the bar's menu button — under the
-// scrim — flips nothing; the tour's own Next does.
+// The button opens the tour, whose scrim takes a press on the bar under it.
 func TestTutorialButtonAndScrim(t *testing.T) {
 	const w, h = 1280, 820
 	g := newTutRig(t, image.Pt(w, h))
@@ -248,7 +227,7 @@ func TestTutorialButtonAndScrim(t *testing.T) {
 	if g.a.tut.step != 1 {
 		t.Errorf("a press on the scrim moved the tour to step %d", g.a.tut.step)
 	}
-	nr, ok := semanticButton(g.r, "Next")
+	nr, ok := buttonBounds(g.r, "Next")
 	if !ok {
 		t.Fatal("the tour's Next button is not on screen")
 	}
@@ -259,41 +238,8 @@ func TestTutorialButtonAndScrim(t *testing.T) {
 	}
 }
 
-// semanticButton is the window rectangle of the semantic button whose text
-// reads label. A material button's label is a child of the button's node
-// and reports the box the text was laid out in, not the button, so it is
-// the button node's bounds that are wanted.
-func semanticButton(r *input.Router, label string) (image.Rectangle, bool) {
-	var labelled func([]input.SemanticNode) bool
-	labelled = func(nodes []input.SemanticNode) bool {
-		for _, n := range nodes {
-			if n.Desc.Label == label || labelled(n.Children) {
-				return true
-			}
-		}
-		return false
-	}
-	var find func([]input.SemanticNode) (image.Rectangle, bool)
-	find = func(nodes []input.SemanticNode) (image.Rectangle, bool) {
-		for _, n := range nodes {
-			if n.Desc.Class == semantic.Button && labelled(n.Children) {
-				return n.Desc.Bounds, true
-			}
-			if b, ok := find(n.Children); ok {
-				return b, true
-			}
-		}
-		return image.Rectangle{}, false
-	}
-	return find(r.AppendSemantics(nil))
-}
-
-// TestTutorialSnapshots renders every step of the tour to a PNG, at the
-// default window and — the steps that scroll, and the modals — at the
-// smallest one, for inspection. Skipped unless FW_SNAPSHOT_DIR is set
-// (needs a GPU):
-//
-//	FW_SNAPSHOT_DIR=/tmp go test ./internal/nativeui/ -run TestTutorialSnapshots
+// Renders every step of the tour to a PNG. Needs a GPU; skipped unless
+// FW_SNAPSHOT_DIR is set.
 func TestTutorialSnapshots(t *testing.T) {
 	dir := os.Getenv("FW_SNAPSHOT_DIR")
 	if dir == "" {
@@ -321,9 +267,6 @@ func TestTutorialSnapshots(t *testing.T) {
 	}
 }
 
-// TestTutorialPlace pins where the callout goes: beside the lit parts where
-// it fits, never over any of them, always inside the window; along the
-// bottom where nothing beside fits; the middle with nothing lit.
 func TestTutorialPlace(t *testing.T) {
 	win := image.Rect(0, 0, 1280, 820)
 	size, gap := image.Pt(420, 220), 14
@@ -334,7 +277,7 @@ func TestTutorialPlace(t *testing.T) {
 		if !r.In(win) {
 			t.Errorf("%s: callout %v runs off the window", name, r)
 		}
-		if clean != !overlapsAny(r, holes) {
+		if clean == slices.ContainsFunc(holes, r.Overlaps) {
 			t.Errorf("%s: clean=%v but the callout %v overlaps %v", name, clean, r, holes)
 		}
 		return r
@@ -345,13 +288,11 @@ func TestTutorialPlace(t *testing.T) {
 	if r := check("bottom-right button", image.Rect(1230, 770, 1274, 814)); r.Max.X > 1230 && r.Max.Y > 770 {
 		t.Errorf("a bottom-right target got the callout over it: %v", r)
 	}
-	// A bar button top right and a strip along the bottom: the callout goes
-	// under the button, over neither.
+	// It goes under the button, over neither.
 	if r := check("button and strip", image.Rect(1230, 50, 1274, 94), image.Rect(0, 660, 1280, 820)); r.Overlaps(image.Rect(0, 660, 1280, 820)) {
 		t.Errorf("the callout covers the strip: %v", r)
 	}
-	// Two pad clusters flanking a board: the callout goes beside the pair,
-	// never between them over the board.
+	// Beside the pair, never between them over the board.
 	if r := check("pad clusters", image.Rect(540, 250, 660, 370), image.Rect(970, 250, 1060, 560)); r.Min.X > 540 && r.Max.X < 1060 && r.Max.Y > 250 && r.Min.Y < 560 {
 		t.Errorf("the callout sits between the pad's clusters: %v", r)
 	}

@@ -1,9 +1,5 @@
 package nativeui
 
-// The spectator's live ending: the outcome resolved from what a spectator's
-// engine knows, the provisional rank, the prize piece ladder, and the reveal
-// rendering on every spectated mode.
-
 import (
 	"image"
 	"testing"
@@ -30,8 +26,7 @@ func outOf(ids ...string) func(string) bool {
 
 func TestSpectatorVerdict(t *testing.T) {
 	trio := []lobby.PlayerSummary{{PlayerID: "alice", Name: "alice"}, {PlayerID: "bob", Name: "bob"}, {PlayerID: "carol", Name: "carol"}}
-	// Competitive: undecided with one of three out; decided once all but one
-	// are out (the survivor wins); everyone out at once is a draw.
+	// Competitive.
 	if d, _, _ := spectatorVerdict(config.ModeCompetitive, trio, outOf("bob"), false, 0); d {
 		t.Error("competitive: one of three out resolved as decided")
 	}
@@ -42,7 +37,7 @@ func TestSpectatorVerdict(t *testing.T) {
 	if d, w, _ := spectatorVerdict(config.ModeCompetitive, trio, outOf("alice", "bob", "carol"), false, 0); !d || len(w) != 0 {
 		t.Errorf("competitive: all out → decided %v winners %v, want a decided draw", d, w)
 	}
-	// Teams: decided once a team is fully out — the other team's members win.
+	// Teams.
 	teams := []lobby.PlayerSummary{{PlayerID: "alice", Team: 0}, {PlayerID: "bob", Team: 0}, {PlayerID: "carol", Team: 1}, {PlayerID: "dave", Team: 1}}
 	if d, _, _ := spectatorVerdict(config.ModeTeams, teams, outOf("alice", "carol"), false, 2); d {
 		t.Error("teams: one out per team resolved as decided")
@@ -54,8 +49,7 @@ func TestSpectatorVerdict(t *testing.T) {
 	if d, w, team := spectatorVerdict(config.ModeTeams, teams, outOf("alice", "bob", "carol", "dave"), false, 2); !d || team != -1 || len(w) != 0 {
 		t.Errorf("teams: both out → decided %v team %d winners %v, want a decided draw", d, team, w)
 	}
-	// Three teams: one team falling decides nothing — the survivors play on
-	// until only one is left standing.
+	// Three teams: one falling decides nothing.
 	trioTeams := []lobby.PlayerSummary{
 		{PlayerID: "alice", Team: 0}, {PlayerID: "bob", Team: 1}, {PlayerID: "carol", Team: 2},
 	}
@@ -69,7 +63,7 @@ func TestSpectatorVerdict(t *testing.T) {
 	if d, w, team := spectatorVerdict(config.ModeTeams, trioTeams, outOf("alice", "bob", "carol"), false, 3); !d || team != -1 || len(w) != 0 {
 		t.Errorf("three teams: all out → decided %v team %d winners %v, want a decided draw", d, team, w)
 	}
-	// Co-op: the shared game over decides, and the crew shares the board.
+	// Co-op.
 	if d, _, _ := spectatorVerdict(config.ModeCooperative, trio, outOf(), false, 0); d {
 		t.Error("co-op: resolved as decided before the game over")
 	}
@@ -106,11 +100,6 @@ func TestLiveVerdictAndBanner(t *testing.T) {
 	}
 }
 
-// A player's own screen resolves the outcome from the engine's verdict: the
-// competitive winner alone, the whole winning team (an early-eliminated
-// member included, once the win reaches them), the co-op crew at the shared
-// game over — and nothing on a beaten player's screen, or while a
-// topped-out teams player waits for their team.
 func TestPlayerVerdict(t *testing.T) {
 	trio := []lobby.PlayerSummary{{PlayerID: "alice", Name: "alice"}, {PlayerID: "bob", Name: "bob"}, {PlayerID: "carol", Name: "carol"}}
 	if d, w, team := playerVerdict(config.ModeCompetitive, gameView{players: trio, gameOver: true, won: true}, "alice", 0); !d || !w["alice"] || len(w) != 1 || team != -1 {
@@ -140,8 +129,6 @@ func TestPlayerVerdict(t *testing.T) {
 	}
 }
 
-// The provisional record ranks like the archive's will: the same headline
-// score, bucket (agent seats) and winners.
 func TestLiveRecordRanksLikeTheArchive(t *testing.T) {
 	now := time.Now()
 	roster := []lobby.PlayerSummary{{PlayerID: "alice", Name: "alice", Agent: true}, {PlayerID: "bob", Name: "bob", Team: 1}}
@@ -165,7 +152,7 @@ func TestLiveRecordRanksLikeTheArchive(t *testing.T) {
 	if rec.HeadlineScore() != 5200 || rec.TotalScore != 5200 {
 		t.Errorf("co-op provisional record = %+v, want the shared total", rec)
 	}
-	// The record ranks in its own bucket only, like the archive record will.
+	// It ranks in its own bucket only.
 	others := []config.ArchiveRecord{
 		{GameID: "h1", Mode: config.ModeCompetitive, Players: []config.PlayerResult{{PlayerID: "x", Score: 9000}}},              // all-human: another bucket
 		{GameID: "a1", Mode: config.ModeCompetitive, Players: []config.PlayerResult{{PlayerID: "x", Score: 5000, Agent: true}}}, // beats it
@@ -177,7 +164,6 @@ func TestLiveRecordRanksLikeTheArchive(t *testing.T) {
 	}
 }
 
-// The prize piece follows the internet's worst-to-best ladder down the ranks.
 func TestPrizePieceLadder(t *testing.T) {
 	want := map[int]game.PieceType{1: game.PieceI, 2: game.PieceT, 3: game.PieceL, 4: game.PieceJ, 6: game.PieceJ,
 		7: game.PieceO, 10: game.PieceO, 11: game.PieceS, 20: game.PieceS, 21: game.PieceZ, 99: game.PieceZ}
@@ -191,11 +177,8 @@ func TestPrizePieceLadder(t *testing.T) {
 	}
 }
 
-// A spectated co-op game: nothing until the shared game over; then the
-// decision is stamped once (the show's clock holds across frames), the crew
-// wins, and — with no lobby to rank against — the game stands alone. A
-// co-op player's own screen resolves the crew's game over the same way. The
-// finished screens render.
+// A co-op game is decided at its game over, on a spectator's screen and a
+// player's, and the show's clock keeps the time of the first frame to see it.
 func TestResolveOutcomeStampsTheDecision(t *testing.T) {
 	a := newTestApp()
 	eng := engine.New(nil, "g1", "spec", "", config.ModeCooperative, engine.ModeSpectator, 0, 0, 0)
@@ -236,11 +219,8 @@ func TestResolveOutcomeStampsTheDecision(t *testing.T) {
 	}
 }
 
-// A winning player's own screen: the engine's win (competitive, and teams —
-// for a member topped out earlier too) resolves the outcome, stamped on the
-// frame it first showed, with the fireworks up the board wears the crown on
-// top of them (crownBoardOnTop), and every frame of the show renders; a
-// beaten player's screen resolves nothing.
+// A winner's screen, a teammate's who topped out earlier included, resolves the
+// outcome and renders the show over the fireworks; a beaten player's does not.
 func TestWinningPlayerScreenWearsTheCrown(t *testing.T) {
 	t0 := time.Now()
 	cases := []struct {
@@ -269,7 +249,7 @@ func TestWinningPlayerScreenWearsTheCrown(t *testing.T) {
 		}
 		renderAt(t, a, t0)
 		a.mu.Lock()
-		a.won, a.fireworks = true, newFireworksShow(t0) // the win lands (teams: re-emitted to the topped-out member)
+		a.won, a.fireworks = true, newFireworksShow(t0)
 		a.mu.Unlock()
 		oc := a.resolveOutcome(eng, a.snapshotGame(t0), tc.gmode, t0)
 		if !oc.decided || !oc.at.Equal(t0) || oc.banner != tc.banner || oc.rank != 1 || oc.of != 1 || len(oc.winners) != len(tc.wins) {
@@ -284,7 +264,7 @@ func TestWinningPlayerScreenWearsTheCrown(t *testing.T) {
 			t.Errorf("%s: winning team %d, want %d", tc.name, oc.winTeam, tc.team)
 		}
 		for _, at := range []time.Duration{0, 200 * time.Millisecond, 3 * time.Second, time.Minute} {
-			renderAt(t, a, t0.Add(at)) // the crown over the fireworks, every phase of the show
+			renderAt(t, a, t0.Add(at))
 		}
 		if later := a.resolveOutcome(eng, a.snapshotGame(t0.Add(time.Minute)), tc.gmode, t0.Add(time.Minute)); !later.at.Equal(t0) {
 			t.Errorf("%s: the show's clock moved: %v, want %v", tc.name, later.at, t0)
@@ -292,9 +272,8 @@ func TestWinningPlayerScreenWearsTheCrown(t *testing.T) {
 	}
 }
 
-// The competitive and teams reveals render — the boards strip, the legend
-// and the result box — from a decided outcome (the strip's boards read
-// "Loading…" without a stream, which still runs the label and result paths).
+// The boards read "Loading…" without a stream, but the labels and the result box
+// are laid out.
 func TestSpectatorRevealRenders(t *testing.T) {
 	roster := []lobby.PlayerSummary{{PlayerID: "alice", Name: "alice", Team: 0}, {PlayerID: "bob", Name: "bob", Team: 1, Agent: true}}
 	now := time.Now()
@@ -323,9 +302,6 @@ func TestSpectatorRevealRenders(t *testing.T) {
 	}
 }
 
-// teamScoreLine writes every team's live score and level on one line, the
-// reader's own team leading and the rest in index order — and answers 0 for a
-// team whose totals have not arrived yet rather than running off the end.
 func TestTeamScoreLine(t *testing.T) {
 	view := gameView{teamScores: []int{10, 20, 30}, teamLevels: []int{1, 2, 3}}
 	for _, tc := range []struct {
@@ -340,17 +316,14 @@ func TestTeamScoreLine(t *testing.T) {
 			t.Errorf("teamScoreLine(first=%d) = %q, want %q", tc.first, got, tc.want)
 		}
 	}
-	// Before the first stats update the slices are empty: no line, no panic.
+	// Before the first stats update.
 	if got := teamScoreLine(gameView{}, 0); got != "" {
 		t.Errorf("teamScoreLine with no totals = %q, want empty", got)
 	}
 }
 
-// The engine's own verdict (engine.Winners — a board scored per seat, a
-// line goal, an emptied roster) settles the reveal: on a spectator's screen
-// outright, on a player's only once they have won (a beaten player's screen
-// still reveals nothing), and the verdict names the winners like a
-// competitive game's.
+// The engine's own verdict (engine.Winners) settles the reveal on a spectator's
+// screen, and on a player's only if they won.
 func TestVerdictFromEngineWinners(t *testing.T) {
 	a := newTestApp()
 	now := time.Now()
@@ -370,7 +343,6 @@ func TestVerdictFromEngineWinners(t *testing.T) {
 		t.Errorf("verdict %q banner %q, want BOB WINS! / WINNER", oc.verdict, oc.banner)
 	}
 
-	// A beaten player's screen: nothing; a winner's: the same verdict.
 	a = newTestApp()
 	alice := engine.New(nil, "g1", "alice", "", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
 	alice.SetIndividualScoringForTest(true)
@@ -385,8 +357,8 @@ func TestVerdictFromEngineWinners(t *testing.T) {
 		t.Fatalf("the winner's screen revealed %+v", oc)
 	}
 
-	// The provisional record of a board scored per seat carries the scoring
-	// and no shared total, so it ranks in its own bucket.
+	// Scored per seat, the provisional record has no shared total and ranks in
+	// a bucket of its own.
 	rec := liveRecord(bob, gameView{players: roster, score: 900}, liveOutcome{decided: true, winTeam: -1, winners: map[string]bool{"bob": true}, scores: map[string]int{"bob": 900, "alice": 400}}, config.ModeCooperative, now)
 	if rec.Scoring != config.ScoringIndividual || rec.TotalScore != 0 || rec.HeadlineScore() != 900 {
 		t.Errorf("individual provisional record = %+v", rec)
@@ -396,8 +368,7 @@ func TestVerdictFromEngineWinners(t *testing.T) {
 	}
 }
 
-// The legend ranks a board scored per seat best first, the swatch colour
-// still keyed by the seat.
+// The legend ranks a board scored per seat, but the colors stay by seat.
 func TestLegendOrderBySeatScore(t *testing.T) {
 	roster := []lobby.PlayerSummary{{PlayerID: "a", Name: "a"}, {PlayerID: "b", Name: "b"}, {PlayerID: "c", Name: "c"}}
 	rows := legendOrder(roster, nil)
@@ -413,7 +384,6 @@ func TestLegendOrderBySeatScore(t *testing.T) {
 	if got := rankingLine(roster, map[string]int{"a": 50, "b": 30, "c": 30}); got != "a 50 · b 30 · c 30" {
 		t.Errorf("rankingLine = %q", got)
 	}
-	// Scored per seat: competitive, or the crew's board scored individually.
 	for _, tc := range []struct {
 		gmode      config.GameMode
 		individual bool
@@ -429,9 +399,8 @@ func TestLegendOrderBySeatScore(t *testing.T) {
 	}
 }
 
-// A spectator's team board names who is on it: the team's members with their
-// own points, in their piece colours (the roster index), left to right as
-// they spawn (the team slot), a member who topped out muted and marked.
+// A team's members are listed by team slot, in their seats' colors, one who is out
+// muted.
 func TestTeamMembers(t *testing.T) {
 	roster := []lobby.PlayerSummary{
 		{PlayerID: "a", Name: "alice", Team: 0, TeamSlot: 1},
@@ -461,9 +430,7 @@ func TestTeamMembers(t *testing.T) {
 	}
 }
 
-// The members' line is laid out over the board, wraps where the board is too
-// narrow for it, and the boards give it the room: a spectator's team boards
-// with a roster stand a line lower than without one.
+// The members' line has room over the board, and wraps on a narrow one.
 func TestSpectatorTeamBoardsListTheMembers(t *testing.T) {
 	now := time.Now()
 	roster := []lobby.PlayerSummary{
@@ -481,7 +448,7 @@ func TestSpectatorTeamBoardsListTheMembers(t *testing.T) {
 		gtx := layout.Context{Ops: &ops, Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Constraints{Max: size}, Now: now}
 		return a.spectatorTeamBoards(gtx, eng, view).Size.Y
 	}
-	// A window the boards do not fill top to bottom: the roster adds its line.
+	// A window the boards do not fill top to bottom.
 	wide := image.Pt(2400, 400)
 	bare, listed := layoutH(nil, wide), layoutH(roster, wide)
 	if listed <= bare {

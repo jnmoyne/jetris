@@ -2,8 +2,8 @@ package config
 
 import "testing"
 
-// The voice subjects live under jetris.voice, outside every stream's filter,
-// and parse back to the sender and the room they were built for.
+// Voice subjects are outside every stream's filter and parse back to their
+// sender and room.
 func TestVoiceSubjects(t *testing.T) {
 	g := "550e8400-e29b-41d4-a716-446655440000"
 	cases := []struct {
@@ -42,7 +42,6 @@ func TestVoiceSubjects(t *testing.T) {
 	if got, want := VoiceAnySubjectFilter(g), "jetris.voice."+g+".>"; got != want {
 		t.Fatalf("VoiceAnySubjectFilter = %q, want %q", got, want)
 	}
-	// A voice subject must never fall inside the game stream's filter.
 	if s := VoiceSubject(g, "alice"); len(s) > 0 && s[:len("jetris.game.")] == "jetris.game." {
 		t.Fatalf("voice subject %q is captured by the game stream", s)
 	}

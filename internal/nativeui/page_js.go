@@ -4,10 +4,8 @@ package nativeui
 
 import "syscall/js"
 
-// currentPageURL is this page's address without its query or fragment —
-// where the browser build is served from, and so where a share link built
-// here sends whoever opens it (webdist.ReplayLink resolves join.html
-// against it).
+// currentPageURL is this page's address without its query or fragment, the base
+// of the share links built here.
 func currentPageURL() string {
 	loc := js.Global().Get("location")
 	if !loc.Truthy() {
@@ -16,11 +14,9 @@ func currentPageURL() string {
 	return loc.Get("origin").String() + loc.Get("pathname").String()
 }
 
-// copyText puts text on the clipboard: the browser's Clipboard API where the
-// page has it — a secure context: https, or localhost — and the old
-// execCommand("copy") over a throwaway textarea where it does not (a LAN
-// party's plain-http page), which Gio's own clipboard write would silently
-// skip. Reports whether either took the text.
+// copyText puts text on the clipboard and reports whether that worked. The
+// Clipboard API needs a secure context; a plain-http page falls back to
+// execCommand("copy").
 func copyText(gtx C, text string) bool {
 	nav := js.Global().Get("navigator")
 	if clip := nav.Get("clipboard"); clip.Truthy() && clip.Get("writeText").Truthy() {

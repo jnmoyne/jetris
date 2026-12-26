@@ -21,9 +21,6 @@ func garbageRow(width, causer int, holes ...int) Row {
 	return r
 }
 
-// TestRowIsFullGarbageRule pins the garbage-row completion rule: a solid
-// garbage row never completes, a garbage row raised with holes completes
-// once a player's LOCKED cells fill every hole.
 func TestRowIsFullGarbageRule(t *testing.T) {
 	const w = 10
 	if garbageRow(w, 1).IsFull() {
@@ -62,15 +59,13 @@ func TestRowIsFullGarbageRule(t *testing.T) {
 	}
 }
 
-// TestCompletedRowsGarbageHoles: only the garbage rows whose holes are all
-// filled are reported, alongside ordinary full rows; solid garbage stays.
 func TestCompletedRowsGarbageHoles(t *testing.T) {
 	pf := NewPlayfieldWithHeight(10, 6)
-	pf.Rows[5] = garbageRow(10, 1, 3, 4, 5, 6) // holes filled below → completes
+	pf.Rows[5] = garbageRow(10, 1, 3, 4, 5, 6) // filled below: completes
 	for c := 3; c <= 6; c++ {
 		pf.Rows[5].Cells[c] = Cell{Occupied: true, PieceType: PieceI}
 	}
-	pf.Rows[4] = garbageRow(10, 1) // solid → permanent
+	pf.Rows[4] = garbageRow(10, 1) // solid: permanent
 	pf.Rows[3] = garbageRow(10, 1, 0, 9)
 	pf.Rows[3].Cells[0] = Cell{Occupied: true, PieceType: PieceL} // one hole still open
 	for c := range pf.Rows[2].Cells {
@@ -82,8 +77,7 @@ func TestCompletedRowsGarbageHoles(t *testing.T) {
 	}
 }
 
-// TestRandomGarbageHoles: the draw is sorted, distinct, in range, and clamped
-// so a garbage row always keeps adversarial cells.
+// The draw is sorted, distinct, in range, and always leaves a garbage cell.
 func TestRandomGarbageHoles(t *testing.T) {
 	if got := RandomGarbageHoles(10, 0); got != nil {
 		t.Errorf("0 holes: got %v, want nil (solid rows)", got)
@@ -110,8 +104,6 @@ func TestRandomGarbageHoles(t *testing.T) {
 	}
 }
 
-// TestRaiseHoles: by default every row of a raise shares one draw; random
-// gives each row its own; solid games get nil.
 func TestRaiseHoles(t *testing.T) {
 	if got := RaiseHoles(10, 0, 3, true); got != nil {
 		t.Errorf("0 holes: got %v, want nil", got)

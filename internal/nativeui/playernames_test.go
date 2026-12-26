@@ -3,6 +3,7 @@ package nativeui
 import (
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -10,7 +11,7 @@ import (
 	"jetris/internal/testutil"
 )
 
-// Every handle, dressed as a dealt name, is one the server accepts.
+// Every handle makes a dealt name that is valid.
 func TestPlayerNamesValid(t *testing.T) {
 	seen := map[string]bool{}
 	for _, n := range playerNames {
@@ -26,8 +27,7 @@ func TestPlayerNamesValid(t *testing.T) {
 	}
 }
 
-// The browser's join page (web/join.html) deals names from a copy of the
-// same list, in the same order: the two must not drift apart.
+// web/join.html carries a copy of the list, which must not drift.
 func TestPlayerNamesMatchJoinPage(t *testing.T) {
 	page, err := os.ReadFile("../../web/join.html")
 	if err != nil {
@@ -55,21 +55,14 @@ func TestDealName(t *testing.T) {
 		if m == nil {
 			t.Fatalf("dealName(Watcher_) = %q, want Watcher_<handle><two digits>", got)
 		}
-		found := false
-		for _, n := range playerNames {
-			if n == m[1] {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.Contains(playerNames, m[1]) {
 			t.Fatalf("dealName(Watcher_) = %q, handle %q is not in the list", got, m[1])
 		}
 	}
 }
 
-// The field starts blank; Play with it blank deals a name, shows it in the
-// field, and joins the lobby under it. A name given up front is kept as is.
+// Play with a blank name deals one, shows it in the field and joins under it. A
+// name given up front is kept.
 func TestBlankNameDealsRandomOne(t *testing.T) {
 	url, _ := testutil.StartServer(t)
 	a := linkApp(t, config.Config{NATSURL: url})
@@ -103,9 +96,8 @@ func TestBlankNameDealsRandomOne(t *testing.T) {
 	}
 }
 
-// A replay link with no name asks for none: the screen deals a Watcher_
-// name, arms the auto-login, and the landing goes on to the replay. A name
-// on the link is used as given.
+// A replay link without a name deals a Watcher_ name and goes on to the replay.
+// A name on the link is used as given.
 func TestReplayLinkDealsWatcherName(t *testing.T) {
 	a := NewWithPicker(config.Config{ReplayGameID: "game-1"}, nil, "", nil)
 	got := a.loginEd.Text()

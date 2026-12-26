@@ -1,14 +1,18 @@
 package nativeui
 
 import (
+	"context"
+	"fmt"
+	"maps"
+	"slices"
 	"testing"
 
+	"jetris/internal/config"
 	"jetris/internal/lobby"
 )
 
-// The picker candidate list tracks live lobby presence: new lobby players are
-// added, players who leave or enter a game are dropped, existing selections
-// survive, and you never appear in your own picker.
+// The picker follows the live lobby: newcomers are added, those who leave or
+// enter a game are dropped, selections survive, and you are never listed.
 func TestReconcileInvitePicker(t *testing.T) {
 	inLobby := func(name string, agent bool) lobby.PlayerPresence {
 		return lobby.PlayerPresence{PlayerID: name, Name: name, Agent: agent, Status: lobby.StatusInLobby}
@@ -16,7 +20,6 @@ func TestReconcileInvitePicker(t *testing.T) {
 
 	picker := map[string]*inviteChoice{}
 
-	// First reconcile: two eligible players show up; "me" is excluded.
 	live := map[string]lobby.PlayerPresence{
 		"me":    inLobby("me", false),
 		"alice": inLobby("alice", false),
@@ -24,15 +27,14 @@ func TestReconcileInvitePicker(t *testing.T) {
 	}
 	reconcileInvitePicker(picker, live, "me", nil)
 	if len(picker) != 2 || picker["alice"] == nil || picker["nova"] == nil || picker["me"] != nil {
-		t.Fatalf("after first reconcile: %v", keys(picker))
+		t.Fatalf("after first reconcile: %v", slices.Collect(maps.Keys(picker)))
 	}
 	if !picker["nova"].agent {
 		t.Error("nova should be flagged as an agent")
 	}
 
-	// Select alice, then a new player joins and alice enters a game. With
-	// alice in the keep set (she's involved with THIS game — invited or
-	// seated) she stays listed; without it she is dropped.
+	// In the keep set (involved with this game) alice stays listed after
+	// entering a game; without it she is dropped.
 	picker["alice"].sel.Value = true
 	aliceChoice := picker["alice"]
 	live["bob"] = inLobby("bob", false)
@@ -49,21 +51,18 @@ func TestReconcileInvitePicker(t *testing.T) {
 	if picker["bob"] == nil {
 		t.Error("bob joined the lobby — should be added")
 	}
-	if picker["nova"] != aliceChoice && picker["nova"] == nil {
+	if picker["nova"] == nil {
 		t.Error("nova stayed in the lobby — should be preserved")
 	}
 
-	// nova (selected) quits entirely: gone from presence → dropped.
-	picker["nova"].sel.Value = true
-	novaChoice := picker["nova"]
+	// nova quits.
 	delete(live, "nova")
 	reconcileInvitePicker(picker, live, "me", nil)
 	if picker["nova"] != nil {
 		t.Error("nova left the lobby — should be dropped")
 	}
-	_ = novaChoice
 
-	// A staying player keeps its exact widget (selection preserved).
+	// A player who stays keeps their widget.
 	picker["bob"].sel.Value = true
 	bobChoice := picker["bob"]
 	reconcileInvitePicker(picker, live, "me", nil)
@@ -72,10 +71,54 @@ func TestReconcileInvitePicker(t *testing.T) {
 	}
 }
 
-func keys(m map[string]*inviteChoice) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
+// Inviting a player again after a decline keeps them selected, although the old
+// declined marker is still in the KV for a few frames.
+func TestReinviteAfterDecline(t *testing.T) {
+	url, creator := linkedGameServer(t)
+	ctx := context.Background()
+	id, err := creator.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, InviteOnly: true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	return out
+	bob := lobbyOn(t, url, "bob")
+	waitFor(t, "bob in the lobby", func() bool { _, ok := creator.Players()["bob"]; return ok })
+	a := newTestApp()
+	a.lobby = creator
+	a.reopenInvitePicker(creator.Games()[id])
+	c := a.invitePicker["bob"]
+	status := func(want inviteRowStatus) {
+		t.Helper()
+		waitFor(t, fmt.Sprintf("row status %d", want), func() bool {
+			return pickerRowStatus(creator.Games()[id], creator.SentInvites(id), "bob") == want
+		})
+		a.handleInvitePicker(looseCtx(800, 600))
+	}
+
+	c.sel.Value = true
+	a.handleInvitePicker(looseCtx(800, 600))
+	status(rowPending)
+	waitFor(t, "bob's invitation", func() bool { return len(bob.MyInvites()) == 1 })
+	if err := bob.DeclineInvite(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	status(rowDeclined)
+	if c.sel.Value {
+		t.Fatal("the decline left bob selected")
+	}
+
+	c.sel.Value = true
+	a.handleInvitePicker(looseCtx(800, 600)) // sends the invitation
+	a.handleInvitePicker(looseCtx(800, 600)) // the marker is still there
+	status(rowPending)
+	if !c.sel.Value {
+		t.Fatal("the old marker deselected bob after he was invited again")
+	}
+	waitFor(t, "bob's second invitation", func() bool { return len(bob.MyInvites()) == 1 })
+	if err := bob.DeclineInvite(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	status(rowDeclined)
+	if c.sel.Value {
+		t.Fatal("the second decline left bob selected")
+	}
 }

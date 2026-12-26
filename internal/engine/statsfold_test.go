@@ -8,15 +8,11 @@ import (
 	"jetris/internal/config"
 )
 
-// TestTeamStatsFoldOnAllEngines verifies that a teams-mode line-clear event
-// updates the per-team scoreboard AND per-team level on an engine that is NOT
-// on the clearing team (the same path spectators and opposing players take),
-// while leaving the engine's own score/level untouched.
+// The other team's clear moves its scoreboard and level here, and leaves our own alone.
 func TestTeamStatsFoldOnAllEngines(t *testing.T) {
 	e := New(nil, "g", "me", "", config.ModeTeams, ModePlayer, 0, 0, 0)
 
-	// The other team clears 10 lines in total → their level ticks to 1.
-	// Events carry the sender's cumulative totals; receivers fold deltas.
+	// Ten lines: level 2.
 	e.handleGameEvent(context.Background(), GameEvent{
 		Kind: EventLineClear, PlayerID: "them", Team: 1,
 		Score: 20, LinesCleared: 10, TotalScore: 20, TotalLines: 10,
@@ -33,10 +29,7 @@ func TestTeamStatsFoldOnAllEngines(t *testing.T) {
 	}
 }
 
-// TestTeamStatsFoldPastTwoTeams verifies the per-team scoreboard is as wide as
-// the game: a three-way game folds team C's clears into a third column, and a
-// stray event naming a team the game does not have is ignored rather than
-// running off the end of the board.
+// Three teams have three columns, and an event naming a team the game does not have is ignored.
 func TestTeamStatsFoldPastTwoTeams(t *testing.T) {
 	e := New(nil, "g", "me", "", config.ModeTeams, ModePlayer, 0, 0, 0)
 	e.teamCount = 3
@@ -58,9 +51,7 @@ func TestTeamStatsFoldPastTwoTeams(t *testing.T) {
 	}
 }
 
-// TestCoopLineClearFoldsLinesAndLevel verifies that a cooperative line-clear
-// event from another player folds the shared line total — so the receiver's
-// level (HUD and archive) advances — in addition to the score delta.
+// A crewmate's clear adds its lines, and so moves our level.
 func TestCoopLineClearFoldsLinesAndLevel(t *testing.T) {
 	e := New(nil, "g", "me", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 

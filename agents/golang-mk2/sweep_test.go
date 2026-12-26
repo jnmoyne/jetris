@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// sweepTestGame is a crew's board of `seats` seats with no server behind it.
+// sweepTestGame is a crew's board of `seats` seats with no server.
 func sweepTestGame(seats int) *Game {
 	g := newGame(&Agent{name: "me"}, "g", 0)
 	g.mode, g.playerCount, g.seatsOnPF, g.extra = modeCooperative, seats, seats, minExtraColumns
@@ -14,9 +14,7 @@ func sweepTestGame(seats int) *Game {
 	return g
 }
 
-// A foreign cell's idle clock restarts when its owner rewrites it (a new
-// sequence) and only then; a cell that turns settled, empty or ours is
-// forgotten.
+// A foreign cell's idle clock restarts on a new sequence only.
 func TestPeerCellClockRestartsOnlyOnANewSequence(t *testing.T) {
 	g := sweepTestGame(2)
 	at := cell{10, 8}
@@ -51,9 +49,8 @@ func TestPeerCellClockRestartsOnlyOnANewSequence(t *testing.T) {
 	}
 }
 
-// Stale groups are per piece, not per seat: a seat's stray copy runs out of
-// clock while its live piece, at another anchor, does not; a seat the
-// listing no longer holds is stale at once, whatever its clocks say.
+// A seat's stray copy goes stale while its live piece does not; an unlisted
+// seat is stale at once.
 func TestStaleGroupsByPieceAndSeat(t *testing.T) {
 	g := sweepTestGame(2)
 	now := time.Now()
@@ -61,7 +58,7 @@ func TestStaleGroupsByPieceAndSeat(t *testing.T) {
 	live := active{2, 0, 2, 7}
 	seq := uint64(1)
 	for _, p := range []active{stray, live} {
-		for _, c := range pieceCells(p.pt, p.orient, p.row, p.col) {
+		for _, c := range p.cells() {
 			g.foldCell(c, wireCell{T: p.pt, A: true, R: p.orient, Ar: p.row, Ac: p.col, Pi: 1}, seq)
 			seq++
 		}
@@ -90,9 +87,7 @@ func TestStaleGroupsByPieceAndSeat(t *testing.T) {
 	}
 }
 
-// The deferred spawn's account follows its blockers: the same cells at the
-// same sequences accumulate, a rewrite of any of them (the piece moved)
-// starts over, and a box with nothing foreign on it has no account.
+// The same blockers accumulate, a rewrite of any starts over.
 func TestSpawnBlockedAccountFollowsTheBlockers(t *testing.T) {
 	g := sweepTestGame(2)
 	cs := g.spawnCells()
@@ -104,24 +99,24 @@ func TestSpawnBlockedAccountFollowsTheBlockers(t *testing.T) {
 		g.foldCell(c, wc(c), uint64(i+1))
 	}
 	t0 := time.Now()
-	if g.noteSpawnBlocked(nil, cs, t0) {
+	if g.noteSpawnBlocked(t.Context(), cs, t0) {
 		t.Fatal("vacated at once")
 	}
 	if g.spawnBlock.since != t0 || len(g.spawnBlock.cells) != 4 {
 		t.Fatalf("fresh account: %+v", g.spawnBlock)
 	}
-	if g.noteSpawnBlocked(nil, cs, t0.Add(time.Second)) || g.spawnBlock.since != t0 {
+	if g.noteSpawnBlocked(t.Context(), cs, t0.Add(time.Second)) || g.spawnBlock.since != t0 {
 		t.Errorf("the same blockers a second later restarted the account: %+v", g.spawnBlock)
 	}
 	g.foldCell(cs[0], wc(cs[0]), 9) // the piece was rewritten: a fresh account
 	t2 := t0.Add(2 * time.Second)
-	if g.noteSpawnBlocked(nil, cs, t2) || g.spawnBlock.since != t2 {
+	if g.noteSpawnBlocked(t.Context(), cs, t2) || g.spawnBlock.since != t2 {
 		t.Errorf("a rewritten blocker kept the old account: %+v", g.spawnBlock)
 	}
 	for i, c := range cs {
 		g.foldCell(c, wireCell{}, uint64(20+i))
 	}
-	if g.noteSpawnBlocked(nil, cs, t2) || len(g.spawnBlock.cells) != 0 {
+	if g.noteSpawnBlocked(t.Context(), cs, t2) || len(g.spawnBlock.cells) != 0 {
 		t.Errorf("an empty box kept an account: %+v", g.spawnBlock)
 	}
 }

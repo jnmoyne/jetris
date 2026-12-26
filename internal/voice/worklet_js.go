@@ -2,25 +2,17 @@
 
 package voice
 
-// jsWorkletSource is the AudioWorklet module the browser device loads: one
-// module, two processors, both running on the browser's audio rendering
-// thread where a background tab's timer throttling cannot reach them.
+// jsWorkletSource is the AudioWorklet module, two processors on the browser's
+// audio thread, where a background tab's throttling cannot reach them. Their
+// messages, sample counts at the context's rate (a frame is frameLen samples):
 //
-// The protocol with the Go side, sample counts always at the context's own
-// rate (frameLen = round(320·rate/16000) samples is one 20 ms frame):
+//	Go   → play  {t:"pcm",  pcm: Float32Array}  samples to queue, transferred
+//	play → Go    {t:"need", avail: n}           the ring holds n < target samples,
+//	                                            and no request is pending
+//	cap  → Go    {t:"cap",  pcm: Float32Array}  frameLen samples, transferred
 //
-//	Go   → play : {t:"pcm",  pcm: Float32Array}   samples to queue, transferred
-//	play → Go   : {t:"need", avail: n}            the ring holds n < target samples
-//	                                               and no request is pending
-//	cap  → Go   : {t:"cap",  pcm: Float32Array}   exactly frameLen samples, transferred
-//
-// jetris-play keeps a ring of `capacity` samples and asks for more once it
-// holds fewer than `target` (both given in processorOptions, in samples);
-// playback is pulled by the audio thread and an underrun plays silence, so
-// a late answer costs a gap, never a crash or a drift. jetris-cap has no
-// protocol in the other direction: it posts every frameLen samples it is
-// given and its (untouched, silent) output exists only so the node can be
-// wired to the destination, without which the browser never runs it.
+// An underrun plays silence. jetris-cap's silent output is there only to wire
+// it to the destination, without which the browser never runs it.
 const jsWorkletSource = `
 class JetrisCap extends AudioWorkletProcessor {
 	constructor(options) {

@@ -7,17 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"jetris/internal/config"
-	natspkg "jetris/internal/nats"
-	"jetris/internal/testutil"
 )
 
-// updateTap drains an engine's lossy Updates channel from the moment it is
-// attached, so a test can ask what the engine announced without dropping any
-// of it.
+// updateTap drains an engine's lossy Updates from the moment it is attached.
 type updateTap struct {
 	mu   sync.Mutex
 	seen []EngineUpdate
@@ -61,39 +56,13 @@ func publishLineClear(t *testing.T, js jetstream.JetStream, gameID string, ev Ga
 	}
 }
 
-// TestJoinReplaysHistoryWithoutAwardBanner: a player (re)joining a running
-// shared-board game replays every line_clear the stream retains — that is how
-// the shared score converges — but a clear from before the join is history,
-// not news: it must not raise the award banner (nor strobe its rows) as if a
-// teammate had just scored. A clear made AFTER the join still does.
+// A clear from before the join counts for the score, but raises no banner and strobes no rows.
 func TestJoinReplaysHistoryWithoutAwardBanner(t *testing.T) {
-	url, _ := testutil.StartServer(t)
-	nc, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	gameID := "join-award-history-game"
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	gameID := "join-award-history-game"
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
-		t.Fatal(err)
-	}
-	meta := config.GameMeta{
-		GameID: gameID, Mode: config.ModeCooperative, PlayerCount: 2,
-		Seed: 5, Status: config.GameStatusInProgress,
-		CreatorID: "p0", CreatedAt: time.Now(), StartedAt: time.Now(),
-	}
-	data, _ := json.Marshal(meta)
-	if err := natspkg.PublishMeta(ctx, js, gameID, data, 0); err != nil {
-		t.Fatal(err)
-	}
+	js := newGame(t, gameID, config.GameMeta{Mode: config.ModeCooperative, PlayerCount: 2, Seed: 5})
 
-	// History: the teammate scored a double before we joined.
 	publishLineClear(t, js, gameID, GameEvent{
 		PlayerID: "p1", PlayerIdx: 1, LinesCleared: 2, ClearedRows: []int{27, 26},
 		Score: 320, TotalScore: 320, TotalLines: 2,
@@ -101,14 +70,9 @@ func TestJoinReplaysHistoryWithoutAwardBanner(t *testing.T) {
 
 	a := New(js, gameID, "p0", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	tap := tapUpdates(ctx, a)
-	if err := a.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer a.Stop()
+	start(t, a)
 
-	// The replayed clear folds into the shared score...
 	waitUntil(t, 3*time.Second, func() bool { return a.Score() == 320 }, "the replayed clear to fold into the score")
-	// ...and a beat later still has raised no banner and strobed no rows.
 	time.Sleep(500 * time.Millisecond)
 	if n := tap.count(UpdateAward); n != 0 {
 		t.Fatalf("joining replayed a clear from before the join as a fresh award banner (%d UpdateAward)", n)
@@ -117,7 +81,6 @@ func TestJoinReplaysHistoryWithoutAwardBanner(t *testing.T) {
 		t.Fatalf("joining strobed the rows of a clear from before the join (%d UpdateRowsCleared)", n)
 	}
 
-	// Live: the teammate scores again after we joined — that one is news.
 	publishLineClear(t, js, gameID, GameEvent{
 		PlayerID: "p1", PlayerIdx: 1, LinesCleared: 1, ClearedRows: []int{27},
 		Score: 100, TotalScore: 420, TotalLines: 3,

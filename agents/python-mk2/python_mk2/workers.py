@@ -1,37 +1,29 @@
-"""Worker processes for the planner's lookahead.
-
-A plan at a deep preview is six independent searches, one per placement in
-the beam (planner.plan_roots): pure functions of a few integers. Run side by
-side in worker processes they take a sixth of the time, which is what brings
-this planner's plan under a think pause; without workers (one core, a pool
-that would not start, --plan-workers 0) the same searches run one after the
-other in a thread of the agent's own process.
-"""
+"""Worker processes for the planner's lookahead: a deep plan is one independent
+search per placement in the beam (planner.plan_roots), which side by side fit in
+a think pause. Without workers the searches run in a thread, one by one."""
 
 import os
 import signal
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import suppress
 
 from .planner import PLAN_BEAM
 from .wire import log
 
 
 def _worker_init():
-    # A Ctrl-C at the terminal reaches every process of the group: the agent
-    # handles it and shuts the workers down itself.
+    # A terminal's Ctrl-C reaches the whole process group; the agent shuts the
+    # workers down itself.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
 
 def _ready():
-    from . import planner  # noqa: F401  (the import is the warm-up)
-
-    return True
+    """Nothing to do: the worker importing this module is the warm-up."""
 
 
 class PlanPool:
-    """The agent's lookahead workers, started on first use. workers < 0 picks
-    a number: one per placement in the beam, as far as the machine's cores
-    allow; 0 is no pool."""
+    """The lookahead workers, started on first use. workers < 0 picks one per
+    placement in the beam, as far as the cores allow; 0 is no pool."""
 
     def __init__(self, workers=-1):
         if workers < 0:
@@ -40,7 +32,7 @@ class PlanPool:
         self._pool = None
 
     def get(self):
-        """The executor to run lookahead jobs on, None for no pool."""
+        """The executor for lookahead jobs, None for no pool."""
         if self.workers == 0:
             return None
         if self._pool is None:
@@ -51,7 +43,6 @@ class PlanPool:
         return self._pool
 
     def warm(self):
-        """Start the workers ahead of the first plan that needs them."""
         pool = self.get()
         if pool is None:
             return
@@ -62,7 +53,7 @@ class PlanPool:
             self.failed(e)
 
     def failed(self, err):
-        """The pool would not start, or broke: plan in-process from here on."""
+        """The pool broke or would not start: plan in-process from here on."""
         if self.workers:
             log.info("planner workers: %r, planning in-process", err)
         self.workers = 0
@@ -71,7 +62,5 @@ class PlanPool:
     def close(self):
         pool, self._pool = self._pool, None
         if pool is not None:
-            try:
+            with suppress(Exception):
                 pool.shutdown(wait=False, cancel_futures=True)
-            except Exception:
-                pass

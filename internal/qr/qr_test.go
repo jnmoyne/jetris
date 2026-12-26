@@ -7,10 +7,8 @@ import (
 	"testing"
 )
 
-// The encoder was scripts/gen-qr.go's, whose codes phones have scanned; the
-// PNGs under testdata are that script's output for these two links (version 6,
-// and a version 13 code with a 16-bit character count), and the package must
-// render them pixel for pixel.
+// The golden codes (version 6, and 13 with its 16-bit length) are ones that
+// phones have scanned.
 func TestEncodeMatchesGolden(t *testing.T) {
 	cases := []struct{ file, link string }{
 		{"lan_v6.png", "http://192.168.1.20:8080/join.html?name=LAN+party&server=ws%3A%2F%2F192.168.1.20%3A4223"},
@@ -51,8 +49,7 @@ func TestEncodeMatchesGolden(t *testing.T) {
 	}
 }
 
-// The geometry the standard fixes: a version's size, and the three finders in
-// their corners with a light separator around each.
+// The size of each version, and the three finders in their corners.
 func TestEncodeGeometry(t *testing.T) {
 	for _, n := range []int{1, 20, 100, 300, 660} {
 		code, err := Encode(bytes.Repeat([]byte("x"), n))
@@ -76,5 +73,21 @@ func TestEncodeGeometry(t *testing.T) {
 	}
 	if _, err := Encode(bytes.Repeat([]byte("x"), 700)); err == nil {
 		t.Fatal("700 bytes fit, but version 20 holds 666")
+	}
+}
+
+// Each version's codewords fill the modules its patterns leave.
+func TestCodewordTable(t *testing.T) {
+	for v, spec := range ecM[1:] {
+		m := newCode(v + 1)
+		free := 0
+		for _, fn := range m.fixed {
+			if !fn {
+				free++
+			}
+		}
+		if got := spec.totalCodewords(); got != free/8 {
+			t.Errorf("version %d: the table has %d codewords, the symbol holds %d", v+1, got, free/8)
+		}
 	}
 }

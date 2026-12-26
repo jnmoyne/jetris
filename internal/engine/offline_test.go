@@ -7,10 +7,7 @@ import (
 	"jetris/internal/game"
 )
 
-// TestOffline: an Offline engine answers every accessor a screen calls as a
-// live one-seat game would — the visible region below the headroom, the
-// NEXT well off its sequence, the hold slot, the piece where the board has
-// it — with nothing started and nothing in flight.
+// An Offline engine answers what a screen asks as a live one-seat game would.
 func TestOffline(t *testing.T) {
 	pf := game.NewPlayfieldWithHeight(config.StandardWidth, config.TotalRows)
 	pf.Rows[config.TotalRows-1].Cells[0] = game.Cell{Occupied: true, PieceType: game.PieceJ}
@@ -62,5 +59,5 @@ func TestOffline(t *testing.T) {
 	if !e.solo() {
 		t.Error("a one-seat offline co-op game is not solo")
 	}
-	e.Stop() // never started: nothing to stop, and no panic
+	e.Stop() // never started: must not panic
 }

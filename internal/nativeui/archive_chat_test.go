@@ -7,9 +7,8 @@ import (
 	"jetris/internal/config"
 )
 
-// The archived-game viewer includes the game's preserved chat history: line
-// formatting marks spectators and stamps local wall-clock time, and the
-// screen renders with and without a conversation.
+// The archive viewer's chat lines mark spectators and carry the local time, and
+// the screen lays out with and without a chat.
 func TestArchiveChatLine(t *testing.T) {
 	ts := time.Date(2026, 7, 23, 14, 3, 0, 0, time.Local)
 	got := archiveChatLine(config.ChatLine{Name: "alice", Text: "gg", Timestamp: ts})
@@ -42,5 +41,5 @@ func TestArchiveViewRendersChat(t *testing.T) {
 
 	rec.Chat = nil
 	a.openArchive(rec)
-	renderOnce(t, a) // without chat (old records): boards only
+	renderOnce(t, a) // without chat (old records)
 }

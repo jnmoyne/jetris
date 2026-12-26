@@ -1,30 +1,23 @@
 package nativeui
 
-// A rejected write is told in two halves (bridge.go, effects.go, drawBoard):
-// the piece SNAPS BACK from where the optimistic board drew it and VIBRATES
-// where the CAS failure put it, and the outline BLINKS where the lost step
-// wanted it — the move that was taken away, drawn where it would have gone. A
-// rejection with nothing headed anywhere (a lost spawn, lock or gravity step)
-// keeps the plain rainbow border on the piece's cells. The recoil follows the
-// piece wherever the board draws it and nothing cuts it short.
+// A rejected write: the piece snaps back and vibrates, and the outline blinks
+// where the lost step was headed. With no target (a lost spawn, lock or gravity
+// step) the piece's cells keep the plain rainbow border.
 
 import (
 	"context"
 	"image"
+	"maps"
 	"testing"
 	"time"
-
-	"gioui.org/layout"
-	"gioui.org/op"
-	"gioui.org/unit"
 
 	"jetris/internal/config"
 	"jetris/internal/engine"
 	"jetris/internal/game"
 )
 
-// pumpOne runs pumpEngine over one update and returns once it has been
-// folded into the App — an RTT update queued behind it is the receipt.
+// pumpOne folds one update into the App; the RTT update queued behind it is the
+// receipt.
 func pumpOne(t *testing.T, a *App, e *engine.Engine, u engine.EngineUpdate) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -33,24 +26,16 @@ func pumpOne(t *testing.T, a *App, e *engine.Engine, u engine.EngineUpdate) {
 	defer func() { cancel(); <-done }()
 	e.Updates <- u
 	e.Updates <- engine.EngineUpdate{Kind: engine.UpdateRTT, RTT: time.Millisecond}
-	deadline := time.Now().Add(2 * time.Second)
-	for {
+	waitFor(t, "pumpEngine to process the updates", func() bool {
 		a.mu.Lock()
-		pumped := a.rtt == time.Millisecond
-		a.mu.Unlock()
-		if pumped {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("pumpEngine never processed the updates")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		defer a.mu.Unlock()
+		return a.rtt == time.Millisecond
+	})
 }
 
 func TestCASRejectionKicksThePieceAndBlinksTheLostTarget(t *testing.T) {
 	a := newTestApp()
-	e := engine.New(nil, "g1", "alice", "", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
+	e := queuedEngine()
 	pumpOne(t, a, e, engine.EngineUpdate{
 		Kind:             engine.UpdateCASFlash,
 		FlashCells:       [][2]int{{5, 4}, {5, 5}},
@@ -80,8 +65,7 @@ func TestCASRejectionKicksThePieceAndBlinksTheLostTarget(t *testing.T) {
 
 func TestCASRejectionWithoutATargetKeepsTheRainbowOnThePiece(t *testing.T) {
 	a := newTestApp()
-	e := engine.New(nil, "g1", "alice", "", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
-	// A lost spawn, lock or gravity step: nothing was headed anywhere.
+	e := queuedEngine()
 	pumpOne(t, a, e, engine.EngineUpdate{
 		Kind:       engine.UpdateCASFlash,
 		FlashCells: [][2]int{{5, 4}, {5, 5}},
@@ -125,24 +109,24 @@ func TestSpectatorFlashNeitherKicksNorBlinks(t *testing.T) {
 	}
 }
 
-// The recoil settles: it is still outside its window (an idle zero epoch
-// included), moves inside it, and decays as it runs.
+// The recoil moves inside its window only (an idle zero epoch is outside) and
+// decays.
 func TestCASKickOffset(t *testing.T) {
 	const cell = 32
-	if got := casKickOffset(cell, -time.Millisecond); got != (image.Point{}) {
+	if got := casVibration(cell, 1, 0.5, -time.Millisecond); got != (image.Point{}) {
 		t.Fatalf("offset before the kick = %v, want none", got)
 	}
-	if got := casKickOffset(cell, casKickDur); got != (image.Point{}) {
+	if got := casVibration(cell, 1, 0.5, casKickDur); got != (image.Point{}) {
 		t.Fatalf("offset at the end of the kick = %v, want none", got)
 	}
-	if got := casKickOffset(cell, time.Since(time.Time{})); got != (image.Point{}) {
+	if got := casVibration(cell, 1, 0.5, time.Since(time.Time{})); got != (image.Point{}) {
 		t.Fatalf("offset at the idle zero epoch = %v, want none", got)
 	}
 	moved := false
 	var early, late int
-	for i := 0; i < 60; i++ {
+	for i := range 60 {
 		since := time.Duration(i) * casKickDur / 60
-		off := casKickOffset(cell, since)
+		off := casVibration(cell, 1, 0.5, since)
 		if off != (image.Point{}) {
 			moved = true
 		}
@@ -161,19 +145,11 @@ func TestCASKickOffset(t *testing.T) {
 	}
 }
 
-// The vibrating cells are the piece as the board DRAWS it — every active cell
-// of the local player's, and nobody else's.
 func TestActivePieceCells(t *testing.T) {
 	snap := sampleBoard()
-	got := activePieceCells(snap, 0)
-	want := [][2]int{{3, 4}, {4, 3}, {4, 4}, {4, 5}}
-	if len(got) != len(want) {
+	want := map[[2]int]bool{{3, 4}: true, {4, 3}: true, {4, 4}: true, {4, 5}: true}
+	if got := activePieceCells(snap, 0); !maps.Equal(got, want) {
 		t.Fatalf("active cells = %v, want %v", got, want)
-	}
-	for _, rc := range want {
-		if !got[rc] {
-			t.Fatalf("active cells %v misses %v", got, rc)
-		}
 	}
 	if got := activePieceCells(snap, 1); got != nil {
 		t.Fatalf("player 1 has no piece on this board, got %v", got)
@@ -183,21 +159,13 @@ func TestActivePieceCells(t *testing.T) {
 	}
 }
 
-// The recoil and the blinking outline are pure paint: the board reports the
-// same size mid-vibration as at rest, whatever the frame's judder.
+// The board reports the same size mid-vibration as at rest.
 func TestRecoilIsPaintOnly(t *testing.T) {
 	snap := sampleBoard()
 	const cell = 24
 	now := time.Now()
-	var ops op.Ops
-	draw := func(fx *boardFX, at time.Time) layout.Dimensions {
-		ops.Reset()
-		gtx := layout.Context{
-			Ops:         &ops,
-			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
-			Constraints: layout.Exact(image.Pt(1200, 820)),
-		}
-		return drawBoard(gtx, snap, 0, cell, true, fx, at, false)
+	draw := func(fx *boardFX, at time.Time) D {
+		return drawBoard(testCtx(1200, 820), snap, 0, cell, true, fx, at, false)
 	}
 	rest := draw(&boardFX{}, now)
 	fx := &boardFX{
@@ -205,21 +173,18 @@ func TestRecoilIsPaintOnly(t *testing.T) {
 		kickAt: now,
 		want:   map[[2]int]time.Time{{4, 2}: now, {5, 3}: now},
 	}
-	for i := 0; i < 24; i++ {
-		at := now.Add(time.Duration(i) * casKickDur / 12) // runs past both windows
+	for i := range 24 {
+		at := now.Add(time.Duration(i) * casKickDur / 12) // past both windows
 		if got := draw(fx, at); got != rest {
 			t.Fatalf("board size mid-recoil = %v, at rest %v", got, rest)
 		}
 	}
 }
 
-// A game screen laying out with a live recoil, in both display positions.
 func TestGameScreenLaysOutDuringRecoil(t *testing.T) {
 	for _, v := range []string{labSync, labAsync} {
 		a := newTestApp()
-		a.screen = screenGame
-		a.gameStatus = string(config.GameStatusInProgress)
-		a.eng = engine.New(nil, "g1", "alice", "bob", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
+		enterGame(a, queuedEngine(), seatAlice)
 		a.eng.SeedActivePiece(game.Piece{Type: game.PieceL, Row: 2, Col: 3})
 		a.labEnum.Value = v
 		a.casKickAt = time.Now()
@@ -228,13 +193,12 @@ func TestGameScreenLaysOutDuringRecoil(t *testing.T) {
 	}
 }
 
-// The full recoil: for casSnapDur the piece is painted on its way back from
-// `from` — starting exactly there, speeding up, arriving at rest — and then
-// buzzes along the line it came in on, dying down to nothing by casRecoilDur.
-// With nowhere to come from it is the plain buzz from the first frame.
+// The piece starts exactly at `from`, speeds up back home over casSnapDur, then
+// buzzes along the same line until casRecoilDur. With nowhere to come from it
+// is the plain buzz.
 func TestCASRecoilOffset(t *testing.T) {
 	const cell = 32
-	from := [2]float64{-1, 0} // drawn a column to the LEFT of where it stands now
+	from := [2]float64{-1, 0} // a column to the left
 	if got := casRecoilOffset(cell, from, 0); got != image.Pt(-cell, 0) {
 		t.Fatalf("snap-back starts at %v, want a whole cell to the left", got)
 	}
@@ -257,7 +221,7 @@ func TestCASRecoilOffset(t *testing.T) {
 		t.Fatalf("at the end of the snap the piece must be home (buzz amplitude at most): %v", got)
 	}
 	buzzed := false
-	for i := 0; i < 60; i++ {
+	for i := range 60 {
 		since := casSnapDur + time.Duration(i)*casKickDur/60
 		got := casRecoilOffset(cell, from, since)
 		if got.Y != 0 {
@@ -276,19 +240,17 @@ func TestCASRecoilOffset(t *testing.T) {
 	if got := casRecoilOffset(cell, from, -time.Millisecond); got != (image.Point{}) {
 		t.Fatalf("offset before the kick = %v, want none", got)
 	}
-	// Nowhere to come from: the buzz, from the first frame.
-	for i := 0; i < 30; i++ {
+	// Nowhere to come from.
+	for i := range 30 {
 		since := time.Duration(i) * casKickDur / 30
-		if got, want := casRecoilOffset(cell, [2]float64{}, since), casKickOffset(cell, since); got != want {
+		if got, want := casRecoilOffset(cell, [2]float64{}, since), casVibration(cell, 1, 0.5, since); got != want {
 			t.Fatalf("with no snap-back the recoil = %v at %v, want the plain buzz %v", got, since, want)
 		}
 	}
 }
 
-// The layout runs the recoil on the piece as the board draws it, from the
-// kick for casRecoilDur, following the piece wherever the board draws it
-// next (the repair's replay, gravity, the player steering on) — nothing cuts
-// it short, and it is over once its window has run.
+// The recoil follows the piece wherever the board draws it, until its window
+// has run.
 func TestRecoilFollowsTheDrawnPieceToTheEnd(t *testing.T) {
 	boardWith := func(p game.Piece) engine.BoardSnapshot {
 		snap := engine.BoardSnapshot{Width: 10, Height: 16, Rows: make([]game.Row, 16)}
@@ -302,21 +264,22 @@ func TestRecoilFollowsTheDrawnPieceToTheEnd(t *testing.T) {
 	}
 	a := newTestApp()
 	frame := func(at time.Time) C {
-		var ops op.Ops
-		return C{Ops: &ops, Now: at, Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}, Constraints: layout.Exact(image.Pt(600, 800))}
+		gtx := testCtx(600, 800)
+		gtx.Now = at
+		return gtx
 	}
 	fallback := game.Piece{Type: game.PieceT, Row: 3, Col: 3} // where the rejection puts it
-	moved := game.Piece{Type: game.PieceT, Row: 4, Col: 4}    // the piece steered on, mid-buzz
+	moved := game.Piece{Type: game.PieceT, Row: 4, Col: 4}    // steered on, mid-buzz
 
 	if cells := a.trackRecoil(frame(time.Now()), boardWith(fallback), 0, time.Time{}); cells != nil {
 		t.Fatalf("no kick, yet the recoil is on: %v", cells)
 	}
 	kick := time.Now()
-	if cells := a.trackRecoil(frame(kick.Add(5*time.Millisecond)), boardWith(fallback), 0, kick); !sameCells(cells, activePieceCells(boardWith(fallback), 0)) {
+	if cells := a.trackRecoil(frame(kick.Add(5*time.Millisecond)), boardWith(fallback), 0, kick); !maps.Equal(cells, activePieceCells(boardWith(fallback), 0)) {
 		t.Fatalf("recoil cells = %v, want the piece where the rejection put it", cells)
 	}
 	for _, off := range []time.Duration{casSnapDur, casRecoilDur / 2, casRecoilDur - time.Millisecond} {
-		if cells := a.trackRecoil(frame(kick.Add(off)), boardWith(moved), 0, kick); !sameCells(cells, activePieceCells(boardWith(moved), 0)) {
+		if cells := a.trackRecoil(frame(kick.Add(off)), boardWith(moved), 0, kick); !maps.Equal(cells, activePieceCells(boardWith(moved), 0)) {
 			t.Fatalf("at %v the recoil must be on the piece where it is now, got %v", off, cells)
 		}
 	}

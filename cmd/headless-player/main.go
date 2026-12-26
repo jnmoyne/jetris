@@ -1,19 +1,16 @@
-// Command headless-player drives a NATIVE-engine Jetris player without a UI —
-// the same lobby + engine code paths the Gio app uses — so protocol-level
-// interactions between the native engine and wire agents (golang-mk1) can be
-// reproduced and observed headlessly. It creates a teams game (or, with
-// --mode cooperative, a two-seat co-op game — where the crude play below makes
-// it the topper, and so the archiver), takes a team-0 seat, readies up, runs
-// the countdown once everyone is ready, and then plays
-// crude but legal Jetris: a few random lateral moves, then a hard drop, on a
-// fixed cadence. Diagnostic tool: no scoring smarts, no rejoin, one game.
+// Command headless-player is a diagnostic tool: a player without a UI on the
+// app's own lobby and engine, to reproduce how they get along with the
+// agents. It creates a game, starts it once everyone is ready, and plays it
+// crudely.
 package main
 
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"math/rand"
+	"slices"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -81,15 +78,10 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// Teams of two, as many teams as --teams asks for (teamCount*teamSize
-	// players), agents may take every seat but ours — the agent policy is
-	// per team there, so every seat of every team is theirs to take, ours
-	// being taken — the default preview — or a 2-seat co-op with one agent
-	// seat.
-	teamCount := config.NormalizeTeamCount(*teams)
-	gameMode, teamSize := config.ModeTeams, 2
+	// The agents can take every seat but ours (in teams their limit is
+	// per team).
+	gameMode, teamCount, teamSize, maxAgents := config.ModeTeams, config.NormalizeTeamCount(*teams), 2, 2
 	playerCount := teamCount * teamSize
-	maxAgents := teamSize
 	if *mode == "cooperative" {
 		gameMode, playerCount, teamCount, teamSize, maxAgents = config.ModeCooperative, 2, 0, 0, 1
 	}
@@ -127,8 +119,6 @@ func main() {
 	e.OnGameFinished = func() {
 		archive.ArchiveAndCleanup(context.Background(), js, kv, e, lb, lb.Games()[gameID].Players)
 	}
-	// Drain the UI update channel (emitUpdate is non-blocking, but keep it warm
-	// and log the interesting transitions).
 	go func() {
 		for u := range e.Updates {
 			switch u.Kind {
@@ -150,36 +140,24 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// Wait for a full, all-ready roster, then run the countdown + start (the
-	// same sequence the UI performs when its ToggleReady sees AllReady).
+	// The app's countdown and start, once the roster is full and ready.
 	for {
 		g, ok := lb.Games()[gameID]
-		if ok && len(g.Players) >= g.PlayerCount {
-			all := true
-			for _, p := range g.Players {
-				if !p.Ready {
-					all = false
-					break
-				}
-			}
-			if all {
-				break
-			}
+		if ok && len(g.Players) >= g.PlayerCount &&
+			!slices.ContainsFunc(g.Players, func(p lobby.PlayerSummary) bool { return !p.Ready }) {
+			break
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
 	log.Print("all ready; running countdown")
 	for i := 3; i >= 0; i-- {
-		data := []byte(`{"seconds":` + string(rune('0'+i)) + `}`)
-		_, _ = js.Publish(ctx, config.CountdownSubject(gameID), data)
+		_, _ = js.Publish(ctx, config.CountdownSubject(gameID), fmt.Appendf(nil, `{"seconds":%d}`, i))
 		time.Sleep(700 * time.Millisecond)
 	}
 	lb.StartGame(ctx, gameID)
 	log.Print("game started; playing")
 
-	// Greedy play: steer the falling piece toward the shallowest column, then
-	// hard drop — dumb enough to be a UI-speed "human", smart enough to
-	// survive, fill rows, and trigger native clears/raises for a while.
+	// Dumb enough for a human's speed, smart enough to fill rows.
 	ticker := time.NewTicker(*dropEvery)
 	defer ticker.Stop()
 	for range ticker.C {
@@ -187,8 +165,8 @@ func main() {
 			break
 		}
 		if e.Mode() != engine.ModePlayer {
-			// Eliminated: keep the process alive so the engine spectates the
-			// rest of the game (and archives if our side triggers the finish).
+			// Out: the engine watches the rest, and archives if
+			// need be.
 			continue
 		}
 		pf := e.Playfield()
@@ -198,7 +176,7 @@ func main() {
 		}
 		target := shallowestColumn(pf, rng)
 		steps := target - p.Col
-		for s := 0; s < abs(steps); s++ {
+		for range max(steps, -steps) {
 			if steps < 0 {
 				e.MoveLeft()
 			} else {
@@ -216,13 +194,13 @@ func main() {
 	time.Sleep(20 * time.Second)
 }
 
-// shallowestColumn picks the column (with a little jitter) whose settled stack
-// is lowest, ignoring active cells.
+// shallowestColumn returns the column with the lowest stack, ties broken at
+// random.
 func shallowestColumn(pf *game.Playfield, rng *rand.Rand) int {
 	best, bestH := 0, pf.Height+1
-	for c := 0; c < pf.Width; c++ {
+	for c := range pf.Width {
 		h := 0
-		for r := 0; r < pf.Height; r++ {
+		for r := range pf.Height {
 			cc := pf.Rows[r].Cells[c]
 			if cc.Occupied && !cc.Active {
 				h = pf.Height - r
@@ -234,11 +212,4 @@ func shallowestColumn(pf *game.Playfield, rng *rand.Rand) int {
 		}
 	}
 	return best
-}
-
-func abs(v int) int {
-	if v < 0 {
-		return -v
-	}
-	return v
 }

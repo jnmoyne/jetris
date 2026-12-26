@@ -1,9 +1,12 @@
-"""The piece sequence, the split and the bag rule, pinned against the values
-the game's own generator produces."""
+"""The piece sequence, the split and the bag rule, pinned against the game's own
+generator."""
 
 from python_mk2.pieces import piece_cells
-from python_mk2.rng import (BAG_DOUBLE, BAG_NONE, BAG_SINGLE, piece_at, piece_at_bag, piece_at_in, piece_set_for,
-                            piece_sets)
+from python_mk2.rng import BAG_DOUBLE, BAG_NONE, BAG_SINGLE, piece_at_bag, piece_set_for, piece_sets
+
+
+def piece_at(seed, index, ration=None):
+    return piece_at_bag(seed, ration, BAG_SINGLE, index)
 
 
 def test_piece_parity():
@@ -13,12 +16,11 @@ def test_piece_parity():
     }
     for seed, want in expected.items():
         assert [piece_at(seed, i) for i in range(len(want))] == want
-        # Each 7-bag is a permutation of the seven pieces.
+        # Each bag is a permutation of the seven.
         assert sorted(piece_at(seed, i) for i in range(7)) == list(range(7))
 
 
 def test_piece_cells():
-    # The I piece spawned at (2,3) fills the row-3 horizontal.
     assert piece_cells(0, 0, 2, 3) == ((3, 3), (3, 4), (3, 5), (3, 6))
 
 
@@ -41,15 +43,13 @@ def test_split_parity():
         got = piece_sets(seed, seats)
         assert got == sets, (seed, seats)
         for slot, want in enumerate(sets):
-            # piece_set_for is the accessor the game itself uses.
             assert piece_set_for(seed, seats, slot) == want
         for slot, want in enumerate(seqs or []):
-            assert [piece_at_in(seed, got[slot], i) for i in range(len(want))] == want, (seed, seats, slot)
+            assert [piece_at(seed, i, got[slot]) for i in range(len(want))] == want, (seed, seats, slot)
 
 
 def test_split_covers_the_bag():
-    # Whatever the seed and however many seats, every one of the seven types
-    # is dealt to somebody and no seat is left empty-handed.
+    # Every type is dealt to somebody, and no seat is left empty-handed.
     for seats in range(1, 13):
         for seed in (1, 42, 12345, 999999):
             seen = set()
@@ -79,7 +79,7 @@ def test_bag_parity():
         for j in range(14):
             count[piece_at_bag(42, None, BAG_DOUBLE, i + j)] += 1
         assert count == [2] * 7
-    # A ration under each kind: seed 42 dealt to two seats ({I O Z}, {T S J L}).
+    # Seed 42 dealt to two seats ({I O Z}, {T S J L}).
     sets = piece_sets(42, 2)
     rations = {
         BAG_DOUBLE: [[1, 0, 4, 1, 0, 4, 0, 4, 4, 1, 1, 0], [6, 6, 5, 3, 3, 5, 2, 2, 6, 3, 5, 2]],
@@ -88,9 +88,5 @@ def test_bag_parity():
     for kind, by_slot in rations.items():
         for slot, want in enumerate(by_slot):
             assert [piece_at_bag(42, sets[slot], kind, i) for i in range(len(want))] == want, (kind, slot)
-    # The standard bag through piece_at_bag is piece_at / piece_at_in
-    # unchanged, and an unknown kind reads as the standard bag.
     for i in range(30):
-        assert piece_at_bag(42, None, BAG_SINGLE, i) == piece_at(42, i)
         assert piece_at_bag(42, None, "triple", i) == piece_at(42, i)
-        assert piece_at_bag(42, sets[0], BAG_SINGLE, i) == piece_at_in(42, sets[0], i)

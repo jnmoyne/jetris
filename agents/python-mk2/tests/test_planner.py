@@ -1,13 +1,13 @@
-"""The planner's packed search against its reference form, and the features
-against a cell-at-a-time reading of their definitions."""
+"""The planner's packed search against its reference form, a cell at a time."""
 
+import itertools
 import random
 
 from python_mk2.engine import GRID_CLAIMED, Geometry, Grid
 from python_mk2.pieces import SPAWN_COL, SPAWN_ROW, WIDTH, piece_cells
 from python_mk2.planner import (LOOKAHEAD_BEAM, LOOKAHEAD_TOP_OUT_PENALTY, NO_WELL, _expand, enumerate_placements,
-                                evaluate_board, evaluate_well, lookahead, plan_placements, principal_variation,
-                                revealed_pieces, simulate_lock, well_on)
+                                evaluate_board, evaluate_well, lookahead, plan_placements, revealed_pieces,
+                                simulate_lock, well_on)
 
 
 def row_transitions_slow(g):
@@ -84,21 +84,18 @@ def test_features_match_the_cell_at_a_time_reading():
     rnd = random.Random(1)
     for _ in range(600):
         g = random_grid(rnd, kinds=(1, 1, 2, 3, 4))
-        geo = Geometry.of(g.h, g.w)
-        b, _, _ = geo.pack(g)
         want = (row_transitions_slow(g), col_transitions_slow(g), holes_slow(g), wells_slow(g))
         assert (g.row_transitions(), g.col_transitions(), g.holes(), g.wells()) == want
-        assert geo.features(b) == want
 
 
 def test_grid_kinds_and_clears():
     g = Grid(6, 4)
     for c in range(4):
-        g.set(5, c, 2)          # solid garbage: full, never clears
-        g.set(4, c, 1)          # stack: clears
+        g.set(5, c, 2)          # solid garbage: never clears
+        g.set(4, c, 1)          # the stack: clears
         g.set(3, c, 1)
-        g.set(2, c, GRID_CLAIMED if c else 2)   # claimed landing filling a garbage row: clears
-    g.set(3, 0, 3)              # a foreign piece across row 3: it stays
+        g.set(2, c, GRID_CLAIMED if c else 2)   # a claimed landing filling a garbage row: clears
+    g.set(3, 0, 3)              # a foreign piece crossing row 3: it stays
     assert g.completed_rows() == [2, 4]
     assert [g.at(2, c) for c in range(4)] == [2, 4, 4, 4]
     out = g.clear_rows([2, 4])
@@ -114,7 +111,7 @@ def test_packed_search_matches_the_reference():
     checked = 0
     for _ in range(400):
         g = random_grid(rnd, kinds=(1, 1, 1, 2, 3, 4))
-        # Headroom: keep the spawn rows mostly clear, sometimes not.
+        # Mostly clear spawn rows, sometimes not.
         pt = rnd.randrange(7)
         s_row = rnd.choice([SPAWN_ROW, SPAWN_ROW, rnd.randrange(0, g.h - 4)])
         s_col = rnd.randrange(-2, g.w)
@@ -123,7 +120,7 @@ def test_packed_search_matches_the_reference():
         b, st, fo = geo.pack(g)
         got = _expand(geo, b, st, fo, pt, s_row, s_col)
         assert [(c[1], c[2], c[3]) for c in got] == [(p.orient, p.col, p.drop_row) for p in ref]
-        for cand, pl in zip(got, ref):
+        for cand, pl in zip(got, ref, strict=True):
             after, lines, eroded = simulate_lock(g, pl.dest)
             assert cand[4] == lines
             assert cand[0] == evaluate_board(after, pl.dest, lines, eroded)
@@ -132,10 +129,23 @@ def test_packed_search_matches_the_reference():
     assert checked > 3000
 
 
+def test_a_piece_lifted_to_the_top_is_planned_again():
+    # A raise lifts a turned piece until its anchor is above or left of the board.
+    rnd = random.Random(8)
+    planned = 0
+    for pt, orient, row, col in itertools.product(range(7), range(4), (-2, -1, 0), range(-2, 10)):
+        g = random_grid(rnd, kinds=(1,))
+        if not g.can_place(piece_cells(pt, orient, row, col)):
+            continue
+        got = plan_placements(g, pt, row, col, SPAWN_COL, [], None, orient)
+        assert sorted(p.dest for p in got) == sorted(p.dest for p in enumerate_placements(g, pt, row, col, orient))
+        planned += row < 0
+    assert planned > 50
+
+
 def test_packed_search_matches_the_reference_with_a_well():
-    # The same pin for a crew keeping a column open: every placement scored
-    # as evaluate_well scores it, the stack high or not, and with no well
-    # exactly as evaluate_board does.
+    # The same for a crew keeping a column open, the stack high or not; with no well
+    # exactly as evaluate_board scores it.
     rnd = random.Random(5)
     checked = spoiled = 0
     for _ in range(300):
@@ -154,7 +164,7 @@ def test_packed_search_matches_the_reference_with_a_well():
         for ws in ((well, False), (well, True), NO_WELL, (g.w, False)):
             got = _expand(geo, b, st, fo, pt, s_row, s_col, ws[0], ws[1])
             assert [(c[1], c[2], c[3]) for c in got] == [(p.orient, p.col, p.drop_row) for p in ref]
-            for cand, pl in zip(got, ref):
+            for cand, pl in zip(got, ref, strict=True):
                 after, lines, eroded = simulate_lock(g, pl.dest)
                 assert cand[0] == evaluate_well(after, pl.dest, lines, eroded, well_on(g, ws)), (ws, pl)
                 if ws[0] == well and any(c == well for _, c in pl.dest):
@@ -164,8 +174,7 @@ def test_packed_search_matches_the_reference_with_a_well():
 
 
 def lookahead_reference(g, spawn_c, upcoming, ws=NO_WELL):
-    """The lookahead on Grids, a cell at a time: the best total, and the
-    line that makes it as [(orient, col), …]."""
+    """The best total, and the line that makes it as [(orient, col), …]."""
     if not upcoming:
         return 0.0, []
     pt = upcoming[0]
@@ -199,16 +208,11 @@ def test_lookahead_matches_the_reference():
         upcoming = [rnd.randrange(7) for _ in range(rnd.randrange(1, 4))]
         spawn_c = (g.w - 4) // 2
         for ws in (NO_WELL, (g.w - 1, False), (g.w - 1, True)):
-            total, line = lookahead_reference(g, spawn_c, upcoming, ws)
-            assert lookahead(g, spawn_c, upcoming, ws) == total
-            # The line the search found best is the reference's, placement
-            # for placement (short of a piece that cannot spawn).
-            assert principal_variation(g, spawn_c, upcoming, ws) == line
+            assert lookahead(g, spawn_c, upcoming, ws) == lookahead_reference(g, spawn_c, upcoming, ws)
 
 
 def test_planner_takes_the_line_it_is_handed():
-    # A board one cell short of a full bottom row: dropping an I flat into the
-    # gap must clear it, which the planner should prefer.
+    # Dropping an I flat into the gap clears the bottom row: the planner's choice.
     g = Grid(24, WIDTH)
     for c in range(WIDTH):
         if c < 3 or c > 6:
@@ -226,7 +230,7 @@ def test_no_placement_when_the_start_is_taken():
 
 
 def test_preview_is_capped_by_the_game_and_the_difficulty():
-    # The fair-visibility rule: never past next_count, whatever the difficulty.
+    # Never past next_count, whatever the difficulty.
     assert revealed_pieces(42, [], "", 0, 0, 6) == []
     assert revealed_pieces(42, [], "", 0, 3, 6) == [3, 4, 1]
     assert revealed_pieces(42, [], "", 0, 6, 1) == [3]

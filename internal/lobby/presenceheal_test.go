@@ -9,126 +9,68 @@ import (
 	"jetris/internal/config"
 )
 
-// fetchPresence reads the player's presence entry straight from the KV.
-func fetchPresence(t *testing.T, lb *Lobby, playerID string) (PlayerPresence, bool) {
+// fetchPresence reads the player's own presence entry straight from the KV
+// (zero when missing).
+func fetchPresence(t *testing.T, lb *Lobby) PlayerPresence {
 	t.Helper()
-	entry, err := lb.kv.Get(context.Background(), config.LobbyPlayerKey(playerID))
-	if err != nil {
-		return PlayerPresence{}, false
-	}
 	var p PlayerPresence
-	if err := json.Unmarshal(entry.Value(), &p); err != nil {
-		t.Fatalf("unmarshal presence: %v", err)
-	}
-	return p, true
-}
-
-// waitForPresenceStatus polls the KV until the player's presence reaches the
-// wanted status or the deadline passes.
-func waitForPresenceStatus(t *testing.T, lb *Lobby, playerID string, want PresenceStatus) PlayerPresence {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	var last PlayerPresence
-	for time.Now().Before(deadline) {
-		if p, ok := fetchPresence(t, lb, playerID); ok {
-			last = p
-			if p.Status == want {
-				return p
-			}
+	if entry, err := lb.kv.Get(context.Background(), config.LobbyPlayerKey(lb.playerID)); err == nil {
+		if err := json.Unmarshal(entry.Value(), &p); err != nil {
+			t.Fatalf("unmarshal presence: %v", err)
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("presence never reached status %d, last: %+v", want, last)
-	return last
+	return p
 }
 
-// TestPresenceHealsWhenGameDeleted reproduces the stuck "in game" bug: a
-// player whose game is archived by ANOTHER client (which deletes the KV
-// listing) has no LeaveGame call of their own — before the self-heal in
-// handleGameUpdate their heartbeat would re-publish the stale in-game status
-// forever, leaving them un-invitable in every other player's lobby.
-func TestPresenceHealsWhenGameDeleted(t *testing.T) {
+func waitPresenceStatus(t *testing.T, lb *Lobby, want PresenceStatus) PlayerPresence {
+	t.Helper()
+	var p PlayerPresence
+	waitFor(t, "the presence status", func() bool {
+		p = fetchPresence(t, lb)
+		return p.PlayerID != "" && p.Status == want
+	})
+	return p
+}
+
+func joinedLobby(t *testing.T) (*Lobby, string) {
+	t.Helper()
 	lb, _ := setupLobby(t)
-	ctx := context.Background()
+	gameID := createGame(t, lb, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2})
+	joinGame(t, lb, gameID, 0)
+	waitPresenceStatus(t, lb, StatusInGame)
+	return lb, gameID
+}
 
-	gameID, err := lb.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, Rules: config.GameRules{Ghost: true}})
-	if err != nil {
+// Another client's archiver deletes the listing without touching our
+// presence, which must not stay "in game".
+func TestPresenceHealsWhenGameDeleted(t *testing.T) {
+	lb, gameID := joinedLobby(t)
+	if err := lb.kv.Delete(context.Background(), config.LobbyGameKey(gameID)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lb.JoinGame(ctx, gameID, 0); err != nil {
-		t.Fatal(err)
-	}
-	waitForPresenceStatus(t, lb, lb.PlayerID(), StatusInGame)
-
-	// Simulate the archiver on another client: it deletes the game's KV
-	// listing (archive.ArchiveAndCleanup) without touching OUR presence.
-	if err := lb.kv.Delete(ctx, config.LobbyGameKey(gameID)); err != nil {
-		t.Fatal(err)
-	}
-
-	p := waitForPresenceStatus(t, lb, lb.PlayerID(), StatusInLobby)
-	if p.GameID != "" {
+	if p := waitPresenceStatus(t, lb, StatusInLobby); p.GameID != "" {
 		t.Errorf("expected empty game ID after heal, got %q", p.GameID)
 	}
 }
 
-// TestPresenceHealsWhenGameStampedDead covers the other death shape: the
-// listing is not deleted but overwritten with a terminal status (the startup
-// cleanup pass writes archived listings that way).
+// The startup cleanup overwrites the listing with a final status instead.
 func TestPresenceHealsWhenGameStampedDead(t *testing.T) {
-	lb, _ := setupLobby(t)
-	ctx := context.Background()
-
-	gameID, err := lb.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, Rules: config.GameRules{Ghost: true}})
-	if err != nil {
+	lb, gameID := joinedLobby(t)
+	data, _ := json.Marshal(GameListing{GameID: gameID, Status: config.GameStatusArchived})
+	if _, err := lb.kv.Put(context.Background(), config.LobbyGameKey(gameID), data); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lb.JoinGame(ctx, gameID, 0); err != nil {
-		t.Fatal(err)
-	}
-	waitForPresenceStatus(t, lb, lb.PlayerID(), StatusInGame)
-
-	listing := GameListing{GameID: gameID, Status: config.GameStatusArchived}
-	data, _ := json.Marshal(listing)
-	if _, err := lb.kv.Put(ctx, config.LobbyGameKey(gameID), data); err != nil {
-		t.Fatal(err)
-	}
-
-	waitForPresenceStatus(t, lb, lb.PlayerID(), StatusInLobby)
+	waitPresenceStatus(t, lb, StatusInLobby)
 }
 
-// TestPresenceUntouchedWhenOtherGameDies makes sure the self-heal only fires
-// for OUR current game: some unrelated game being archived must not flip an
-// in-game player back to "in lobby".
 func TestPresenceUntouchedWhenOtherGameDies(t *testing.T) {
-	lb, _ := setupLobby(t)
-	ctx := context.Background()
-
-	otherID, err := lb.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, Rules: config.GameRules{Ghost: true}})
-	if err != nil {
+	lb, gameID := joinedLobby(t)
+	otherID := createGame(t, lb, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2})
+	if err := lb.kv.Delete(context.Background(), config.LobbyGameKey(otherID)); err != nil {
 		t.Fatal(err)
 	}
-	gameID, err := lb.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, Rules: config.GameRules{Ghost: true}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := lb.JoinGame(ctx, gameID, 0); err != nil {
-		t.Fatal(err)
-	}
-	waitForPresenceStatus(t, lb, lb.PlayerID(), StatusInGame)
-
-	if err := lb.kv.Delete(ctx, config.LobbyGameKey(otherID)); err != nil {
-		t.Fatal(err)
-	}
-
-	// Give the watcher time to deliver the unrelated delete, then confirm the
-	// presence still says in-game for our game.
-	time.Sleep(500 * time.Millisecond)
-	p, ok := fetchPresence(t, lb, lb.PlayerID())
-	if !ok {
-		t.Fatal("presence entry missing")
-	}
-	if p.Status != StatusInGame || p.GameID != gameID {
+	time.Sleep(500 * time.Millisecond) // the watcher delivers the delete
+	if p := fetchPresence(t, lb); p.Status != StatusInGame || p.GameID != gameID {
 		t.Errorf("presence disturbed by unrelated game death: %+v", p)
 	}
 }

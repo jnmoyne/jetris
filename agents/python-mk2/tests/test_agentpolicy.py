@@ -6,10 +6,8 @@ from python_mk2.wire import player_summary
 
 
 def test_agent_policy_per_team():
-    """max_agents caps the agents of EACH team of a teams game: a team whose
-    agent seats are taken is full for an agent while a seat stays free for a
-    human, and pick_team steers round it; an invited join is exempt.
-    Elsewhere the cap is on the whole game."""
+    """max_agents caps the agents of EACH team of a teams game, whatever seats stay free
+    for humans; an invitation is exempt."""
     g = {"mode": MODE_TEAMS, "status": "created", "team_count": 2, "team_size": 2, "player_count": 4,
          "max_agents": 1, "players": [player_summary("bot", "", seat=0, team=0, agent=True)]}
     assert joinable(g), "a 2v2 with one agent seat per team and team B empty is not joinable"
@@ -39,8 +37,7 @@ def _agent():
 
 
 def test_fresh_invites():
-    """Pending invitations, oldest first: not the declined, the stale or the
-    undated ones."""
+    """Oldest first, without the declined, the stale and the undated ones."""
     from datetime import datetime, timedelta, timezone
 
     def stamp(seconds_ago):
@@ -58,9 +55,8 @@ def test_fresh_invites():
 
 
 async def test_select_game_order():
-    """An explicit --join first; then a fresh invitation to a listed game
-    (its team noted); then, with --auto-join, the oldest joinable listing,
-    the game ID breaking ties."""
+    """--join first, then a fresh invitation to a listed game, then with --auto-join the
+    oldest joinable listing."""
     from python_mk2.wire import now_rfc
 
     a = _agent()

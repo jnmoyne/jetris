@@ -1,4 +1,4 @@
-"""NATS CLI contexts, resolved from a private config directory."""
+"""NATS CLI contexts, from a private config directory."""
 
 import json
 

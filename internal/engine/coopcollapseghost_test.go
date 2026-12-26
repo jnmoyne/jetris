@@ -9,18 +9,10 @@ import (
 	"jetris/internal/game"
 )
 
-// TestCoopCollapseNeverCopiesPeerPiece reproduces the jetris-eu incident of
-// 2026-09-12 (game 0ca68b24): a's lock completes a row, and between a's
-// projection of the collapse — with b's piece where a last saw it — and its
-// publish, b moves twice. a's batch loses its CAS race. Merged cell by cell
-// from the stale projection, it used to skip the cells b's piece holds now
-// but still write the projection's shifted copy of b's piece into the cells
-// it had moved off: seat 1 with cells at two anchors on the stream. b's
-// engine adopted the copy, the real cells stayed behind as a ghost nobody
-// vacated, and the ghost held a's spawn box for the rest of the game. The
-// collapse is now projected again off a server snapshot
-// (publishCoopTransform): b's piece, shifted with the stack, stays one whole
-// piece, and b plays on from where the collapse put it.
+// a's lock completes a row, and b moves twice between a's projection of the collapse and
+// its publish. The collapse must be projected again off a fresh snapshot: merged from the
+// stale one it wrote a second copy of b's piece, whose real cells stayed behind as a
+// ghost.
 func TestCoopCollapseNeverCopiesPeerPiece(t *testing.T) {
 	const gameID = "crew-collapse-ghost"
 	js, es := startCrewGame(t, gameID, 2, 2, 4)
@@ -28,9 +20,7 @@ func TestCoopCollapseNeverCopiesPeerPiece(t *testing.T) {
 	pf := a.Playfield()
 	bottom := pf.Height - 1
 
-	// b's piece (seed 42: a T at the seat's spawn point, col 7) down into
-	// the visible rows — above the row a will clear, out of a's drop path
-	// (cols 3-5) — so the collapse shifts it.
+	// b's T into the visible rows, clear of a's drop, so the collapse shifts it.
 	waitUntil(t, 5*time.Second, func() bool {
 		p := b.Playfield().ActivePieceForPlayer(1)
 		if p == nil {
@@ -44,8 +34,7 @@ func TestCoopCollapseNeverCopiesPeerPiece(t *testing.T) {
 	}, "b's piece to descend into the visible rows")
 	idx0 := b.PieceIdx()
 
-	// The bottom row filled but for a's T's footprint: a's hard drop
-	// completes it.
+	// a's hard drop completes the bottom row.
 	cells := make([]game.Cell, pf.Width)
 	for c := range cells {
 		if c < 3 || c > 5 {
@@ -63,8 +52,7 @@ func TestCoopCollapseNeverCopiesPeerPiece(t *testing.T) {
 		return n == pf.Width-3
 	}, "the pre-filled bottom row to apply")
 
-	// The race: b moves twice while a's collapse is projected but not yet
-	// published. The hook runs on a's consumer goroutine, off a's lock.
+	// The hook runs on a's consumer goroutine, off a's lock.
 	var hookFailed atomic.Value
 	a.testHookBeforeCoopClearPublish = func() {
 		bp := func() *game.Piece { return b.Playfield().ActivePieceForPlayer(1) }
@@ -94,8 +82,6 @@ func TestCoopCollapseNeverCopiesPeerPiece(t *testing.T) {
 	}
 	time.Sleep(300 * time.Millisecond) // the collapse's echo, on b
 
-	// THE ASSERTION: on the stream, seat 1's cells make exactly one piece,
-	// and it is the piece b's engine holds.
 	on := seatCellsOnStream(t, js, gameID, pf, 1)
 	anchors := anchorsOf(on)
 	if len(on) != 4 || len(anchors) != 1 {
@@ -111,7 +97,7 @@ func TestCoopCollapseNeverCopiesPeerPiece(t *testing.T) {
 		}
 	}
 
-	// And b plays on from there: a move moves that piece, whole.
+	// b plays on: a move moves that piece, whole.
 	col := bp.Col
 	b.MoveLeft()
 	waitUntil(t, 3*time.Second, func() bool {
@@ -133,8 +119,7 @@ func describeAnchors(anchors map[game.Piece]int) string {
 	return s
 }
 
-// pollUntil is waitUntil off the test goroutine: it reports the outcome
-// instead of failing the test.
+// pollUntil is waitUntil off the test goroutine: it reports instead of failing.
 func pollUntil(timeout time.Duration, cond func() bool) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {

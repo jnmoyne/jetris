@@ -13,21 +13,13 @@ import (
 	natspkg "jetris/internal/nats"
 )
 
-// A crew of one is the only writer to its game: the engine plays on its
-// local board and journals every write to the stream as a batch with no
-// expectation, sent and never waited for (solo.go). These tests pin the
-// journal — the pipeline tests (pipeline_test.go) pin the shared board's CAS
-// pipeline on a two-seat crew.
+// The solo journal (solo.go); pipeline_test.go has the shared board's pipeline.
 
-// soloEngine is setupEngine + Start on the one-seat game: the solo journal,
-// with the first piece spawned and its batch acked.
+// soloEngine is a started one-seat game's engine, the first piece spawned and acked.
 func soloEngine(t *testing.T) (*Engine, jetstream.JetStream, string) {
 	t.Helper()
 	e, js, gameID := setupEngine(t)
-	if err := e.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(e.Stop)
+	start(t, e)
 	if !e.solo() {
 		t.Fatal("a one-seat cooperative game is not solo")
 	}
@@ -37,8 +29,7 @@ func soloEngine(t *testing.T) (*Engine, jetstream.JetStream, string) {
 	return e, js, gameID
 }
 
-// streamBoard is the own board as the STREAM holds it: the last message of
-// every cell subject, the truth every other consumer reads.
+// streamBoard is the board as the stream has it.
 func streamBoard(t *testing.T, js jetstream.JetStream, gameID string, width, height int) *game.Playfield {
 	t.Helper()
 	subjects := make([]string, 0, width*height)
@@ -79,9 +70,8 @@ func sameRows(a, b []game.Row) bool {
 	return true
 }
 
-// streamConverges waits until the stream holds exactly the local board: the
-// journal caught up with the game. The local board keeps moving (gravity),
-// so the two are compared as taken together.
+// streamConverges waits until the stream holds the local board, both taken together: gravity keeps
+// moving it.
 func streamConverges(t *testing.T, e *Engine, js jetstream.JetStream, gameID string) {
 	t.Helper()
 	waitUntil(t, 10*time.Second, func() bool {
@@ -94,9 +84,7 @@ func streamConverges(t *testing.T, e *Engine, js jetstream.JetStream, gameID str
 	}, "the stream to converge on the local board")
 }
 
-// TestSoloIsTheOnlyWriter: the journal is for the player of a one-seat
-// cooperative game and nobody else — not a crew of two, not a spectator of
-// the solo game, not a game of another mode, not an engine never started.
+// Only for the player of a one-seat cooperative game.
 func TestSoloIsTheOnlyWriter(t *testing.T) {
 	e := New(nil, "g", "p0", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	if e.solo() {
@@ -122,11 +110,8 @@ func TestSoloIsTheOnlyWriter(t *testing.T) {
 	}
 }
 
-// TestSoloJournalsUnguarded: in the optimistic mode a burst of moves is
-// played on the local board at once — before a single ack — and every
-// batch goes out on its own with NO expectation, none held behind a limit;
-// the acked replica trails until the acks come, then the acks and the echo
-// converge on the local board. Nothing to repair, nothing to flash.
+// In the optimistic mode a burst is on the local board before any ack, and every batch goes out on
+// its own with no expectation and no limit.
 func TestSoloJournalsUnguarded(t *testing.T) {
 	e, js, gameID := soloEngine(t)
 	e.SetPublishMode(PublishOptimistic)
@@ -169,8 +154,7 @@ func TestSoloJournalsUnguarded(t *testing.T) {
 	want := start
 	want.Col--
 	want.Row += 2
-	// The local board has the whole burst while every ack is still held
-	// (a gravity tick may add a row).
+	// A gravity tick may add a row.
 	waitUntil(t, 5*time.Second, func() bool {
 		p := e.Playfield().ActivePieceForPlayer(0)
 		return p != nil && p.Col == want.Col && p.Row >= want.Row && len(e.BufferedMoves()) == 0
@@ -185,8 +169,7 @@ func TestSoloJournalsUnguarded(t *testing.T) {
 		t.Fatalf("%d cells went out with an expectation; a solo batch carries none", got)
 	}
 
-	// (The acked replica is not asserted while the acks are held: the
-	// consumer's echo keeps it too, and the echo is not held.)
+	// The acked replica is not checked while the acks are held: the echo keeps it too.
 	close(release)
 	waitUntil(t, 5*time.Second, func() bool {
 		if e.InflightSteps() != 0 {
@@ -207,22 +190,17 @@ func TestSoloJournalsUnguarded(t *testing.T) {
 	}
 }
 
-// TestSoloLocksClearsAndSpawnsAtOnce: a hard drop locks the piece, clears
-// the line it completes, scores it and spawns the next piece on the local
-// board the moment it is made — with every ack held, not one round trip
-// paid — and the journal carries the lock, the clear and the spawn out
-// behind it, in that order, so the stream ends up holding the same board.
+// With every ack held a hard drop locks, clears, scores and spawns at once, and the journal has the
+// three in that order.
 func TestSoloLocksClearsAndSpawnsAtOnce(t *testing.T) {
-	e, js, gameID := soloEngine(t) // seed 42: the first piece is a T, spawned at column 3
+	e, js, gameID := soloEngine(t) // seed 42: a T first, at column 3
 	start := *e.Playfield().ActivePieceForPlayer(0)
 	release := make(chan struct{})
 	e.testHookBeforeStepResolve = func() { <-release }
 	var sent atomic.Int32
 	e.testHookBeforeStepSend = func([]natspkg.CellUpdate) { sent.Add(1) }
 
-	// The bottom row filled except under the T's three bottom cells: the
-	// drop completes it. Planted on the local board — the board the solo
-	// game is played on.
+	// The bottom row but for the T's three cells, planted on the local board.
 	pf := e.Playfield()
 	bottom := pf.Height - 1
 	e.mu.Lock()
@@ -262,9 +240,7 @@ func TestSoloLocksClearsAndSpawnsAtOnce(t *testing.T) {
 	}
 }
 
-// TestSoloSyncOneBatchAtATime: the pessimistic mode lets one batch out at a
-// time — the moves made while it is in flight wait in the queue and go out
-// together behind its ack — still with no expectation on any cell.
+// Sync mode: one batch at a time, the moves made meanwhile together behind it.
 func TestSoloSyncOneBatchAtATime(t *testing.T) {
 	e, js, gameID := soloEngine(t)
 	e.SetPublishMode(PublishSync)
@@ -280,14 +256,13 @@ func TestSoloSyncOneBatchAtATime(t *testing.T) {
 	release := make(chan struct{})
 	e.testHookBeforeStepResolve = func() { <-release }
 
-	// The left goes out alone; the downs, made while it is in flight, wait.
 	e.MoveLeft()
 	waitUntil(t, 5*time.Second, func() bool { return e.InflightSteps() == 1 }, "the left to go out")
 	e.MoveDown()
 	e.MoveDown()
 	e.MoveDown()
 	waitUntil(t, 5*time.Second, func() bool { return len(e.BufferedMoves()) == 3 }, "the three downs to queue")
-	time.Sleep(100 * time.Millisecond) // long enough for a batch to have gone out, had one been let out
+	time.Sleep(100 * time.Millisecond) // long enough for another batch to have gone out
 	if got := e.InflightSteps(); got != 1 {
 		t.Fatalf("%d batches in flight with the first one's ack held, want 1: the sync mode lets one out at a time", got)
 	}
@@ -316,10 +291,8 @@ func TestSoloSyncOneBatchAtATime(t *testing.T) {
 	streamConverges(t, e, js, gameID)
 }
 
-// TestSoloLostBatchIsJournaledAgain: a batch the server does not commit is
-// not a lost race but a lost write — the local board is never rolled back
-// and nothing flashes; once the pipeline drains, the cells the stream is
-// missing are journaled again, and the stream converges on the game.
+// A batch that does not commit is a lost write, not a lost race: no rollback and no flash, and the
+// missing cells are journaled again.
 func TestSoloLostBatchIsJournaledAgain(t *testing.T) {
 	e, js, gameID := soloEngine(t)
 	e.SetPublishMode(PublishOptimistic)
@@ -343,9 +316,7 @@ func TestSoloLostBatchIsJournaledAgain(t *testing.T) {
 	var sent atomic.Int32
 	e.testHookBeforeStepSend = func(updates []natspkg.CellUpdate) {
 		if sent.Add(1) == 2 {
-			// The second batch is made to fail at the server: an
-			// expectation that cannot hold, standing in for a link that
-			// dropped it. The journal never sends one of its own.
+			// An expectation that cannot hold stands in for the link's failure.
 			updates[0].Expect = natspkg.ExpectOwnSubject
 			updates[0].ExpectLastSeq = 1 << 40
 		}
@@ -360,9 +331,7 @@ func TestSoloLostBatchIsJournaledAgain(t *testing.T) {
 		p := e.Playfield().ActivePieceForPlayer(0)
 		return p != nil && p.Col == want.Col && len(e.BufferedMoves()) == 0
 	}, "the three lefts to play on the local board")
-	// The stream converges on the local board only through the resync: the
-	// lost batch's vacates never reached it, so without the resync the cells
-	// the first left wrote would sit there as a stray piece forever.
+	// Without the resync the first left's cells would stay as a stray piece.
 	streamConverges(t, e, js, gameID)
 	e.mu.Lock()
 	lost := e.soloLost

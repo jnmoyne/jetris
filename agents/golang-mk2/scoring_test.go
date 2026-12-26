@@ -5,8 +5,7 @@ import (
 	"time"
 )
 
-// The Guideline tables, row by row — the same numbers the GUI's
-// internal/game/scoring_test.go pins, so the two never drift apart.
+// The Guideline tables: the same numbers internal/game/scoring_test.go pins.
 func TestClearInfoPointsAndAttack(t *testing.T) {
 	cases := []struct {
 		name         string
@@ -50,29 +49,22 @@ func TestClearInfoPointsAndAttack(t *testing.T) {
 	if got := dropPoints(3, 7); got != 17 {
 		t.Errorf("dropPoints(3, 7) = %d, want 17", got)
 	}
-	if got := (clearInfo{lines: 4, backToBack: true, combo: 2}).name(); got != "quad, back-to-back, combo 2" {
-		t.Errorf("name = %q", got)
-	}
 }
 
-// scoreLevel is the level a clear is scored at — the level gravity falls
-// at (level): the seat's own lines' in competitive, the shared
-// progression's on a shared board; 1 at the start, one more every ten lines.
+// The level is the seat's own lines' in competitive, the shared progression's
+// on a shared board.
 func TestScoreLevel(t *testing.T) {
 	g := &Game{mode: modeCompetitive}
-	if g.scoreLevel() != 1 || g.level() != 1 {
-		t.Errorf("levels = %d/%d, want 1/1 with no lines", g.scoreLevel(), g.level())
+	if g.level() != 1 {
+		t.Errorf("level = %d, want 1 with no lines", g.level())
 	}
 	g.lines = 23
-	if g.scoreLevel() != 3 {
-		t.Errorf("scoreLevel = %d, want 3 at 23 own lines in competitive", g.scoreLevel())
-	}
 	if g.level() != 3 {
-		t.Errorf("gravity level = %d, want 3: competitive gravity follows the seat's own lines", g.level())
+		t.Errorf("level = %d, want 3 at 23 own lines in competitive", g.level())
 	}
 	coop := &Game{mode: modeCooperative, totalLines: 45}
-	if coop.scoreLevel() != 5 || coop.level() != 5 {
-		t.Errorf("coop levels = %d/%d, want 5/5 at 45 shared lines", coop.scoreLevel(), coop.level())
+	if coop.level() != 5 {
+		t.Errorf("coop level = %d, want 5 at 45 shared lines", coop.level())
 	}
 	teams := &Game{mode: modeTeams, team: 1, teamLines: []int{80, 30}}
 	if teams.level() != 4 {
@@ -83,9 +75,7 @@ func TestScoreLevel(t *testing.T) {
 	}
 }
 
-// gravityInterval is the Tetris Worlds curve exactly (gameplays §7), the
-// same numbers the GUI's engine plays by: (0.8 − (L − 1) × 0.007)^(L − 1)
-// seconds at level L, levels 1 to 15, the top two faster than a frame.
+// The Tetris Worlds curve (gameplays §7).
 func TestGravityCurve(t *testing.T) {
 	wantMicros := []int64{1000000, 793000, 617796, 472729, 355197, 262004, 189677, 134735, 93882, 64152, 42976, 28218, 18153, 11439, 7059}
 	for i, us := range wantMicros {
@@ -98,14 +88,13 @@ func TestGravityCurve(t *testing.T) {
 	}
 }
 
-// fallRows is the rows gravity owes taken as one move: as far as the board
-// allows, stopping at the stack (the piece will lock) or at another
-// player's falling piece (transient: it waits).
+// The rows gravity owes fall as one move, down to the stack or another player's
+// falling piece (transient).
 func TestFallRows(t *testing.T) {
 	g := newGame(&Agent{name: "me", stopCh: make(chan struct{})}, "g", 0)
 	g.w, g.h = 10, 24
 	o := active{1, 0, 4, 4} // an O piece: rows 4-5, columns 4-5 (pieceCells)
-	cs := pieceCells(o.pt, o.orient, o.row, o.col)
+	cs := o.cells()
 	top := cs[0].r
 	for _, c := range cs {
 		top = min(top, c.r)
@@ -119,8 +108,7 @@ func TestFallRows(t *testing.T) {
 	if fell != 3 || transient || to.row != o.row+3 {
 		t.Fatalf("free board: fell %d rows to %v (transient %v), want 3", fell, to, transient)
 	}
-	// The stack two rows down: one row falls, and the piece is on the
-	// stack — not transient.
+	// The stack two rows down.
 	for c := 0; c < g.w; c++ {
 		g.locked[cell{bottom + 2, c}] = wireCell{O: true, T: 1}
 	}
@@ -128,7 +116,7 @@ func TestFallRows(t *testing.T) {
 	if fell != 1 || transient || to.row != o.row+1 {
 		t.Fatalf("stack two rows down: fell %d rows to %v (transient %v), want 1 onto the stack", fell, to, transient)
 	}
-	// A teammate's falling piece two rows down instead: one row, then wait.
+	// A teammate's falling piece two rows down instead.
 	g.locked = map[cell]wireCell{}
 	for c := 0; c < g.w; c++ {
 		g.othersAct[cell{bottom + 2, c}] = 1
@@ -137,7 +125,6 @@ func TestFallRows(t *testing.T) {
 	if fell != 1 || !transient || to.row != o.row+1 {
 		t.Fatalf("teammate two rows down: fell %d rows to %v (transient %v), want 1 and transient", fell, to, transient)
 	}
-	// Owed nothing: nothing moves, and nothing is reported blocked.
 	if to, fell, transient = g.fallRows(o, 0); fell != 0 || transient || to != o {
 		t.Fatalf("owed 0: fell %d (transient %v) to %v", fell, transient, to)
 	}

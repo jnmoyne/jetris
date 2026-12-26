@@ -13,10 +13,6 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// TestStartEmbeddedServer pins the "Run own NATS server" backend: the server
-// comes up JetStream-enabled with the given store dir, accepts a client, and
-// can create a stream. Port -1 picks a free port so the test never collides
-// with a real server on 4222.
 func TestStartEmbeddedServer(t *testing.T) {
 	srv, err := StartEmbeddedServer(t.TempDir(), -1, -1)
 	if err != nil {
@@ -29,8 +25,6 @@ func TestStartEmbeddedServer(t *testing.T) {
 		t.Fatalf("connect to embedded server: %v", err)
 	}
 	defer nc.Close()
-	// The WebSocket listener — what the browser build dials — is up too, on
-	// its own port, and speaks plain ws:// (nats.go dials it natively).
 	wsURL := srv.WebsocketURL()
 	if !strings.HasPrefix(wsURL, "ws://") {
 		t.Fatalf("WebsocketURL() = %q, want a ws:// listener", wsURL)
@@ -66,7 +60,6 @@ func TestStartEmbeddedServer(t *testing.T) {
 	}
 }
 
-// TestLanIP pins that LanIP always yields a parseable IPv4 address.
 func TestLanIP(t *testing.T) {
 	ip := net.ParseIP(LanIP())
 	if ip == nil || ip.To4() == nil {

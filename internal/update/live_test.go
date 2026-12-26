@@ -1,8 +1,8 @@
 package update
 
-// Opt-in check against the real GitHub API (needs network):
+// Opt-in, as it asks GitHub:
 //
-//	JETRIS_LIVE_UPDATE_CHECK=1 go test ./internal/update/ -run TestLiveLatest -v
+//  	JETRIS_LIVE_UPDATE_CHECK=1 go test ./internal/update/ -run TestLiveLatest -v
 
 import (
 	"context"

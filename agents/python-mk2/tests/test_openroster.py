@@ -15,9 +15,8 @@ def listing(status, invite_only, players):
 
 
 def test_joinable_in_progress():
-    """An open game takes joiners before it starts and while it runs (never
-    during the countdown, never when full or closed to agents) and an invite
-    game takes nobody uninvited."""
+    """An open game takes joiners before it starts and while it runs, never during the
+    countdown; an invite game takes nobody uninvited."""
     one = [seat("a", 0)]
     assert joinable(listing("created", False, one)) and joinable(listing("in_progress", False, one))
     assert not joinable(listing("starting", False, one)) and not joinable(listing("finished", False, one))
@@ -27,15 +26,14 @@ def test_joinable_in_progress():
 
 
 def test_free_seat():
-    """The lowest free seat: a departed middle seat is the next one taken."""
-    s, _, ok = free_seat(listing("in_progress", False, [seat("a", 0), seat("c", 2)]), 0)
-    assert ok and s == 1
+    """A departed middle seat is the next one taken."""
+    assert free_seat(listing("in_progress", False, [seat("a", 0), seat("c", 2)]), 0) == (1, 0)
     full = [seat("a", 0), seat("b", 1), seat("c", 2)]
-    assert not free_seat(listing("in_progress", False, full), 0)[2], "a full game has a free seat"
+    assert free_seat(listing("in_progress", False, full), 0) is None, "a full game has a free seat"
     teams = {"mode": MODE_TEAMS, "team_count": 2, "team_size": 2, "player_count": 4,
              "players": [seat("a", 2, team=1, slot=0)]}
-    assert free_seat(teams, 1) == (3, 1, True)
-    assert free_seat(teams, 0) == (0, 0, True)
+    assert free_seat(teams, 1) == (3, 1)
+    assert free_seat(teams, 0) == (0, 0)
 
 
 def test_ready_to_start():

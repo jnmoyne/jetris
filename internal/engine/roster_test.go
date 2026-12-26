@@ -2,55 +2,25 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"jetris/internal/config"
-	natspkg "jetris/internal/nats"
-	"jetris/internal/testutil"
 )
 
-// startCoopPair brings up an in-progress two-seat cooperative game and
-// returns one engine per seat, both with their first piece on the board and
-// the idle-vacate threshold shortened to idle.
+// startCoopPair starts a two-seat cooperative game with both first pieces on the board, and idle as
+// the idle-vacate threshold.
 func startCoopPair(t *testing.T, idle time.Duration) (js jetstream.JetStream, gameID string, a, b *Engine) {
 	t.Helper()
-	url, _ := testutil.StartServer(t)
-	nc, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	js, err = jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
 	gameID = "roster-coop-game"
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
-		t.Fatal(err)
-	}
-	meta := config.GameMeta{
-		GameID: gameID, Mode: config.ModeCooperative, PlayerCount: 2, ExtraColumns: 10,
-		Seed: 42, Status: config.GameStatusInProgress,
-		CreatorID: "p0", CreatedAt: time.Now(), StartedAt: time.Now(),
-	}
-	data, _ := json.Marshal(meta)
-	if err := natspkg.PublishMeta(ctx, js, gameID, data, 0); err != nil {
-		t.Fatal(err)
-	}
+	js = newGame(t, gameID, config.GameMeta{Mode: config.ModeCooperative, PlayerCount: 2, ExtraColumns: 10, Seed: 42})
 	a = New(js, gameID, "p0", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	b = New(js, gameID, "p1", "", config.ModeCooperative, ModePlayer, 1, 0, 0)
 	a.idleVacateAfter, b.idleVacateAfter = idle, idle
 	for _, e := range []*Engine{a, b} {
-		if err := e.Start(); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(e.Stop)
+		start(t, e)
 	}
 	waitUntil(t, 5*time.Second, func() bool {
 		return a.Playfield().ActivePieceForPlayer(0) != nil && a.Playfield().ActivePieceForPlayer(1) != nil &&
@@ -59,15 +29,10 @@ func startCoopPair(t *testing.T, idle time.Duration) (js jetstream.JetStream, ga
 	return js, gameID, a, b
 }
 
-// A two-seat open co-op game with one player present is not a solo game:
-// the stream is the board (CAS on), so a second player can take the free
-// seat mid-game.
+// The second player can take the free seat mid-game, so CAS is on.
 func TestOpenTwoSeatCoopIsNotSolo(t *testing.T) {
 	e, _, _ := setupEngineSeats(t, 2)
-	defer e.Stop()
-	if err := e.Start(); err != nil {
-		t.Fatal(err)
-	}
+	start(t, e)
 	if e.solo() {
 		t.Fatal("a two-seat game with one player present plays solo")
 	}
@@ -76,13 +41,10 @@ func TestOpenTwoSeatCoopIsNotSolo(t *testing.T) {
 	}
 }
 
-// A peer's piece left standing on the crew's board — its player crashed —
-// is vacated by a playing engine once it has stood still for the threshold,
-// with one per-cell CAS batch; a piece that keeps moving never is.
+// A piece left standing for the threshold is vacated; one that keeps moving is not.
 func TestIdlePeerPieceVacatedCoop(t *testing.T) {
 	_, _, a, b := startCoopPair(t, 400*time.Millisecond)
 
-	// b keeps its piece moving: never idle long enough.
 	stop := make(chan struct{})
 	go func() {
 		left := true
@@ -106,7 +68,7 @@ func TestIdlePeerPieceVacatedCoop(t *testing.T) {
 		t.Fatal("a vacated b's piece while b was still moving it")
 	}
 
-	// b crashes: its piece stands still, and a vacates it a threshold on.
+	// b crashes.
 	b.Stop()
 	waitUntil(t, 5*time.Second, func() bool {
 		return a.Playfield().ActivePieceForPlayer(1) == nil
@@ -116,8 +78,7 @@ func TestIdlePeerPieceVacatedCoop(t *testing.T) {
 	}
 }
 
-// A peer's piece on a team board is vacated the same way, through the
-// board's txn gate.
+// On a team board the vacate goes through the gate.
 func TestIdlePeerPieceVacatedTeams(t *testing.T) {
 	_, _, engines := setupTeamsGame(t)
 	p0, p1 := engines[0], engines[1]
@@ -131,8 +92,7 @@ func TestIdlePeerPieceVacatedTeams(t *testing.T) {
 	}
 }
 
-// A seat the roster no longer holds has its piece vacated at once, idle or
-// not: the player left without vacating it (a crash on the way out).
+// At once, idle or not.
 func TestSeatGoneVacatesPiece(t *testing.T) {
 	_, _, a, b := startCoopPair(t, time.Hour)
 	b.Stop()
@@ -142,8 +102,6 @@ func TestSeatGoneVacatesPiece(t *testing.T) {
 	}, "the departed seat's piece to be vacated")
 }
 
-// Leaving a running open game takes our own piece off the board — a CAS
-// with retry, ours to move — and stops our play, before the seat is freed.
 func TestVacateOwnPieceOnLeave(t *testing.T) {
 	_, _, a, b := startCoopPair(t, time.Hour)
 	b.VacateOwnPiece(context.Background())
@@ -162,8 +120,6 @@ func TestVacateOwnPieceOnLeave(t *testing.T) {
 	}
 }
 
-// A roster that leaves every other team without a player decides a teams
-// game for the team left; a competitive game for the last seated player.
 func TestRosterChangeEndsMultiPlayfieldGame(t *testing.T) {
 	ctx := context.Background()
 	team := New(nil, "g", "me", "", config.ModeTeams, ModePlayer, 0, 0, 0)
@@ -198,7 +154,7 @@ func TestRosterChangeEndsMultiPlayfieldGame(t *testing.T) {
 		t.Fatalf("competitive verdict = %v %v, want me", w, d)
 	}
 
-	// Before the start nothing is decided, whatever the roster.
+	// Before the start nothing is decided.
 	early := New(nil, "g", "me", "", config.ModeCompetitive, ModePlayer, 0, 0, 0)
 	early.ctx = ctx
 	early.SetRoster([]Seat{{PlayerID: "me", Seat: 0}})
@@ -207,8 +163,7 @@ func TestRosterChangeEndsMultiPlayfieldGame(t *testing.T) {
 	}
 }
 
-// The last-standing rule follows the seats held once a roster is known: a
-// two-of-three-seat competitive game ends when one of the two tops out.
+// With a roster the seats held count, not the game's: two of three here.
 func TestCompetitiveLastSeatedWins(t *testing.T) {
 	ctx := context.Background()
 	e := New(nil, "g", "me", "", config.ModeCompetitive, ModePlayer, 0, 0, 0)
@@ -222,5 +177,43 @@ func TestCompetitiveLastSeatedWins(t *testing.T) {
 	}
 	if won, over := e.GameOutcome(); !won || !over {
 		t.Fatal("the last seated board did not win")
+	}
+}
+
+// The winners' last member tops out right after the win: the next roster push must not count the
+// boards again and call it a draw.
+func TestTeamsVerdictStandsAfterWinnersTopOut(t *testing.T) {
+	ctx := context.Background()
+	e := New(nil, "g", "me", "", config.ModeTeams, ModePlayer, 0, 0, 0)
+	e.teamCount, e.teamSize = 2, 1
+	e.gameStarted.Store(true)
+	e.ctx = ctx
+	seats := []Seat{{PlayerID: "me", Seat: 0, Team: 0}, {PlayerID: "b0", Seat: 1, Team: 1}}
+	e.SetRoster(seats)
+	e.handleGameEvent(ctx, GameEvent{Kind: EventGameOver, PlayerID: "b0", Team: 1})
+	e.handleGameEvent(ctx, GameEvent{Kind: EventGameOver, PlayerID: "me", Team: 0})
+	e.SetRoster(seats)
+	if won, over := e.GameOutcome(); !won || !over {
+		t.Fatalf("GameOutcome = won %v, over %v; want the win kept", won, over)
+	}
+	if w, team, decided := e.Winners(); !decided || team != 0 || !w["me"] || w["b0"] {
+		t.Fatalf("Winners = %v, team %d, %v; want team A alone", w, team, decided)
+	}
+}
+
+// A top-out still in progress when the last opponent goes does not undo the win.
+func TestLateTopOutKeepsTheWin(t *testing.T) {
+	e := New(nil, "g", "me", "", config.ModeCompetitive, ModePlayer, 0, 0, 0)
+	e.transitionToSpectator(true)
+	e.transitionToSpectator(false)
+	if won, over := e.GameOutcome(); !won || !over {
+		t.Fatalf("GameOutcome = won %v, over %v; want the win kept", won, over)
+	}
+	// But a loss can turn into a win: an eliminated player's team prevails.
+	e = New(nil, "g", "me", "", config.ModeTeams, ModePlayer, 0, 0, 0)
+	e.transitionToSpectator(false)
+	e.transitionToSpectator(true)
+	if won, _ := e.GameOutcome(); !won {
+		t.Fatal("the team's win did not reach its eliminated player")
 	}
 }

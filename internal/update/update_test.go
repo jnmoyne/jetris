@@ -17,12 +17,12 @@ func TestNewer(t *testing.T) {
 		{"v0.5.2", "v0.5.1", false},
 		{"v0.9.9", "v1.0.0", true},
 		{"v1.0.0", "v0.9.9", false},
-		{"0.5.0", "v0.5.1", true},      // the stamped tag may lack its v
-		{"v0.5", "v0.5.1", true},       // missing parts read as 0
-		{"v0.5.1-rc1", "v0.5.1", true}, // a final release follows its pre-release
+		{"0.5.0", "v0.5.1", true},
+		{"v0.5", "v0.5.1", true},
+		{"v0.5.1-rc1", "v0.5.1", true},
 		{"v0.5.1", "v0.5.1-rc2", false},
-		{"v0.5.1", "v0.5.1+build7", false}, // build metadata is not a version
-		{"dev", "v0.5.1", false},           // an unstamped build has no version to beat
+		{"v0.5.1", "v0.5.1+build7", false},
+		{"dev", "v0.5.1", false},
 		{"", "v0.5.1", false},
 		{"v0.5.0", "", false},
 		{"v0.5.0", "latest", false},
@@ -61,7 +61,7 @@ func TestCheck(t *testing.T) {
 		t.Fatalf("GitHub asked %d times, want 2", hits)
 	}
 
-	// A dev build never goes out to the network.
+	// A dev build does not ask.
 	if rel, newer, err := Check(context.Background(), "dev"); err != nil || newer || rel != (Release{}) {
 		t.Fatalf("Check(dev) = %+v newer=%v err=%v, want nothing", rel, newer, err)
 	}
@@ -86,7 +86,7 @@ func TestLatestErrors(t *testing.T) {
 		})
 	}
 
-	// The page URL falls back to the releases page when the API omits it.
+	// Without a page, the releases page.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"tag_name":"v9.0.0"}`))
 	}))
@@ -97,7 +97,6 @@ func TestLatestErrors(t *testing.T) {
 		t.Fatalf("Latest without html_url = %+v err=%v, want the releases page", rel, err)
 	}
 
-	// A cancelled context aborts the request.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := Latest(ctx); err == nil {

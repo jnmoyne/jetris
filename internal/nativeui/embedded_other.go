@@ -2,6 +2,5 @@
 
 package nativeui
 
-// embeddedAvailable: the desktop build can host the LAN party mode's
-// in-process nats-server, so the login screen offers the tab.
+// embeddedAvailable: the desktop build can host a LAN party.
 const embeddedAvailable = true

@@ -1,12 +1,10 @@
-"""Small asyncio helpers."""
 
 import asyncio
 
 
 async def wait_any(events, timeout=None):
-    """Wait until any of the events is set, or the timeout runs out. Returns
-    the index of the first event found set, -1 on a timeout. Always yields to
-    the loop at least once."""
+    """Wait until any of the events is set, or the timeout runs out: the index of
+    the first one set, -1 on a timeout. Always yields to the loop."""
     for i, e in enumerate(events):
         if e.is_set():
             await asyncio.sleep(0)

@@ -8,21 +8,13 @@ import (
 	"jetris/internal/game"
 )
 
-// TestDeferredSpawnReleasesHeldMoves: the moves pressed behind the player's
-// own hard drop are the next piece's, held for it (awaitSpawn) — for the
-// round trip the lock and the spawn take. A spawn deferred behind another
-// seat's piece for longer is not that round trip: the hold ends, the held
-// moves are let go with a flash on the spawn cells, and the moves pressed
-// after that are no-ops at once, not a queue that grows by the tap at a
-// board with no piece on it (the incident's MOVE BUFFER 182).
+// The moves held for the next piece are let go, with a flash, when its spawn is deferred for too
+// long; later ones are no-ops at once instead of piling up.
 func TestDeferredSpawnReleasesHeldMoves(t *testing.T) {
 	a, js, gameID := setupEngineSeats(t, 2)
-	a.spawnBlockedAfter = time.Hour // the blocker stays: this is about the moves held behind the drop
+	a.spawnBlockedAfter = time.Hour // the blocker stays: this is about the held moves
 	a.spawnHoldRelease = 300 * time.Millisecond
-	if err := a.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer a.Stop()
+	start(t, a)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	flashes := collectFlashes(ctx, a)
@@ -49,7 +41,7 @@ func TestDeferredSpawnReleasesHeldMoves(t *testing.T) {
 	a.HardDrop()
 	waitUntil(t, 3*time.Second, func() bool { return a.AwaitingSpawn() }, "the hold behind the drop")
 	for i := 0; i < 50; i++ {
-		a.RotateCW() // the next piece's turns, pressed at a board with no piece on it
+		a.RotateCW() // pressed at a board with no piece on it
 	}
 	waitUntil(t, 3*time.Second, func() bool { return !a.AwaitingSpawn() && len(a.BufferedMoves()) == 0 }, "the held moves to be let go")
 	if a.HasActivePiece() {
@@ -64,7 +56,6 @@ func TestDeferredSpawnReleasesHeldMoves(t *testing.T) {
 		return false
 	}, "the flash on the spawn cells")
 
-	// Later taps do not pile up: consumed at once against the empty board.
 	for i := 0; i < 20; i++ {
 		a.RotateCW()
 	}

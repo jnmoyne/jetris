@@ -4,14 +4,12 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	"jetris/internal/config"
-	natspkg "jetris/internal/nats"
 )
 
-// A game with no agent seats rejects agents and accepts humans; one with agent
-// seats accepts an agent and stamps the roster entry.
+// A game with no agent seats rejects agents; one with some admits that many
+// and marks their roster entries. Humans are unaffected.
 func TestAgentJoinPolicy(t *testing.T) {
 	lbs := setupLobbies(t, 3)
 	human, agent1, agent2 := lbs[0], lbs[1], lbs[2]
@@ -19,267 +17,149 @@ func TestAgentJoinPolicy(t *testing.T) {
 	agent2.SetAgent(true)
 	ctx := context.Background()
 
-	// maxAgents 0: agents may not join at all.
-	noAgents, err := human.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, Rules: config.GameRules{Ghost: true}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	noAgents := createGame(t, human, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2})
 	if _, err := agent1.JoinGame(ctx, noAgents, 0); !errors.Is(err, ErrAgentsNotAllowed) {
 		t.Fatalf("agent join on no-agents game: got err %v, want ErrAgentsNotAllowed", err)
 	}
-	if _, err := human.JoinGame(ctx, noAgents, 0); err != nil {
-		t.Fatalf("human join on no-agents game: %v", err)
-	}
+	joinGame(t, human, noAgents, 0)
 
-	// maxAgents 1: one agent in, the second rejected, humans unaffected.
-	oneAgent, err := human.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 3, MaxAgents: 1, Rules: config.GameRules{Ghost: true}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := agent1.JoinGame(ctx, oneAgent, 0); err != nil {
-		t.Fatalf("first agent join: %v", err)
-	}
+	oneAgent := createGame(t, human, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 3, MaxAgents: 1})
+	joinGame(t, agent1, oneAgent, 0)
 	if _, err := agent2.JoinGame(ctx, oneAgent, 0); !errors.Is(err, ErrAgentSlotsFull) {
 		t.Fatalf("second agent join: got err %v, want ErrAgentSlotsFull", err)
 	}
-	if _, err := human.JoinGame(ctx, oneAgent, 0); err != nil {
-		t.Fatalf("human join with agent seats full: %v", err)
-	}
+	joinGame(t, human, oneAgent, 0)
 
-	// The roster entry is stamped as an agent; the human's is not.
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		g, ok := human.Games()[oneAgent]
-		if ok && len(g.Players) == 2 {
-			if g.AgentCount() != 1 {
-				t.Fatalf("AgentCount = %d, want 1 (players %+v)", g.AgentCount(), g.Players)
-			}
-			for _, p := range g.Players {
-				if p.Agent != (p.PlayerID == agent1.PlayerID()) {
-					t.Fatalf("agent flag wrong on %+v", p)
-				}
-			}
-			break
+	g := waitListing(t, human, oneAgent, "both players", func(g GameListing) bool { return len(g.Players) == 2 })
+	if g.AgentCount() != 1 {
+		t.Fatalf("AgentCount = %d, want 1 (players %+v)", g.AgentCount(), g.Players)
+	}
+	for _, p := range g.Players {
+		if p.Agent != (p.PlayerID == agent1.PlayerID()) {
+			t.Fatalf("agent flag wrong on %+v", p)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for listing to show both players")
-		}
-		time.Sleep(20 * time.Millisecond)
 	}
 }
 
-// Concurrent agent joins racing for one agent seat: the CAS loop must admit
-// exactly one and reject the rest with ErrAgentSlotsFull.
+// raceJoin has every lobby join team 0 at once and counts those let in; the
+// others must fail with refusal.
+func raceJoin(t *testing.T, lbs []*Lobby, gameID string, refusal error) int {
+	t.Helper()
+	results := make(chan error, len(lbs))
+	for _, lb := range lbs {
+		go func() {
+			_, err := lb.JoinGame(context.Background(), gameID, 0)
+			results <- err
+		}()
+	}
+	ok := 0
+	for range lbs {
+		if err := <-results; err == nil {
+			ok++
+		} else if !errors.Is(err, refusal) {
+			t.Fatalf("unexpected join error: %v", err)
+		}
+	}
+	return ok
+}
+
 func TestAgentsConcurrentJoinsRespectCap(t *testing.T) {
 	lbs := setupLobbies(t, 4)
-	human := lbs[0]
-	agents := lbs[1:]
-	for _, b := range agents {
+	for _, b := range lbs[1:] {
 		b.SetAgent(true)
 	}
-	ctx := context.Background()
-
-	gameID, err := human.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 4, MaxAgents: 1, Rules: config.GameRules{Ghost: true}})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	type res struct{ err error }
-	results := make(chan res, len(agents))
-	for _, b := range agents {
-		go func(lb *Lobby) {
-			_, err := lb.JoinGame(ctx, gameID, 0)
-			results <- res{err}
-		}(b)
-	}
-	var ok, full int
-	for range agents {
-		r := <-results
-		switch {
-		case r.err == nil:
-			ok++
-		case errors.Is(r.err, ErrAgentSlotsFull):
-			full++
-		default:
-			t.Fatalf("unexpected join error: %v", r.err)
-		}
-	}
-	if ok != 1 || full != len(agents)-1 {
-		t.Fatalf("concurrent agent joins: %d succeeded, %d rejected; want 1 and %d", ok, full, len(agents)-1)
+	gameID := createGame(t, lbs[0], config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 4, MaxAgents: 1})
+	if ok := raceJoin(t, lbs[1:], gameID, ErrAgentSlotsFull); ok != 1 {
+		t.Fatalf("%d concurrent agent joins succeeded, want 1", ok)
 	}
 }
 
-// UnjoinGame frees the seat pre-start, reverts starting→created when the
-// roster is no longer full, and refuses once the game has started.
 func TestUnjoinGame(t *testing.T) {
 	lbs := setupLobbies(t, 2)
 	a, b := lbs[0], lbs[1]
 	ctx := context.Background()
-
-	gameID, err := a.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, Rules: config.GameRules{Ghost: true}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.JoinGame(ctx, gameID, 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.JoinGame(ctx, gameID, 0); err != nil {
-		t.Fatal(err)
+	status := func(players int, status config.GameStatus) func(GameListing) bool {
+		return func(g GameListing) bool { return len(g.Players) == players && g.Status == status }
 	}
 
-	// An open game never moves to starting on a full roster — its players'
-	// readiness starts it — so the roster fills and stays created. B un-joins
-	// → one seat free, still created.
+	gameID := createGame(t, a, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2})
+	joinGame(t, a, gameID, 0)
+	joinGame(t, b, gameID, 0)
+
+	// An open game does not start on a full roster.
 	if err := b.UnjoinGame(ctx, gameID); err != nil {
 		t.Fatalf("unjoin: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		g, ok := a.Games()[gameID]
-		if ok && len(g.Players) == 1 && g.Status == config.GameStatusCreated {
-			if g.Players[0].PlayerID != a.PlayerID() {
-				t.Fatalf("remaining player = %s, want %s", g.Players[0].PlayerID, a.PlayerID())
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("listing after unjoin = %+v (ok=%v), want 1 player, created", g, ok)
-		}
-		time.Sleep(20 * time.Millisecond)
+	g := waitListing(t, a, gameID, "b's departure", status(1, config.GameStatusCreated))
+	if g.Players[0].PlayerID != a.PlayerID() {
+		t.Fatalf("remaining player = %s, want %s", g.Players[0].PlayerID, a.PlayerID())
 	}
+	joinGame(t, b, gameID, 0)
 
-	// The freed seat is joinable again and re-fills the game.
-	if _, err := b.JoinGame(ctx, gameID, 0); err != nil {
-		t.Fatalf("rejoin after unjoin: %v", err)
-	}
-
-	// Once the game is started — the META is what StartGame transitions, and
-	// the start mirrors in_progress onto the listing — an OPEN game's seats
-	// still come and go: B un-joins mid-game and the seat is free again,
-	// joinable by anyone (B itself here), the game running all along.
+	// An open game's seats come and go mid-game too.
 	a.StartGame(ctx, gameID)
-	deadline = time.Now().Add(3 * time.Second)
-	for {
-		meta, _, err := natspkg.FetchGameMeta(ctx, a.GetJS(), gameID)
-		g, ok := a.Games()[gameID]
-		if err == nil && meta.Status == config.GameStatusInProgress && ok && g.Status == config.GameStatusInProgress {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for the in_progress meta and its listing mirror")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	waitListing(t, a, gameID, "the start", status(2, config.GameStatusInProgress))
 	if err := b.UnjoinGame(ctx, gameID); err != nil {
 		t.Fatalf("unjoin from a running open game: %v", err)
 	}
-	deadline = time.Now().Add(3 * time.Second)
-	for {
-		g, ok := a.Games()[gameID]
-		if ok && len(g.Players) == 1 && g.Status == config.GameStatusInProgress {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("listing after a mid-game unjoin = %+v (ok=%v), want 1 player, in progress", g, ok)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	res, err := b.JoinGame(ctx, gameID, 0)
-	if err != nil {
-		t.Fatalf("join a running open game: %v", err)
-	}
-	if res.PlayerIdx != 1 {
+	waitListing(t, a, gameID, "a mid-game departure", status(1, config.GameStatusInProgress))
+	if res := joinGame(t, b, gameID, 0); res.PlayerIdx != 1 {
 		t.Fatalf("the freed seat was %d, want 1 (a's seat 0 never moved)", res.PlayerIdx)
 	}
 
-	// An INVITE game's roster is frozen once the game starts: unjoin refuses.
-	invite, err := a.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, Rules: config.GameRules{Ghost: true}, InviteOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.JoinGame(ctx, invite, 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.Invite(ctx, b.PlayerID(), invite, 0); err != nil {
-		t.Fatal(err)
-	}
-	deadline = time.Now().Add(3 * time.Second)
-	for {
-		if _, err := b.JoinGame(ctx, invite, 0); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("b never saw its invitation")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	// An invite game's roster is frozen once it starts.
+	invite := createGame(t, a, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, InviteOnly: true})
+	joinGame(t, a, invite, 0)
+	sendInvite(t, a, b, invite, 0)
+	joinGame(t, b, invite, 0)
 	a.StartGame(ctx, invite)
-	deadline = time.Now().Add(3 * time.Second)
-	for {
-		meta, _, err := natspkg.FetchGameMeta(ctx, a.GetJS(), invite)
-		if err == nil && meta.Status == config.GameStatusInProgress {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for the invite game's in_progress meta")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	waitListing(t, a, invite, "the invite game's start", status(2, config.GameStatusInProgress))
 	if err := b.UnjoinGame(ctx, invite); !errors.Is(err, ErrGameStarted) {
 		t.Fatalf("unjoin after an invite game's start: got err %v, want ErrGameStarted", err)
 	}
 }
 
-// In teams mode the agent policy is per team: with MaxAgents 1 a 2v2 seats
-// one agent on EACH team — a second agent asking for a team whose agent
-// seat is taken is refused, and lands on the other team; humans are
-// unaffected. The listing also carries the creator's pause-when-alone rule
-// for the agents to read.
+// Leaving a full invite game before it starts puts it back to created.
+func TestUnjoinRevertsStarting(t *testing.T) {
+	lbs := setupLobbies(t, 2)
+	a, b := lbs[0], lbs[1]
+	gameID := createGame(t, a, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, InviteOnly: true})
+	joinGame(t, a, gameID, 0)
+	sendInvite(t, a, b, gameID, 0)
+	joinGame(t, b, gameID, 0)
+	waitListing(t, a, gameID, "a full roster", func(g GameListing) bool { return g.Status == config.GameStatusStarting })
+	if err := b.UnjoinGame(context.Background(), gameID); err != nil {
+		t.Fatal(err)
+	}
+	waitListing(t, a, gameID, "created again", func(g GameListing) bool {
+		return len(g.Players) == 1 && g.Status == config.GameStatusCreated
+	})
+}
+
+// In teams mode the agent cap is per team.
 func TestAgentJoinPolicyPerTeam(t *testing.T) {
 	lbs := setupLobbies(t, 3)
 	human, agent1, agent2 := lbs[0], lbs[1], lbs[2]
 	agent1.SetAgent(true)
 	agent2.SetAgent(true)
-	ctx := context.Background()
 
-	gameID, err := human.CreateGame(ctx, config.GameSpec{Mode: config.ModeTeams, TeamCount: 2, TeamSize: 2, MaxAgents: 1, AgentsPauseAlone: true, Rules: config.GameRules{Ghost: true}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := agent1.JoinGame(ctx, gameID, 0); err != nil {
-		t.Fatalf("first agent on team A: %v", err)
-	}
-	if _, err := agent2.JoinGame(ctx, gameID, 0); !errors.Is(err, ErrAgentSlotsFull) {
+	gameID := createGame(t, human, config.GameSpec{Mode: config.ModeTeams, TeamCount: 2, TeamSize: 2, MaxAgents: 1, AgentsPauseAlone: true})
+	joinGame(t, agent1, gameID, 0)
+	if _, err := agent2.JoinGame(context.Background(), gameID, 0); !errors.Is(err, ErrAgentSlotsFull) {
 		t.Fatalf("second agent on team A: got err %v, want ErrAgentSlotsFull", err)
 	}
-	res, err := agent2.JoinGame(ctx, gameID, 1)
-	if err != nil {
-		t.Fatalf("second agent on team B: %v", err)
-	}
-	if res.Team != 1 {
+	if res := joinGame(t, agent2, gameID, 1); res.Team != 1 {
 		t.Fatalf("second agent landed on team %d, want 1", res.Team)
 	}
-	if _, err := human.JoinGame(ctx, gameID, 0); err != nil {
-		t.Fatalf("human on team A beside the agent: %v", err)
+	joinGame(t, human, gameID, 0)
+	g := waitListing(t, human, gameID, "all three players", func(g GameListing) bool { return len(g.Players) == 3 })
+	if g.TeamAgentCount(0) != 1 || g.TeamAgentCount(1) != 1 || g.AgentCount() != 2 {
+		t.Fatalf("agents per team = %d/%d (total %d), want 1/1 (2): %+v", g.TeamAgentCount(0), g.TeamAgentCount(1), g.AgentCount(), g.Players)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		g, ok := human.Games()[gameID]
-		if ok && len(g.Players) == 3 {
-			if g.TeamAgentCount(0) != 1 || g.TeamAgentCount(1) != 1 || g.AgentCount() != 2 {
-				t.Fatalf("agents per team = %d/%d (total %d), want 1/1 (2): %+v", g.TeamAgentCount(0), g.TeamAgentCount(1), g.AgentCount(), g.Players)
-			}
-			if g.AgentSeatFree(0) || g.AgentSeatFree(1) {
-				t.Fatalf("a team still has an agent seat free: %+v", g.Players)
-			}
-			if !g.AgentsPauseAlone {
-				t.Fatalf("the listing lost the pause-when-alone rule: %+v", g)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for the listing to show all three players")
-		}
-		time.Sleep(20 * time.Millisecond)
+	if g.AgentSeatFree(0) || g.AgentSeatFree(1) {
+		t.Fatalf("a team still has an agent seat free: %+v", g.Players)
+	}
+	if !g.AgentsPauseAlone {
+		t.Fatalf("the listing lost the pause-when-alone rule: %+v", g)
 	}
 }

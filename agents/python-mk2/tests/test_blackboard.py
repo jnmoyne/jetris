@@ -1,5 +1,4 @@
-"""The blackboard's claims: their wire format, who shares a board, the keys,
-and what the watch's deliveries do to the claims held."""
+"""The blackboard's claims: their wire format, their keys, and the watch."""
 
 import json
 
@@ -14,8 +13,7 @@ from python_mk2.planner import Placement
 
 
 async def test_claim_json():
-    # The claim's wire format: the field names the guide documents,
-    # round-tripped.
+    # The field names the guide documents, round-tripped.
     g = sweep_test_game(2)
     g.piece_idx = 17
     p = Active(2, 0, SPAWN_ROW, g.spawn_c)
@@ -26,8 +24,7 @@ async def test_claim_json():
     for k in ("v", "agent", "seat", "piece", "type", "rot", "col", "cells", "lines", "phase", "eta_ms", "spawn_col",
               "t"):
         assert k in fields, f"claim JSON lacks {k!r}: {b}"
-    # A planned claim also says where the piece stands and how it drops; the
-    # other optional fields (wait_on, next, well) are absent until set.
+    # The optional fields are absent until set.
     for k in ("at", "drop"):
         assert k in fields, f"claim JSON lacks {k!r}: {b}"
     assert len(fields) == 15
@@ -40,9 +37,8 @@ async def test_claim_json():
 
 
 def test_board_name():
-    # Who coordinates with whom: the crew of a board scored together, one
-    # team of a teams game; nobody on a competitive board, a board scored
-    # per seat, or a playfield of one.
+    # Nobody coordinates on a competitive board, one scored per seat or one of a single
+    # seat.
     cases = [
         (MODE_COOPERATIVE, 0, False, 2, "crew"),
         (MODE_COOPERATIVE, 0, True, 2, ""),
@@ -65,9 +61,8 @@ def test_claim_key():
 
 
 async def test_fold_claim_raw():
-    # The watch's deliveries: a put is the seat's claim, a delete or a purge
-    # (a TTL expiry) its end, a version we do not speak nothing; every
-    # delivery moves the revision mark and wakes whoever waits on it.
+    # A put is the seat's claim, a delete or a purge (a TTL expiry) its end, a version we
+    # do not speak nothing; every delivery moves the revision mark.
     g = sweep_test_game(2)
     c = Claim(v=CLAIM_VERSION, seat=1, piece=3, type=4, rot=1, col=8, phase=PHASE_PLANNED)
     b = c.to_bytes()
@@ -90,8 +85,7 @@ async def test_fold_claim_raw():
 
 
 def test_parse_claim_reads_what_a_peer_may_write():
-    # A field absent or null reads as its zero value; a field of the wrong
-    # type, or anything that is not a JSON object, is no claim at all.
+    # An absent or null field reads as zero; a wrong type is no claim at all.
     c = parse_claim(b'{"v":1,"seat":1,"type":4,"col":8,"phase":"planned","agent":null,"lines":null,"cells":null}')
     assert c is not None and c.v == 1 and c.seat == 1 and c.col == 8 and c.agent == "" and c.lines == 0
     assert c.cells == ((0, 0), (0, 0), (0, 0), (0, 0)) and c.rev == 0

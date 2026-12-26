@@ -13,13 +13,13 @@ import (
 	natspkg "jetris/internal/nats"
 )
 
-// snapshotPiece is the player's piece as a BoardSnapshot shows it.
+// snapshotPiece is the player's piece on a snapshot.
 func snapshotPiece(snap BoardSnapshot, playerIdx int) *game.Piece {
 	pf := &game.Playfield{Width: snap.Width, Height: snap.Height, Rows: snap.Rows}
 	return pf.ActivePieceForPlayer(playerIdx)
 }
 
-// activeCellCount counts the player's active cells on a snapshot.
+// activeCellCount counts the player's active cells.
 func activeCellCount(snap BoardSnapshot, playerIdx int) int {
 	n := 0
 	for _, row := range snap.Rows {
@@ -67,26 +67,17 @@ func sameCells(a, b [][2]int) bool {
 	return true
 }
 
-// startedEngine is a started engine with the first piece on the board, on a
-// TWO-seat cooperative game whose second player never shows up: a shared
-// board, so the engine runs the CAS pipeline these tests exercise — the
-// tests' competing writes stand in for the other seat. (A one-seat game has
-// no other writer and journals without CAS: solo.go, solo_test.go.)
+// startedEngine is an engine with its first piece on a two-seat cooperative board: the CAS
+// pipeline, the tests writing in place of the other seat.
 func startedEngine(t *testing.T) (*Engine, jetstream.JetStream, string) {
 	t.Helper()
 	e, js, gameID := setupEngineSeats(t, 2)
-	if err := e.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(e.Stop)
+	start(t, e)
 	waitUntil(t, 5*time.Second, func() bool { return e.Playfield().ActivePieceForPlayer(0) != nil }, "first piece to spawn")
 	return e, js, gameID
 }
 
-// TestAsyncStepsLandInOrder: with the batches pipelined a burst of moves goes
-// out without waiting on any ack, lands in order on the acked replica, and
-// the consumer's echo converges to the same piece — nothing lost, nothing to
-// repair.
+// A burst goes out without waiting for acks and lands in order.
 func TestAsyncStepsLandInOrder(t *testing.T) {
 	e, _, _ := startedEngine(t)
 	e.SetPublishMode(PublishAsync)
@@ -102,7 +93,7 @@ func TestAsyncStepsLandInOrder(t *testing.T) {
 	want := start
 	want.Col--
 	want.Row++
-	// Column is the deterministic part: a gravity tick may add a row.
+	// The column only: a gravity tick may add a row.
 	waitUntil(t, 5*time.Second, func() bool {
 		p := e.Playfield().ActivePieceForPlayer(0)
 		return p != nil && p.Col == want.Col && p.Row >= want.Row && e.InflightSteps() == 0
@@ -116,13 +107,9 @@ func TestAsyncStepsLandInOrder(t *testing.T) {
 	}
 }
 
-// TestAsyncLostStepRollsBackAndRepairs: three pipelined lefts, the second of
-// which loses its CAS race (a competing write to a cell it guards, landed
-// just before its commit) while the third — sent before that ack came back,
-// on the assumption the second committed — goes through anyway. The engine
-// flashes the outline of where the lost step wanted to be, drops it and the
-// step behind it, and repairs the board: the piece back where it stood after
-// the first left, no stray cell left, on the acked replica and in the stream.
+// Three pipelined lefts, the second losing its race to a competing write. The third, sent on the
+// premise it landed, commits anyway. The repair puts the piece back after the first left and
+// replays the third; the lost one flashes where it was going.
 func TestAsyncLostStepRollsBackAndRepairs(t *testing.T) {
 	e, _, _ := startedEngine(t)
 	ctx := context.Background()
@@ -130,9 +117,7 @@ func TestAsyncLostStepRollsBackAndRepairs(t *testing.T) {
 	one, two := start, start
 	one.Col--
 	two.Col -= 2
-	// The cells the second left writes with a CAS expectation: new to it,
-	// and not in flight from the first (which wrote the first left's cells
-	// and vacated the spawn's).
+	// The cells the second left guards: new to it, and not in flight from the first.
 	guarded := cellsMinus(two.Cells(), one.Cells(), start.Cells())
 	if len(guarded) == 0 {
 		t.Fatal("no CAS-guarded cell on the second left")
@@ -160,9 +145,7 @@ func TestAsyncLostStepRollsBackAndRepairs(t *testing.T) {
 	e.testHookBeforeStepSend = func([]natspkg.CellUpdate) {
 		switch sent.Add(1) {
 		case 2:
-			// Land a competing write on the second left's guarded cells
-			// before its commit goes out: the expectation it carries is
-			// already built, so the batch is rejected.
+			// A competing write before the commit goes out: the expectation is already built.
 			for _, rc := range guarded {
 				if _, err := e.js.Publish(ctx, e.cellSubject(rc[0], rc[1]), empty); err != nil {
 					t.Error(err)
@@ -190,13 +173,8 @@ func TestAsyncLostStepRollsBackAndRepairs(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no CAS flash for the lost step")
 	}
-	// The repair puts the piece back after the first left, whole, with no
-	// stray cell from the poisoned third left — and then REPLAYS that third
-	// left from there: the player loses exactly the lost move, so the piece
-	// ends two columns left of the spawn (which happens to be where the lost
-	// step was headed), on the acked replica and, once echoed, on the
-	// stream's own. (A gravity tick may have added a row meanwhile; the
-	// column is what counts.)
+	// Whole, with no stray cell, two columns left of the spawn: only the lost move is gone. A
+	// gravity tick may have added a row.
 	waitUntil(t, 5*time.Second, func() bool {
 		if e.PipelineBroken() || e.InflightSteps() != 0 || len(e.BufferedMoves()) != 0 {
 			return false
@@ -217,9 +195,7 @@ func TestAsyncLostStepRollsBackAndRepairs(t *testing.T) {
 	}
 }
 
-// TestHardDropIsABarrier: a hard drop behind pipelined steps waits for their
-// acks — the piece lands from where it has been acked to be, never from an
-// optimistic position.
+// A hard drop waits for the steps ahead of it: it lands from where the piece is acked to be.
 func TestHardDropIsABarrier(t *testing.T) {
 	e, _, _ := startedEngine(t)
 	start := *e.Playfield().ActivePieceForPlayer(0)
@@ -241,7 +217,6 @@ func TestHardDropIsABarrier(t *testing.T) {
 		}
 		return false
 	}
-	// With the acks held the drop must wait.
 	deadline := time.Now().Add(300 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		if landed() {
@@ -265,9 +240,8 @@ func TestHardDropIsABarrier(t *testing.T) {
 	}, "the piece to land two columns left of the spawn")
 }
 
-// TestIntentPieceAppliesQueuedMoves: the intent piece is the piece with the
-// queued moves played out by the engine's rules — a hard drop lands it and
-// ends the look-ahead — and there is none while a lost step is repaired.
+// The intent piece has the queued moves played out, up to a hard drop; during a repair it is the
+// rollback point.
 func TestIntentPieceAppliesQueuedMoves(t *testing.T) {
 	e := New(nil, "g", "p0", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	if _, ok := e.IntentPiece(); ok {
@@ -288,18 +262,17 @@ func TestIntentPieceAppliesQueuedMoves(t *testing.T) {
 		t.Fatalf("IntentPiece = %+v, %v; want %+v", got, ok, want)
 	}
 
-	// A queued hard drop freezes the piece where it stands (the UI's ghost
-	// marks the landing); the moves behind it are the next piece's.
+	// The moves behind the drop are the next piece's.
 	e.HardDrop()
 	e.MoveLeft()
 	if got, ok := e.IntentPiece(); !ok || got != want {
 		t.Fatalf("IntentPiece with a drop queued = %+v, %v; want the piece where it stands %+v", got, ok, want)
 	}
-	// And so does a drop being committed, whatever the queue holds.
+	// So does a drop being committed.
 	e.takeMoveGroup(false) // the left
 	e.takeMoveGroup(false) // the down
 	e.takeMoveGroup(false) // the rotation
-	e.takeMoveGroup(false) // the drop, "in flight"
+	e.takeMoveGroup(false) // the drop
 	e.freezePiece(MoveHardDrop)
 	e.MoveRight()
 	if got, ok := e.IntentPiece(); !ok || got != p {
@@ -307,9 +280,7 @@ func TestIntentPieceAppliesQueuedMoves(t *testing.T) {
 	}
 	e.freezePiece(MoveDown)
 
-	// A lost step being repaired: the intent AND the acked piece are the
-	// rollback point — the piece is on its way back there — whatever the
-	// queue holds and whatever strays the replica shows.
+	// During a repair both are the rollback point.
 	if got, ok := e.AckedPiece(); !ok || got != p {
 		t.Fatalf("AckedPiece = %+v, %v; want the replica's piece %+v", got, ok, p)
 	}
@@ -325,12 +296,8 @@ func TestIntentPieceAppliesQueuedMoves(t *testing.T) {
 	}
 }
 
-// TestHeldMovesReprojectAfterRepair: moves held behind a full pipeline when
-// a step in it is lost go out only after the repair, computed from the
-// repaired board — the rollback point, actual sequences — not from the
-// optimistic position the lost step and the poisoned ones behind it had
-// promised. The steps: down, LEFT (lost), down, down fill the pipeline; the
-// held right, right, right must land from one row down, three columns right.
+// Moves held behind a full pipeline that loses a step go out after the repair, from the repaired
+// board. Down, LEFT (lost), down, down fill it; three rights are held.
 func TestHeldMovesReprojectAfterRepair(t *testing.T) {
 	e, _, _ := startedEngine(t)
 	ctx := context.Background()
@@ -338,7 +305,7 @@ func TestHeldMovesReprojectAfterRepair(t *testing.T) {
 	one := start
 	one.Row++ // after the first step
 	two := one
-	two.Col-- // where the lost step wanted to go
+	two.Col-- // where the lost step was going
 	guarded := cellsMinus(two.Cells(), one.Cells(), start.Cells())
 	if len(guarded) == 0 {
 		t.Fatal("no CAS-guarded cell on the lost step")
@@ -371,11 +338,7 @@ func TestHeldMovesReprojectAfterRepair(t *testing.T) {
 	}, "the pipeline to fill and the three rights to wait")
 	close(release)
 
-	// The lost LEFT is the one move the player pays for. The two downs
-	// pipelined behind it are replayed from the repaired board, then the
-	// three rights: one row down (the first step), two more (the replay),
-	// three columns right — never two columns left of that, which is where
-	// the lost step's assumptions would have taken the rights.
+	// Only the lost left is gone: one row down, the two downs replayed, three columns right.
 	want := one
 	want.Row += 2
 	want.Col += 3
@@ -394,8 +357,6 @@ func TestHeldMovesReprojectAfterRepair(t *testing.T) {
 	}, "the stream to converge")
 }
 
-// TestCASFlashCarriesTarget: a lost step's flash names both the piece as it
-// stood and where it wanted to be.
 func TestCASFlashCarriesTarget(t *testing.T) {
 	e := New(nil, "g", "p0", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	pre := [][2]int{{1, 1}, {1, 2}}
@@ -411,11 +372,8 @@ func TestCASFlashCarriesTarget(t *testing.T) {
 	}
 }
 
-// TestOptimisticStepsPredictSequences: in the optimistic mode every cell of
-// a pipelined step carries an expectation — the ones a step ahead wrote,
-// still un-acked, carry that step's PREDICTED sequence — and on a quiet
-// stream (nobody else writing) the predictions hold: a burst of dependent
-// steps lands without a lost race.
+// In the optimistic mode every cell carries an expectation, the predicted sequence for one a step
+// in flight wrote; on a quiet stream the predictions hold.
 func TestOptimisticStepsPredictSequences(t *testing.T) {
 	e, _, _ := startedEngine(t)
 	start := *e.Playfield().ActivePieceForPlayer(0)
@@ -438,8 +396,7 @@ func TestOptimisticStepsPredictSequences(t *testing.T) {
 		}
 	}()
 
-	// Hold the acks so the steps are certainly pipelined, and record the
-	// second step's batch: it vacates cells the first step wrote.
+	// Acks held, the steps are pipelined for sure. The second vacates cells the first wrote.
 	var sent atomic.Int32
 	release := make(chan struct{})
 	var second []natspkg.CellUpdate
@@ -461,7 +418,7 @@ func TestOptimisticStepsPredictSequences(t *testing.T) {
 
 	inFlight := make(map[string]bool)
 	for _, rc := range cellsMinus(one.Cells(), start.Cells()) {
-		inFlight[e.cellSubject(rc[0], rc[1])] = true // written by the first step, un-acked when the second went out
+		inFlight[e.cellSubject(rc[0], rc[1])] = true // written by the first step, not acked when the second went out
 	}
 	predicted := 0
 	for _, u := range second {
@@ -493,12 +450,8 @@ func TestOptimisticStepsPredictSequences(t *testing.T) {
 	}
 }
 
-// TestOptimisticMispredictionRepairs: a message from elsewhere landing in
-// the stream just before the first step commits shifts that step's
-// sequences off the prediction; the second step's expectations on the cells
-// it wrote are therefore stale, the server rejects it, and the loss runs
-// through the ordinary rollback — the outline of where the piece wanted to
-// be flashes, and the piece settles where the first step put it.
+// A message from elsewhere shifts the first step's sequences off the prediction: the second is
+// rejected and repaired like any lost race.
 func TestOptimisticMispredictionRepairs(t *testing.T) {
 	e, js, gameID := startedEngine(t)
 	ctx := context.Background()
@@ -528,8 +481,7 @@ func TestOptimisticMispredictionRepairs(t *testing.T) {
 	e.testHookBeforeStepSend = func([]natspkg.CellUpdate) {
 		switch sent.Add(1) {
 		case 1:
-			// Something else lands in the stream before the first step's
-			// commit: its sequences come out one past the prediction.
+			// The first step's sequences come out one past the prediction.
 			if _, err := js.Publish(ctx, config.RosterSubject(gameID, "intruder"), []byte(`{}`)); err != nil {
 				t.Error(err)
 			}
@@ -552,8 +504,7 @@ func TestOptimisticMispredictionRepairs(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("a misprediction did not surface as a lost step")
 	}
-	// The mispredicted second left is dropped; the third, pipelined behind
-	// it, is replayed from the repaired board: two columns left of the spawn.
+	// The second left is dropped, the third replayed: two columns left of the spawn.
 	waitUntil(t, 5*time.Second, func() bool {
 		if e.PipelineBroken() || e.InflightSteps() != 0 || len(e.BufferedMoves()) != 0 {
 			return false
@@ -569,8 +520,7 @@ func TestOptimisticMispredictionRepairs(t *testing.T) {
 	}, "the stream to converge")
 }
 
-// TestSplitBatches: coalescing groups runs of steps and keeps the barriers
-// (a hard drop, a hold) alone; without it every move is its own batch.
+// Coalescing groups runs of steps and leaves the barriers alone.
 func TestSplitBatches(t *testing.T) {
 	queue := []MoveType{MoveLeft, MoveRight, MoveHardDrop, MoveDown, RotateCW, Rotate180, MoveHold, MoveDown}
 	got := splitBatches(queue, true)
@@ -595,10 +545,7 @@ func TestSplitBatches(t *testing.T) {
 		t.Fatalf("empty queue: %v, want none", got)
 	}
 
-	// BufferedBatches groups in sync mode always (the moves that queue
-	// during a round trip go out together), and in a pipelined mode only
-	// once the pipeline is at its limit: a transport-less engine with steps
-	// parked in flight.
+	// Grouped always in sync mode, and in a pipelined one once it is full.
 	e := New(nil, "g", "p0", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	e.MoveLeft()
 	e.MoveLeft()
@@ -624,7 +571,6 @@ func TestSplitBatches(t *testing.T) {
 	if b := e.BufferedBatches(); len(b) != 2 || len(b[0]) != 2 || b[1][0] != MoveHardDrop {
 		t.Fatalf("async engine at the limit: %v, want [[left left] [drop]]", b)
 	}
-	// The knob's limit: a lower one fills sooner.
 	e.SetInflightLimit(2)
 	e.mu.Lock()
 	e.inflight = e.inflight[:2]
@@ -640,10 +586,7 @@ func TestSplitBatches(t *testing.T) {
 	}
 }
 
-// TestPipelineCoalescesWhenFull: with the acks held, the first batches go
-// out one move each until the in-flight limit's worth are in flight; the moves
-// made from then on wait in the queue, grouped, and go out as ONE batch the
-// moment a slot frees — every move still lands, in order.
+// Past the in-flight limit the moves wait and go out as one batch when a slot frees.
 func TestPipelineCoalescesWhenFull(t *testing.T) {
 	e, _, _ := startedEngine(t)
 	start := *e.Playfield().ActivePieceForPlayer(0)
@@ -657,8 +600,6 @@ func TestPipelineCoalescesWhenFull(t *testing.T) {
 	for i := 0; i < burst; i++ {
 		e.MoveDown()
 	}
-	// The limit's worth of single-move batches fill the pipeline; the rest wait,
-	// as one group.
 	waitUntil(t, 5*time.Second, func() bool {
 		return e.InflightSteps() == DefaultInflightLimit && len(e.BufferedMoves()) == burst-DefaultInflightLimit
 	}, "the pipeline to fill and the rest of the burst to wait")
@@ -676,8 +617,7 @@ func TestPipelineCoalescesWhenFull(t *testing.T) {
 		p := e.Playfield().ActivePieceForPlayer(0)
 		return p != nil && p.Row >= want.Row && e.InflightSteps() == 0 && len(e.BufferedMoves()) == 0
 	}, "the whole burst to land")
-	// The waiting moves went out as one batch: the group plus the singles,
-	// and nothing else (a gravity tick within the test's few ms would add one).
+	// The singles and the group; a gravity tick would add one.
 	if got := sent.Load(); got != DefaultInflightLimit+1 {
 		t.Fatalf("%d batches for %d moves, want %d (the group went out as one)", got, burst, DefaultInflightLimit+1)
 	}
@@ -686,11 +626,8 @@ func TestPipelineCoalescesWhenFull(t *testing.T) {
 	}
 }
 
-// TestHardDropFlushesHeldMoves: a hard drop never waits behind a full
-// pipeline. With the acks held and the pipeline full, the steps that piled
-// up go out the moment the drop is queued — as one batch — and the drop
-// commits right behind them once they are acked, from where they left the
-// piece; the piece is frozen on the display from the moment of the drop.
+// A hard drop never waits behind a full pipeline: the steps held go out at once as one batch, the
+// drop right behind their acks, and the piece is shown frozen from the key on.
 func TestHardDropFlushesHeldMoves(t *testing.T) {
 	e, _, _ := startedEngine(t)
 	start := *e.Playfield().ActivePieceForPlayer(0)
@@ -700,7 +637,7 @@ func TestHardDropFlushesHeldMoves(t *testing.T) {
 	e.testHookBeforeStepResolve = func() { <-release }
 	e.SetPublishMode(PublishOptimistic)
 
-	// Fill the pipeline with downs, then three lefts that have to wait.
+	// Fill the pipeline with downs; three lefts wait.
 	for i := 0; i < DefaultInflightLimit; i++ {
 		e.MoveDown()
 	}
@@ -711,10 +648,7 @@ func TestHardDropFlushesHeldMoves(t *testing.T) {
 		return e.InflightSteps() == DefaultInflightLimit && len(e.BufferedMoves()) == 3
 	}, "the pipeline to fill and the lefts to wait")
 
-	// The drop: the lefts go out at once as one batch, the drop takes the
-	// piece off the queue and waits for the acks; the display freezes the
-	// piece where the lefts leave it, and a key for the next piece does not
-	// move it.
+	// The piece stands where the lefts leave it, and a key for the next piece does not move it.
 	e.HardDrop()
 	e.MoveRight()
 	waitUntil(t, 5*time.Second, func() bool {
@@ -745,7 +679,7 @@ func TestHardDropFlushesHeldMoves(t *testing.T) {
 	}, "the piece to land three columns left of where the pipeline had it")
 }
 
-// landed reports whether any cell of the board is locked.
+// landed reports whether any cell is locked.
 func landed(e *Engine) bool {
 	for _, row := range e.Snapshot().Rows {
 		for _, c := range row.Cells {
@@ -757,9 +691,7 @@ func landed(e *Engine) bool {
 	return false
 }
 
-// TestPendingDrop: a queued hard drop reports where the piece — as the
-// steps ahead of the drop leave it — is going to land; none queued, none
-// pending; a repair in progress reverts it.
+// A queued hard drop reports its landing, from where the steps ahead of it leave the piece.
 func TestPendingDrop(t *testing.T) {
 	e := New(nil, "g", "p0", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	p := game.Piece{Type: game.PieceT, Row: 2, Col: 4}
@@ -784,7 +716,7 @@ func TestPendingDrop(t *testing.T) {
 	if _, ok := e2.PendingDrop(); ok {
 		t.Fatal("a drop pending behind a hold")
 	}
-	// The drop being committed still reports its landing; a repair reverts it.
+	// A drop being committed still reports its landing, but not during a repair.
 	e.takeMoveGroup(false)
 	e.takeMoveGroup(false)
 	e.freezePiece(MoveHardDrop)
@@ -799,12 +731,8 @@ func TestPendingDrop(t *testing.T) {
 	}
 }
 
-// TestDropYieldsToReplay: a hard drop made behind a pipelined step that is
-// lost lands from where the REPLAYED moves leave the piece — after them,
-// never from the rollback point ahead of them, nor from the lost step's
-// assumptions. Steps: down, LEFT (lost), down, down fill the pipeline; two
-// rights wait, then the drop. The piece must land two columns right of the
-// spawn: the lost left dropped, the two rights replayed before the drop.
+// A hard drop behind a lost step lands from where the replay leaves the piece. Down, LEFT (lost),
+// down, down fill the pipeline; two rights wait, then the drop: two columns right of the spawn.
 func TestDropYieldsToReplay(t *testing.T) {
 	e, _, _ := startedEngine(t)
 	ctx := context.Background()
@@ -843,7 +771,7 @@ func TestDropYieldsToReplay(t *testing.T) {
 		return e.InflightSteps() == DefaultInflightLimit && len(e.BufferedMoves()) == 2
 	}, "the pipeline to fill and the rights to wait")
 	e.HardDrop()
-	// The drop flushes the rights and takes the piece off the queue.
+	// The drop flushes the rights.
 	waitUntil(t, 5*time.Second, func() bool { return len(e.BufferedMoves()) == 0 }, "the rights and the drop to be taken")
 	close(release)
 
@@ -865,8 +793,7 @@ func TestDropYieldsToReplay(t *testing.T) {
 	}
 }
 
-// TestBatchesTaken: the strip's batch ordinal counts the batches taken off
-// the queue — one per single move, one per coalesced group.
+// One per single move, one per coalesced group.
 func TestBatchesTaken(t *testing.T) {
 	e := New(nil, "g", "p0", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	e.MoveLeft()
@@ -876,7 +803,7 @@ func TestBatchesTaken(t *testing.T) {
 	if e.BatchesTaken() != 0 {
 		t.Fatalf("BatchesTaken = %d before any take", e.BatchesTaken())
 	}
-	e.takeMoveGroup(true) // the run of three steps, as one
+	e.takeMoveGroup(true) // the three steps, as one
 	if e.BatchesTaken() != 1 {
 		t.Fatalf("BatchesTaken = %d after a coalesced group, want 1", e.BatchesTaken())
 	}
@@ -887,10 +814,7 @@ func TestBatchesTaken(t *testing.T) {
 	}
 }
 
-// TestSyncMergesQueuedMoves: in sync mode the moves that queue up while a
-// batch is out on its round trip go out together as one batch when it
-// returns — a burst of twelve moves takes far fewer batches than twelve, and
-// every move still lands, in order.
+// In sync mode the moves queued during a round trip go out together.
 func TestSyncMergesQueuedMoves(t *testing.T) {
 	e, _, _ := startedEngine(t)
 	start := *e.Playfield().ActivePieceForPlayer(0)

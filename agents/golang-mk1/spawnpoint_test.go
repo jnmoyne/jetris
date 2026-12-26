@@ -2,11 +2,8 @@ package main
 
 import "testing"
 
-// The spawn point follows the seats present, as the GUI's engine lays them
-// out (config.SharedSpawnOffsetAmong): ranked in slot order, one
-// extra-columns step apart, the group centred on the board — alone in the
-// middle, a full house in the historical layout. Refreshed by every roster
-// push.
+// The spawn point follows the seats present, as config.SharedSpawnOffsetAmong
+// lays them out.
 func TestSpawnColumnFollowsSeatsPresent(t *testing.T) {
 	// Seat 2 of a three-seat crew on an 18-wide board (extra 4).
 	g := &Game{mode: modeCooperative, idx: 2, seatsOnPF: 3, extra: 4, eliminated: map[string]bool{}}

@@ -20,46 +20,31 @@ import (
 	"time"
 )
 
-// The LAN party page's certificate.
-//
-// A browser gives a page its microphone — and an AudioWorklet, which the
-// voice chat plays through — only in a secure context: https, or
-// localhost. A phone opening http://192.168.1.20:8080/ has neither, so the
-// page is served over https, and since nobody on a LAN has a certificate
-// a browser trusts, Jetris makes its own: self-signed, kept beside the
-// other preferences so it is the same certificate at the next party, and
-// every guest device accepts it once (Safari: Show Details → visit this
-// website; Chrome: Advanced → proceed). It is remade only when it is about
-// to expire or the host has an address it does not name — each remake
-// costs every guest that one warning again.
+// The LAN party page is https because a browser gives a page its microphone and
+// AudioWorklet only over that. The certificate is self-signed: every guest device
+// has to accept it, again after each remake, so it is kept and remade only when it
+// must be.
 
 const (
-	certFile = "lan-cert.pem"
-	keyFile  = "lan-key.pem"
-	// certLife is Apple's ceiling for a server certificate's validity;
-	// certRenewWithin is how close to the end it is remade.
-	certLife        = 825 * 24 * time.Hour
+	certFile        = "lan-cert.pem"
+	keyFile         = "lan-key.pem"
+	certLife        = 825 * 24 * time.Hour // the longest Apple accepts
 	certRenewWithin = 30 * 24 * time.Hour
 )
 
-// LoadOrCreateCert is the certificate for hosts (names or IPs the page is
-// advertised on), read from dir or made and written there. The certificate
-// always also names localhost, the loopback addresses, and every unicast
-// address of the machine's interfaces at the time it is made.
+// LoadOrCreateCert returns the certificate kept in dir, remade if it is about to
+// expire or does not name every one of hosts, localhost and the machine's own
+// addresses.
 func LoadOrCreateCert(dir string, hosts []string) (tls.Certificate, error) {
 	want := certHosts(hosts)
 	certPath, keyPath := filepath.Join(dir, certFile), filepath.Join(dir, keyFile)
-	if cert, err := tls.LoadX509KeyPair(certPath, keyPath); err == nil {
-		if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil && certCovers(leaf, want, time.Now()) {
-			cert.Leaf = leaf
-			return cert, nil
-		}
+	if cert, err := tls.LoadX509KeyPair(certPath, keyPath); err == nil && certCovers(cert.Leaf, want, time.Now()) {
+		return cert, nil
 	}
 	return newCert(dir, certPath, keyPath, want)
 }
 
-// certCovers reports whether leaf names every host and is good for a while
-// yet.
+// certCovers reports whether leaf names every host and is not about to expire.
 func certCovers(leaf *x509.Certificate, hosts []string, now time.Time) bool {
 	if now.Before(leaf.NotBefore) || now.Add(certRenewWithin).After(leaf.NotAfter) {
 		return false
@@ -76,19 +61,14 @@ func certCovers(leaf *x509.Certificate, hosts []string, now time.Time) bool {
 	return true
 }
 
-// certHosts is the full list a certificate must name: the hosts given,
-// localhost and the loopbacks, and the machine's own addresses — a phone
-// may reach the page by any of them.
+// certHosts is every name a guest may reach the page by.
 func certHosts(hosts []string) []string {
-	seen := map[string]bool{}
 	var out []string
 	add := func(h string) {
 		h = strings.TrimSpace(h)
-		if h == "" || seen[h] {
-			return
+		if h != "" && !slices.Contains(out, h) {
+			out = append(out, h)
 		}
-		seen[h] = true
-		out = append(out, h)
 	}
 	for _, h := range hosts {
 		add(h)
@@ -96,17 +76,16 @@ func certHosts(hosts []string) []string {
 	add("localhost")
 	add("127.0.0.1")
 	add("::1")
-	if addrs, err := net.InterfaceAddrs(); err == nil {
-		for _, a := range addrs {
-			if ipn, ok := a.(*net.IPNet); ok && ipn.IP.IsGlobalUnicast() {
-				add(ipn.IP.String())
-			}
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if ipn, ok := a.(*net.IPNet); ok && ipn.IP.IsGlobalUnicast() {
+			add(ipn.IP.String())
 		}
 	}
 	return out
 }
 
-// newCert makes a self-signed certificate for hosts and writes the pair.
+// newCert makes a certificate for hosts and writes the pair.
 func newCert(dir, certPath, keyPath string, hosts []string) (tls.Certificate, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -152,10 +131,5 @@ func newCert(dir, certPath, keyPath string, hosts []string) (tls.Certificate, er
 	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
 		return tls.Certificate{}, err
 	}
-	cert, err := tls.X509KeyPair(certPEM, keyPEM)
-	if err != nil {
-		return tls.Certificate{}, err
-	}
-	cert.Leaf, _ = x509.ParseCertificate(der)
-	return cert, nil
+	return tls.X509KeyPair(certPEM, keyPEM)
 }

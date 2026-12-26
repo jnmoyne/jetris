@@ -1,54 +1,23 @@
 #!/usr/bin/env python3
 """A minimal Jetris-playing agent in Python.
 
-This agent depends on NOTHING in the jetris repository: it implements the
-wire protocol described in ../../jetris-agent-guide.md (with the game rules
-from ../../jetris-gameplays.md) directly against NATS/JetStream, as a worked
-example that the "any language, only NATS" contract is real.
+It depends on NOTHING in the jetris repository: it speaks the wire protocol of
+../../jetris-agent-guide.md (game rules in ../../jetris-gameplays.md) straight to
+NATS/JetStream, as a worked example of the "any language, only NATS" contract.
 
-Scope (deliberately minimal):
-  - Plays COMPETITIVE mode only. It accepts invitations to competitive games
-    (declining invitations to modes it cannot play); with --auto-join it also
-    joins open competitive games that allow agents.
-  - Strategy is a naive one-ply greedy: enumerate reachable placements
-    (plain in-place rotations + sideways translations + hard drop), score
-    each resulting board (lines, holes, height, bumpiness), take the best.
-    Gravity never waits for it: the think pause and the move step shrink
-    with the level, the rows gravity owes fall as one batch and the walk
-    goes on from there in the same turn, and a piece the stack stops short
-    of its plan is planned again from where it stands.
-    It never uses SRS wall kicks: a kick-free rotation is the first SRS kick
-    offset, so its move repertoire is a legal subset of the game's.
-  - Fair visibility: decisions use only its own committed board plus its own
-    optimistic projection of it (guide §1). It never reads the meta seed
-    beyond generating its OWN piece sequence (which the protocol requires
-    every peer to do). Games may reveal a piece preview (meta next_count,
-    0-6) that an agent MAY plan with — this one keeps its strategy one-ply
-    and simply ignores its allowance, which is always legal.
-  - Publishing is OPTIMISTIC by default (guide §4.3; --publish, the human
-    client's MOVE PUBLISHING switch): a move batch is sent and the next move
-    made at once, the commit ack handled when it comes. On its own
-    competitive board — the only board this agent plays — it is the only
-    writer of its cells, so a cell an un-acked batch already wrote goes out
-    with no expectation (there is no teammate to guard it against, and a
-    shared board's predicted sequence would only lose to the opponents'
-    traffic); every other cell keeps its exact per-subject CAS. A lost batch
-    drains the pipeline, refetches the committed board, vacates the strays
-    the poisoned batches left, and re-plans; barriers (spawn, lock-in, gated
-    transforms) settle the pipeline first so their expectations are exact.
-    --publish pessimistic restores the classic one-round-trip-per-batch
-    discipline.
+  - COMPETITIVE mode only: it accepts invitations to competitive games and declines
+    the others; with --auto-join it also joins open games that allow agents.
+  - The strategy is a naive one-ply greedy: rotate in place, shift, hard drop, and
+    take the best resulting board (lines, holes, height, bumpiness). It never uses
+    wall kicks, and gravity never waits for it.
+  - Fair play (guide §1): it decides from its own board alone, and uses the meta's
+    seed only for its OWN piece sequence. It ignores the piece preview.
+  - Moves are published OPTIMISTICALLY by default (guide §4.3; --publish): the next
+    move is made while the last one's ack is on its way.
 
-Everything it carries as a peer, per the guide:
-  presence heartbeat - join via KV CAS at the lowest free seat - roster
-  announcement - ready toggle and the start rule - countdown election - its
-  own engine (spawn, gravity at the level's speed, lock-in, line clears,
-  garbage ledger CAS-adds + gated application, top-out) - scoring by the
-  modern table, announced as line_clear events - per-player game_over events
-  - the line goal - CAS batch writes with write-through - CAS-failure flashes
-  - finish + archive (version 4 record, replay copy) when it wins or a line
-  goal ends the game - clean teardown (un-join a game that never starts,
-  leave a running open game with its piece vacated).
+What it does as a peer: presence, the join and the roster, the ready toggle and the
+countdown, its own engine (spawn, gravity, lock, clears, garbage, top-out), scoring
+and its events, the line goal, the archive and the replay, and leaving cleanly.
 
 Usage:
   python agent.py --server nats://localhost:4222            # resident: waits for invitations
@@ -62,21 +31,22 @@ import argparse
 import asyncio
 import json
 import random
-import re
 import secrets
 import signal
 import sys
 import time
+from collections import Counter, defaultdict
+from contextlib import suppress
 from datetime import datetime, timezone
 
 import nats
 from nats.js import api as jsapi
 
 # --------------------------------------------------------------------------
-# Identity (jetris-agent-guide.md §2): <codename>-<instance>-<difficulty>.
-# Bump CODENAME whenever this agent's play logic changes.
+# Identity (guide §2): <codename>-<instance>-<difficulty>. Bump CODENAME whenever the
+# play logic changes.
 CODENAME = "example-py"
-DIFFICULTY = "easy"  # one fixed strength; the label is part of the name
+DIFFICULTY = "easy"
 
 # Protocol constants (guide §4, gameplays §2/§7).
 LOBBY_BUCKET = "JETRIS_LOBBY"
@@ -87,43 +57,39 @@ WIDTH = 10                    # competitive boards are always 10 wide
 HEADROOM = 4                  # rows 0..3 are the hidden spawn headroom
 REPLAY_STREAM = "JETRIS_REPLAY"
 REPLAY_PREFIX = "jetris.replay."
-ARCHIVE_GRACE = 5.0           # seconds from the finish before the game's resources go (guide §5)
-PRESENCE_SECONDS = 5.0        # presence heartbeat interval
-PRESENCE_TTL = 300.0          # per-message TTL on presence writes, 5 minutes like every seat (config.PresenceTTL, guide §5)
-INVITE_TTL = 120.0            # invitations are stale after 2 minutes
-MODE_COMPETITIVE = 1          # GameMeta/GameListing "mode" (integer on the wire)
-START_WAIT = 600.0            # a joined game that never starts is left after this long
+ARCHIVE_GRACE = 5.0           # seconds from the finish to the deletion of the game's resources (guide §5)
+PRESENCE_SECONDS = 5.0        # seconds between heartbeats
+PRESENCE_TTL = 300.0          # seconds a presence entry outlives its last heartbeat (guide §5)
+INVITE_TTL = 120.0            # seconds an invitation stays fresh
+MODE_COMPETITIVE = 1          # on the wire, the mode is an integer
+START_WAIT = 600.0            # seconds to wait for a joined game to start
 
-# Level and gravity (gameplays §7): level = 1 + lines / 10, 15 at most, from
-# this player's OWN lines in competitive; a row falls every
-# (0.8 - (L-1) * 0.007)^(L-1) seconds: 1000 ms at level 1, 7 ms at level 15.
+# Level and gravity (gameplays §7), by this player's OWN lines in competitive.
 MIN_LEVEL, MAX_LEVEL, LINES_PER_LEVEL = 1, 15, 10
 
-# Pacing. Both shrink with the level, or the piece is on the stack under its
-# spawn before it moves: the think pause is no longer than PAUSE_ROWS rows of
-# gravity, and the step between two moves no longer than one row (and never
-# under MIN_STEP).
+# Pacing, in seconds: the pause before a piece moves, no longer than PAUSE_ROWS rows of
+# gravity take, and the step between two moves, no longer than one row but at least
+# MIN_STEP. Without those limits a fast level lands the piece before it moves.
 THINK_PAUSE = 0.15
 PAUSE_ROWS = 3
 MOVE_STEP = 0.06
 MIN_STEP = 0.005
 MAX_REPLANS = 3               # re-plans of one piece before it drops where it stands
 
-# Batch-publish headers (guide §4.3; NATS atomic batch publish).
+# Atomic batch publish headers (guide §4.3).
 H_BATCH_ID = "Nats-Batch-Id"
 H_BATCH_SEQ = "Nats-Batch-Sequence"
 H_BATCH_COMMIT = "Nats-Batch-Commit"
 H_EXPECT_LAST = "Nats-Expected-Last-Subject-Sequence"
-CAS_ERR_CODES = (10071, 10164)  # wrong last seq for subject (plain / batch-constant variant)
+CAS_ERR_CODES = (10071, 10164)  # wrong last sequence, outside and inside a batch
 
-# The batch pipeline (guide §4.3): how many move batches may be in flight
-# before the next one waits, and how long a commit ack may take before the
-# batch counts as lost. One in flight, like the human client's Optimistic switch.
+# The pipeline (guide §4.3): the move batches in flight before the next one waits, and
+# the seconds a commit ack may take before its batch counts as lost.
 MAX_INFLIGHT = 1
 ACK_TIMEOUT = 10.0
 
-# Tetromino cell offsets [piece][orientation] -> 4 (rowOff, colOff) from the
-# anchor; orientation 0 is the spawn orientation. Pieces: I O T S Z J L = 0..6.
+# [piece][orientation] -> 4 (row, col) offsets from the anchor. Pieces: I O T S Z J L =
+# 0..6; they spawn in orientation 0.
 PIECES = [
     [[(1, 0), (1, 1), (1, 2), (1, 3)], [(0, 2), (1, 2), (2, 2), (3, 2)],
      [(2, 0), (2, 1), (2, 2), (2, 3)], [(0, 1), (1, 1), (2, 1), (3, 1)]],  # I
@@ -149,18 +115,18 @@ def now_rfc3339():
     return datetime.now(timezone.utc).isoformat()
 
 
-def parse_rfc3339(s):
-    """Parse a Go RFC3339Nano timestamp (fractional part may be 9 digits)."""
-    s = re.sub(r"(\.\d{6})\d+", r"\1", s)  # trim to microseconds for Python
-    return datetime.fromisoformat(s)
+def dumps(o):
+    return json.dumps(o).encode()
+
+
+def loads(data):
+    return json.loads(data) if data else {}
 
 
 # --------------------------------------------------------------------------
-# The piece RNG: every peer derives the same deterministic piece sequence from
-# GameMeta.Seed — the standard 7-bag, or the double bag / no bag the meta's
-# ``bag`` may ask for (guide §1.3). This reproduces Go's math/rand/v2 PCG +
-# Fisher-Yates shuffle bit for bit (the sequence is seekable: bag k uses
-# PCG(seed, k); no bag uses PCG(seed, index) for one pick).
+# The piece RNG: Go's math/rand/v2 PCG and Fisher-Yates shuffle, bit for bit, since every
+# peer derives the same pieces from the meta's seed (guide §1.3). Bag k is shuffled by
+# PCG(seed, k), so any index can be computed directly.
 
 M64 = (1 << 64) - 1
 
@@ -184,8 +150,7 @@ class _PCG:
         out ^= out >> 32
         out = (out * 0xDA942042E4DD58B5) & M64
         out ^= out >> 48
-        out = (out * (lo | 1)) & M64
-        return out
+        return (out * (lo | 1)) & M64
 
 
 def _uint64n(pcg, n):
@@ -202,43 +167,30 @@ def _uint64n(pcg, n):
 
 
 def piece_at(seed, index, bag=""):
-    """Piece type (0..6) at the given global sequence index, dealt the way the
-    game's ``bag`` rule says (guide §1.3): the standard 7-bag when absent, the
-    double bag under "double" (two of each type shuffled together, fourteen at
-    a time), no bag under "none" (every piece an independent uniform draw, the
-    first pick off PCG(seed, index)). Anything else is the 7-bag, as the game
-    reads it."""
+    """Piece type (0..6) at an index of the sequence, dealt by the meta's ``bag``:
+    "double" shuffles two of each type together, "none" draws every piece on its own,
+    anything else is the 7-bag."""
     if bag == "none":
         return _uint64n(_PCG(seed, index), 7)
-    pieces = [0, 1, 2, 3, 4, 5, 6]
-    if bag == "double":
-        pieces = pieces + pieces
+    pieces = list(range(7)) * (2 if bag == "double" else 1)
     n = len(pieces)
-    bagno, pos = index // n, index % n
-    pcg = _PCG(seed, bagno)
+    pcg = _PCG(seed, index // n)
     for i in range(n - 1, 0, -1):
         j = _uint64n(pcg, i + 1)
         pieces[i], pieces[j] = pieces[j], pieces[i]
-    return pieces[pos]
+    return pieces[index % n]
 
 
 # --------------------------------------------------------------------------
-# Board model. `locked` holds settled cells only (dict of (r,c) -> cell dict);
-# the single active piece is tracked separately as (type, orient, row, col).
-# `seqs` tracks the last known stream sequence per cell subject — the CAS
-# expectation for the next write to that cell (0 = never written).
+# Board model: `locked` maps (row, col) to the settled cells only; the falling piece is
+# apart, as (type, orient, row, col).
 
 def piece_cells(pt, orient, row, col):
     return [(row + dr, col + dc) for dr, dc in PIECES[pt][orient % 4]]
 
 
 def can_place(locked, height, cells):
-    for r, c in cells:
-        if r < 0 or r >= height or c < 0 or c >= WIDTH:
-            return False
-        if (r, c) in locked:
-            return False
-    return True
+    return all(0 <= r < height and 0 <= c < WIDTH and (r, c) not in locked for r, c in cells)
 
 
 def drop_row(locked, height, pt, orient, row, col):
@@ -248,78 +200,57 @@ def drop_row(locked, height, pt, orient, row, col):
 
 
 def completed_rows(locked, height):
-    """Full rows that can clear: every cell settled and at least one of them a
-    player's. A solid garbage row is permanent; a garbage row raised with holes
-    clears like any other line once the holes are filled (gameplays §4)."""
+    """The full rows that clear: a solid garbage row is permanent, one raised with
+    holes clears once they are filled (gameplays §4)."""
     out = []
     for r in range(height):
         cells = [locked.get((r, c)) for c in range(WIDTH)]
-        if all(c is not None for c in cells) and any(not c.get("g") for c in cells):
+        if None not in cells and not all(cell.get("g") for cell in cells):
             out.append(r)
     return out
 
 
 def evaluate(locked, height):
-    """Classic greedy features: fewer holes, lower stack, flatter surface."""
+    """Fewer holes, a lower stack, a flatter surface."""
     heights, holes = [], 0
     for c in range(WIDTH):
-        top = None
-        for r in range(height):
-            if (r, c) in locked:
-                top = r
-                break
-        heights.append(0 if top is None else height - top)
-        if top is not None:
-            holes += sum(1 for r in range(top + 1, height) if (r, c) not in locked)
-    bump = sum(abs(heights[i] - heights[i + 1]) for i in range(WIDTH - 1))
+        top = next((r for r in range(height) if (r, c) in locked), height)
+        heights.append(height - top)
+        holes += sum((r, c) not in locked for r in range(top, height))
+    bump = sum(abs(a - b) for a, b in zip(heights, heights[1:], strict=False))
     return -10.0 * holes - 1.0 * sum(heights) - 2.0 * bump
 
 
 def plan_placement(locked, height, pt, orient, row, col):
-    """Enumerate (orientation, column) placements reachable from where the
-    piece stands — kick-free rotations in place, counted from the orientation
-    it is IN (a piece planned again mid-walk may be turned already), then
-    sideways translations — score the board each would leave behind, and
-    return the best as (orient, col), or None when it has nowhere to go."""
-    orients = []
-    for k in range(4):  # orientations reachable by successive in-place rotations
-        o = (orient + k) % 4
-        if not can_place(locked, height, piece_cells(pt, o, row, col)):
-            break
-        orients.append(o)
+    """The best (orient, col) to drop the piece at, of those it can turn and shift to
+    from where it stands, or None when it has nowhere to go."""
     best, best_score = None, None
-    for o in orients:
-        for direction in (-1, 1):
-            c = col
+    for o in ((orient + k) % 4 for k in range(4)):
+        if not can_place(locked, height, piece_cells(pt, o, row, col)):
+            break  # it turns one step at a time
+        for start, direction in ((col, -1), (col + 1, 1)):
+            c = start
             while can_place(locked, height, piece_cells(pt, o, row, c)):
                 r = drop_row(locked, height, pt, o, row, c)
-                after = dict(locked)
-                for cell in piece_cells(pt, o, r, c):
-                    after[cell] = {"o": True}
-                lines = len(completed_rows(after, height))
-                score = 200.0 * lines + evaluate(after, height)
+                after = {**locked, **dict.fromkeys(piece_cells(pt, o, r, c), {"o": True})}
+                score = 200.0 * len(completed_rows(after, height)) + evaluate(after, height)
                 if best_score is None or score > best_score:
                     best, best_score = (o, c), score
                 c += direction
-                if direction == 1 and c == col:
-                    break  # col was covered by the leftward sweep
     return best
 
 
 # --------------------------------------------------------------------------
-# Level, gravity and scoring (gameplays §7 and § Scoring, guide §4.6). Every
-# engine on the board plays by the same tables; the peers never recompute our
-# score, they fold the cumulative totals our line_clear events announce.
+# Level, gravity and scoring (gameplays §7 and § Scoring, guide §4.6). Nobody recomputes
+# our score: the peers take the totals our events announce.
 
 def level_of(lines):
-    """The level a line total has reached: 1 at the start, one more every ten
-    lines, 15 at most."""
     return min(MIN_LEVEL + max(lines, 0) // LINES_PER_LEVEL, MAX_LEVEL)
 
 
 def gravity_interval(level):
-    """Seconds per row at level L: (0.8 - (L-1) * 0.007)^(L-1)."""
-    n = float(min(max(level, MIN_LEVEL), MAX_LEVEL) - 1)
+    """Seconds per row."""
+    n = min(max(level, MIN_LEVEL), MAX_LEVEL) - 1
     return (0.8 - n * 0.007) ** n
 
 
@@ -327,11 +258,8 @@ SPIN_NONE, SPIN_MINI, SPIN_FULL = 0, 1, 2
 
 
 class Clear:
-    """One lock's clear and everything it is valued by. This agent never
-    spins (it turns at the top, shifts, drops: a rotation is never its last
-    move), but an opponent's line_clear may name a T-spin (t_spin 1 Mini, 2
-    full, 3 a 180 spin, which the tables value as a full one), and the
-    archive's tally counts the attack it sent."""
+    """One lock's clear and what it is worth. This agent never spins, but an
+    opponent's line_clear may name a T-spin."""
 
     def __init__(self, lines=0, spin=SPIN_NONE, back_to_back=False, combo=0, perfect=False):
         self.lines, self.spin = lines, spin
@@ -339,13 +267,13 @@ class Clear:
 
     @classmethod
     def of_event(cls, ev):
+        # A 180 spin (3) is worth a full one.
         spin = {1: SPIN_MINI, 2: SPIN_FULL, 3: SPIN_FULL}.get(ev.get("t_spin", 0), SPIN_NONE)
         return cls(ev.get("lines_cleared", 0), spin, bool(ev.get("back_to_back")),
                    ev.get("combo", 0), bool(ev.get("perfect")))
 
     def difficult(self):
-        """A quad, or a T-spin that cleared lines: what starts and extends a
-        Back-to-Back chain (only a plain single, double or triple breaks it)."""
+        """A quad, or a T-spin that cleared lines: what makes a Back-to-Back chain."""
         return self.lines >= 4 or (self.spin != SPIN_NONE and self.lines > 0)
 
     def _n_kind(self):
@@ -358,11 +286,7 @@ class Clear:
         return n, kind
 
     def points(self, level):
-        """Single 100, Double 300, Triple 500, Quad 800 (T-spin 400/800/1200/
-        1600, Mini 100/200/400 for 0/1/2 lines); x1.5 Back-to-Back; +50 per
-        combo count; + the perfect-clear bonus (800/1200/1800/2000 for 1-4
-        lines, 3200 for a Back-to-Back quad); all times the level BEFORE the
-        clear. Drop points are added apart, never multiplied."""
+        """The clear's points at the level BEFORE it, without the drop's."""
         n, kind = self._n_kind()
         if kind == SPIN_FULL:
             pts = (400, 800, 1200, 1600)[n]
@@ -379,23 +303,19 @@ class Clear:
         return pts * max(level, 1)
 
     def attack_rows(self, guideline):
-        """The garbage the clear sends: one row per line, or under the meta's
-        guideline_garbage the modern table — 0/1/2/4 for a plain 1/2/3/4,
-        T-spin 2/4/6, Mini 0/1; Back-to-Back +1 (Mini, T-spin single), +2
-        (T-spin double, quad) or +3 (T-spin triple); a perfect clear +10."""
+        """The garbage rows the clear sends: one per line, or by the modern table under
+        the meta's guideline_garbage."""
         if self.lines <= 0:
             return 0
         if not guideline:
             return self.lines
         n, kind = self._n_kind()
-        b2b = 0
         if kind == SPIN_FULL:
             rows, b2b = (0, 2, 4, 6)[n], (0, 1, 2, 3)[n]
         elif kind == SPIN_MINI:
             rows, b2b = (0, 0, 1)[n], 1
         else:
-            rows = (0, 0, 1, 2, 4)[n]
-            b2b = 2 if n == 4 else 0
+            rows, b2b = (0, 0, 1, 2, 4)[n], 2 if n == 4 else 0
         if self.back_to_back and self.difficult():
             rows += b2b
         if self.perfect:
@@ -403,53 +323,66 @@ class Clear:
         return rows
 
 
-STAT_FIELDS = ("singles", "doubles", "triples", "quads", "t_spins", "mini_t_spins",
-               "back_to_backs", "max_combo", "perfect_clears", "attack")
-
-
 def tally(stats, clear, t_spin, guideline):
-    """Count one scoring lock into a player's archive `stats` (guide §5): the
-    clear by size, the spin (the event's own t_spin: a Mini that cleared three
-    lines scored as a full T-spin but was a Mini), the Back-to-Back, the
-    longest combo, the perfect clear and the garbage rows it sent."""
-    size = {1: "singles", 2: "doubles", 3: "triples"}.get(clear.lines, "quads" if clear.lines >= 4 else None)
-    if size:
-        stats[size] = stats.get(size, 0) + 1
-    if t_spin == 1:
-        stats["mini_t_spins"] = stats.get("mini_t_spins", 0) + 1
-    elif t_spin in (2, 3):
-        stats["t_spins"] = stats.get("t_spins", 0) + 1
-    if clear.back_to_back and clear.difficult():
-        stats["back_to_backs"] = stats.get("back_to_backs", 0) + 1
+    """Count one scoring lock into a player's archive `stats` (guide §5). t_spin is the
+    event's own: a Mini that cleared three lines scores as a full T-spin, and stays a
+    Mini here."""
     if clear.lines > 0:
-        stats["max_combo"] = max(stats.get("max_combo", 0), clear.combo)
-        if clear.perfect:
-            stats["perfect_clears"] = stats.get("perfect_clears", 0) + 1
-        stats["attack"] = stats.get("attack", 0) + clear.attack_rows(guideline)
+        stats[("singles", "doubles", "triples", "quads")[min(clear.lines, 4) - 1]] += 1
+        stats["max_combo"] = max(stats["max_combo"], clear.combo)
+        stats["perfect_clears"] += clear.perfect
+        stats["attack"] += clear.attack_rows(guideline)
+    stats["mini_t_spins"] += t_spin == 1
+    stats["t_spins"] += t_spin in (2, 3)
+    stats["back_to_backs"] += clear.back_to_back and clear.difficult()
 
 
 def one_write_a_cell(cells):
-    """Fold a batch to one update a cell (guide §4.3): two messages for one
-    subject in an atomic batch carry the same expectation and the second can
-    never match. A cell written beats a cell vacated; of two writes, the
-    later."""
+    """Fold a batch to one update a cell (guide §4.3): of two messages for one subject,
+    the second could never match its expected sequence. A cell written beats a cell
+    vacated; of two writes, the later."""
     out = {}
     for rc, cell in cells:
-        if cell is None and out.get(rc) is not None:
-            continue
-        out[rc] = cell
+        if cell is not None or rc not in out:
+            out[rc] = cell
     return list(out.items())
 
 
+def batch_order(cells):
+    """The batch, one write a cell, active cells first, then locked, then empty ones: a
+    piece that moves never vanishes from an observer's board on the way."""
+    def order(update):
+        rc, cell = update
+        return (0 if cell and cell.get("a") else 1 if cell and cell.get("o") else 2), rc
+
+    return sorted(one_write_a_cell(cells), key=order)
+
+
+def cell_payload(cell):
+    """A cell on the wire: a field at its zero value is left out, {} is empty."""
+    return dumps({k: v for k, v in (cell or {}).items() if v})
+
+
+def read_ack(msg):
+    """The stream sequence a JetStream ack gives, 0 in an empty one (a batch's first
+    message). Raises CASFailure for a wrong expected sequence."""
+    ack = loads(msg.data)
+    err = ack.get("error")
+    if err and err.get("err_code") in CAS_ERR_CODES:
+        raise CASFailure(err.get("description", "cas"))
+    if err:
+        raise RuntimeError(f"publish: {err}")
+    return ack.get("seq", 0)
+
+
 # --------------------------------------------------------------------------
-# The agent.
 
 class CASFailure(Exception):
     pass
 
 
 class GameOver(Exception):
-    """Raised inside the play loop when this player tops out."""
+    """This player topped out."""
 
 
 class Agent:
@@ -461,10 +394,10 @@ class Agent:
         self.join_id = join_id
         self.once = once
         self.auto_join = auto_join
-        self.publish = publish  # "optimistic" (pipelined move batches) or "pessimistic"
+        self.publish = publish  # "optimistic" or "pessimistic"
         self.nc = self.js = self.kv = None
-        self.listings = {}      # gameID -> listing dict (from the KV watcher)
-        self.invites = {}       # gameID -> invitation dict (one KV key per game)
+        self.listings = {}      # gameID -> listing
+        self.invites = {}       # gameID -> our invitation
         self.presence_status = 0
         self.current_game = ""
         self.stopping = False
@@ -480,28 +413,28 @@ class Agent:
             self.kv = await self.js.create_key_value(
                 config=jsapi.KeyValueConfig(bucket=LOBBY_BUCKET, storage=jsapi.StorageType.FILE,
                                             limit_marker_ttl=PRESENCE_TTL))
-        try:  # the archive stream normally exists; ensure it like Bootstrap does
-            await self.js.stream_info(ARCHIVE_STREAM)
-        except Exception:
-            await self.js.add_stream(
-                config=jsapi.StreamConfig(name=ARCHIVE_STREAM, subjects=[ARCHIVE_SUBJECT],
-                                          storage=jsapi.StorageType.FILE))
-        try:  # the shared replay stream (guide §5 step 6); direct gets serve its markers
-            await self.js.stream_info(REPLAY_STREAM)
-        except Exception:
-            await self.js.add_stream(
-                config=jsapi.StreamConfig(name=REPLAY_STREAM, subjects=[REPLAY_PREFIX + ">"],
-                                          storage=jsapi.StorageType.FILE, allow_direct=True))
+        for name, subject in ((ARCHIVE_STREAM, ARCHIVE_SUBJECT), (REPLAY_STREAM, REPLAY_PREFIX + ">")):
+            try:
+                await self.js.stream_info(name)
+            except Exception:
+                # Direct gets serve the replays' markers.
+                await self.js.add_stream(
+                    config=jsapi.StreamConfig(name=name, subjects=[subject], storage=jsapi.StorageType.FILE,
+                                              allow_direct=name == REPLAY_STREAM or None))
 
     async def publish_presence(self):
         p = {"player_id": self.name, "name": self.name, "status": self.presence_status,
              "agent": True, "last_seen": now_rfc3339()}
         if self.current_game:
             p["game_id"] = self.current_game
-        # A plain KV put carrying a per-message TTL (kv.put can't carry one),
-        # so a crashed agent's entry self-deletes instead of haunting the lobby.
-        await self.js.publish(f"$KV.{LOBBY_BUCKET}.players.{self.name}", json.dumps(p).encode(),
-                              msg_ttl=PRESENCE_TTL)
+        # A KV put with a per-message TTL, which kv.put can't carry: a crashed agent's
+        # entry deletes itself.
+        await self.js.publish(f"$KV.{LOBBY_BUCKET}.players.{self.name}", dumps(p), msg_ttl=PRESENCE_TTL)
+
+    async def set_presence(self, status, game_id):
+        self.presence_status, self.current_game = status, game_id
+        with suppress(Exception):  # the heartbeat retries
+            await self.publish_presence()
 
     async def presence_loop(self):
         while not self.stopping:
@@ -512,96 +445,71 @@ class Agent:
             await asyncio.sleep(PRESENCE_SECONDS)
 
     async def lobby_watch_loop(self):
-        """Mirror the lobby KV into memory: game listings + our invitation."""
-        watcher = await self.kv.watchall()
-        async for entry in watcher:
-            if entry is None:  # end-of-initial-data marker
+        """Mirror the lobby KV's listings and our invitations into memory."""
+        mirrors = {"games.": self.listings, f"invites.{self.name}.": self.invites}
+        async for entry in await self.kv.watchall():
+            if entry is None:  # the initial data is in
                 continue
-            key, deleted = entry.key, entry.operation in ("DEL", "PURGE")
-            if key.startswith("games."):
-                gid = key[len("games."):]
-                if deleted:
-                    self.listings.pop(gid, None)
+            for prefix, mirror in mirrors.items():
+                if not entry.key.startswith(prefix):
+                    continue
+                gid = entry.key.removeprefix(prefix)
+                if entry.operation in ("DEL", "PURGE"):
+                    mirror.pop(gid, None)
                 else:
-                    try:
-                        self.listings[gid] = json.loads(entry.value)
-                    except Exception:
-                        pass
-            elif key.startswith(f"invites.{self.name}."):
-                gid = key[len(f"invites.{self.name}."):]
-                if deleted:
-                    self.invites.pop(gid, None)
-                else:
-                    try:
-                        self.invites[gid] = json.loads(entry.value)
-                    except Exception:
-                        pass
+                    with suppress(ValueError):
+                        mirror[gid] = json.loads(entry.value)
 
     def fresh_invites(self):
-        """Pending (fresh, not declined) invitations, oldest first. A player
-        may hold one invitation per game, each under its own KV key."""
+        """The (gameID, invitation)s neither declined nor stale, oldest first."""
         out = []
+        now = datetime.now(timezone.utc)
         for gid, inv in self.invites.items():
-            if inv.get("declined"):
-                continue
-            try:
-                age = datetime.now(timezone.utc) - parse_rfc3339(inv["created_at"])
-                if age.total_seconds() > INVITE_TTL:
-                    continue
-            except Exception:
-                continue
-            out.append((inv.get("created_at", ""), gid, inv))
-        return [(gid, inv) for _, gid, inv in sorted(out)]
+            with suppress(Exception):  # not one we can read
+                age = now - datetime.fromisoformat(inv["created_at"])
+                if not inv.get("declined") and age.total_seconds() <= INVITE_TTL:
+                    out.append((gid, inv))
+        return sorted(out, key=lambda invite: invite[1]["created_at"])
 
     async def consume_invite(self, game_id):
-        """Accepting (joining) or dropping a stale invitation deletes its key —
-        the deletion is what tells the inviter it was handled."""
+        """Delete an invitation, which tells the inviter it was handled."""
         self.invites.pop(game_id, None)
-        try:
+        with suppress(Exception):
             await self.kv.delete(f"invites.{self.name}.{game_id}")
-        except Exception:
-            pass
 
     async def decline_invite(self, game_id):
-        """Declining REWRITES the key with declined=true (instead of deleting
-        it) so the inviter sees the refusal until they dismiss it."""
+        """REWRITE the key with declined=true, for the inviter to see and dismiss."""
         inv = self.invites.pop(game_id, None)
-        if not inv:
-            return
-        inv["declined"] = True
-        try:
-            await self.kv.put(f"invites.{self.name}.{game_id}",
-                              json.dumps(inv).encode())
-        except Exception:
-            pass
+        if inv:
+            with suppress(Exception):
+                await self.kv.put(f"invites.{self.name}.{game_id}", dumps({**inv, "declined": True}))
 
     def joinable(self, g):
         """An open competitive game with a free seat this agent may take."""
-        agents = sum(1 for p in (g.get("players") or []) if p.get("agent"))
+        players = g.get("players") or []
         return (g.get("mode") == MODE_COMPETITIVE
                 and g.get("status") == "created"
                 and not g.get("invite_only")
-                and len(g.get("players") or []) < g.get("player_count", 0)
-                and g.get("max_agents", 0) > agents)
+                and len(players) < g.get("player_count", 0)
+                and g.get("max_agents", 0) > sum(1 for p in players if p.get("agent")))
 
     async def select_game(self):
-        """Pick the next game: an explicit --join, a fresh invitation, or the
-        first joinable open game. Returns (gameID, invited)."""
+        """The next game: --join's, a fresh invitation's, or the first joinable open one.
+        Returns (gameID, invited)."""
         if self.join_id:
             gid, self.join_id = self.join_id, None  # once
             return gid, False
         while not self.stopping:
-            handled = False
-            for gid, inv in self.fresh_invites():
-                if inv.get("mode") == MODE_COMPETITIVE and gid in self.listings:
-                    return gid, True
-                if gid not in self.listings:  # game gone: drop the stale invite
+            invites = self.fresh_invites()
+            for gid, inv in invites:
+                if gid not in self.listings:  # the game is gone
                     await self.consume_invite(gid)
+                elif inv.get("mode") == MODE_COMPETITIVE:
+                    return gid, True
                 else:
                     log(f"declining invitation from {inv.get('from_name')} (can't play that game)")
                     await self.decline_invite(gid)
-                handled = True
-            if handled:
+            if invites:
                 continue
             if self.auto_join:
                 for gid, g in sorted(self.listings.items()):
@@ -610,29 +518,42 @@ class Agent:
             await asyncio.sleep(1.0)
         return None, False
 
+    async def read_listing(self, game_id):
+        """A game's listing and its KV revision, (None, 0) when there is none."""
+        try:
+            entry = await self.kv.get(f"games.{game_id}")
+        except Exception:
+            return None, 0
+        return json.loads(entry.value), entry.revision
+
+    async def write_listing(self, game_id, g, revision):
+        """CAS the listing against the revision it was read at. False when somebody else
+        wrote it first: read it again and retry."""
+        try:
+            await self.kv.update(f"games.{game_id}", dumps(g), last=revision)
+            return True
+        except Exception:
+            await asyncio.sleep(0.05)
+            return False
+
     async def join_game(self, game_id, invited):
-        """The guide §5.2 join: CAS-append ourselves to the KV listing at the
-        LOWEST FREE seat (a seat a departed player freed is the next one
-        taken; nobody else's moves), then publish our roster announcement to
-        the game stream. Returns our seat — our player index for the whole
-        game — or None if the game can't be joined."""
+        """Join (guide §5.2): append ourselves to the KV listing at the LOWEST FREE seat,
+        which is our player index for the whole game, then announce it on the game
+        stream's roster. Returns the seat, or None if the game can't be joined."""
         while True:
-            try:
-                entry = await self.kv.get(f"games.{game_id}")
-            except Exception:
+            g, revision = await self.read_listing(game_id)
+            if g is None:
                 return None
-            g = json.loads(entry.value)
             players = g.get("players") or []
             for p in players:
                 if p["player_id"] == self.name:
                     return p.get("seat", 0)  # already joined
             if g.get("status") not in ("created", "starting"):
                 return None  # this agent takes no seat in a running game
-            if g.get("invite_only") and not invited and g.get("creator_id") != self.name:
-                return None
-            if not invited:  # an invitation IS the permission (bypasses the policy)
-                agents = sum(1 for p in players if p.get("agent"))
-                if g.get("max_agents", 0) <= 0 or agents >= g["max_agents"]:
+            if not invited:  # an invitation IS the permission
+                if g.get("invite_only") and g.get("creator_id") != self.name:
+                    return None
+                if g.get("max_agents", 0) <= sum(1 for p in players if p.get("agent")):
                     return None
             taken = {p.get("seat", 0) for p in players}
             seat = next((i for i in range(g["player_count"]) if i not in taken), None)
@@ -640,153 +561,108 @@ class Agent:
                 return None
             summary = {"player_id": self.name, "name": self.name, "ready": False,
                        "team": 0, "team_slot": 0, "agent": True, "seat": seat}
-            players.append(summary)
-            g["players"] = players
-            # An invite game full -> starting; an open game starts on
-            # readiness (toggle_ready), whatever seats stay free.
-            full = (len(players) >= g["player_count"] and g.get("invite_only")
+            g["players"] = [*players, summary]
+            # A full invite game starts; an open one starts on readiness (toggle_ready).
+            full = (len(g["players"]) >= g["player_count"] and g.get("invite_only")
                     and g.get("status") == "created")
             if full:
                 g["status"] = "starting"
-            try:
-                await self.kv.update(f"games.{game_id}", json.dumps(g).encode(),
-                                     last=entry.revision)
-            except Exception:
-                await asyncio.sleep(0.05)
-                continue  # CAS conflict: retry from a fresh read
-            await self.js.publish(f"jetris.game.{game_id}.roster.{self.name}",
-                                  json.dumps(summary).encode())
+            if not await self.write_listing(game_id, g, revision):
+                continue
+            await self.js.publish(f"jetris.game.{game_id}.roster.{self.name}", dumps(summary))
             if full:
                 await self.transition_meta(game_id, "starting")
-            self.presence_status, self.current_game = 1, game_id
-            await self.publish_presence()
+            await self.set_presence(1, game_id)
             if invited:
                 await self.consume_invite(game_id)
             return seat
 
     @staticmethod
     def ready_to_start(g):
-        """The start rule (guide §5.3): an invite game's table is ready when
-        every seat is filled and everyone is ready; an open competitive
-        game's when every board (every seat) has a ready player on it."""
+        """The start rule (guide §5.3): an invite game needs every seat filled and ready,
+        an open competitive game a ready player on every board (every seat)."""
         players = g.get("players") or []
-        if not players:
-            return False
+        ready = [p for p in players if p.get("ready")]
         if g.get("invite_only"):
-            return all(p.get("ready") for p in players) and len(players) >= g.get("player_count", 0)
-        ready = {p.get("seat", 0) for p in players if p.get("ready")}
-        return all(seat in ready for seat in range(g.get("player_count", 0)))
+            return len(ready) == len(players) >= g["player_count"]
+        return {p.get("seat", 0) for p in ready}.issuperset(range(g["player_count"]))
 
     async def toggle_ready(self, game_id):
-        """CAS our ready flag; True when OUR write met the start rule, so WE
-        run the countdown: in an invite game the toggle that completes the
-        set, in an open game the one write that moves the listing from
-        created to starting (a toggle that finds it starting is not
-        elected)."""
+        """Set our ready flag. True when OUR write met the start rule: then WE run the
+        countdown. An open game's rule stays met, so there it is the write that moves the
+        listing from created to starting."""
         while True:
-            try:
-                entry = await self.kv.get(f"games.{game_id}")
-            except Exception:
+            g, revision = await self.read_listing(game_id)
+            if g is None or g.get("status") == "in_progress":
                 return False
-            g = json.loads(entry.value)
-            if g.get("status") == "in_progress":
-                return False
-            players = g.get("players") or []
-            for p in players:
+            for p in g.get("players") or []:
                 if p["player_id"] == self.name:
                     p["ready"] = True
-            g["players"] = players
-            ready = self.ready_to_start(g)
-            elected = ready and bool(g.get("invite_only"))
-            if ready and not g.get("invite_only") and g.get("status") == "created":
-                g["status"] = "starting"
-                elected = True
-            try:
-                await self.kv.update(f"games.{game_id}", json.dumps(g).encode(),
-                                     last=entry.revision)
-            except Exception:
-                await asyncio.sleep(0.05)
-                continue
-            return elected
+            elected = self.ready_to_start(g)
+            if not g.get("invite_only"):
+                elected = elected and g.get("status") == "created"
+                if elected:
+                    g["status"] = "starting"
+            if await self.write_listing(game_id, g, revision):
+                return elected
 
     async def unjoin_game(self, game_id):
-        """Walk away (guide §5.7): CAS-remove our seat from the listing — a
-        game that never started (a "starting" roster the start rule no
-        longer holds goes back to "created"), or a running OPEN game, whose
-        seat is the next joiner's — then purge our roster announcement so
-        nobody discovers a ghost opponent. An invite game's seat is kept for
-        us once it has started."""
+        """Walk away (guide §5.7) from a game that never started, or a running OPEN one:
+        free our seat in the listing, then purge our roster announcement, or others would
+        see a ghost opponent. A started invite game keeps our seat for us."""
         while True:
-            try:
-                entry = await self.kv.get(f"games.{game_id}")
-            except Exception:
+            g, revision = await self.read_listing(game_id)
+            if g is None:
                 return
-            g = json.loads(entry.value)
-            is_open = not g.get("invite_only")
-            status = g.get("status")
-            if status not in ("created", "starting") and not (is_open and status == "in_progress"):
+            status, invite_only = g.get("status"), g.get("invite_only")
+            if status not in ("created", "starting") and (invite_only or status != "in_progress"):
                 return
-            if not is_open:
-                try:
+            if invite_only:  # the meta tells whether it has started
+                with suppress(Exception):
                     meta, _ = await self.fetch_meta(game_id)
                     if meta["status"] not in ("created", "starting"):
                         return
-                except Exception:
-                    pass
             players = g.get("players") or []
-            kept = [p for p in players if p["player_id"] != self.name]
-            if len(kept) == len(players):
+            g["players"] = [p for p in players if p["player_id"] != self.name]
+            if len(g["players"]) == len(players):
                 return
-            g["players"] = kept
             if status == "starting" and not self.ready_to_start(g):
                 g["status"] = "created"
-            try:
-                await self.kv.update(f"games.{game_id}", json.dumps(g).encode(),
-                                     last=entry.revision)
-            except Exception:
-                await asyncio.sleep(0.05)
+            if not await self.write_listing(game_id, g, revision):
                 continue
-            try:
+            with suppress(Exception):
                 await self.js.purge_stream(f"JETRIS_GAME_{game_id}",
                                            subject=f"jetris.game.{game_id}.roster.{self.name}")
-            except Exception:
-                pass
             log(f"left game {game_id}")
             return
 
     async def set_listing_status(self, game_id, status):
-        """Mirror the status the meta reached onto the listing (CAS), where
-        every lobby reads that the game is on."""
+        """Mirror the meta's status onto the listing, where the lobbies read it."""
         for _ in range(5):
-            try:
-                entry = await self.kv.get(f"games.{game_id}")
-            except Exception:
+            g, revision = await self.read_listing(game_id)
+            if g is None or g.get("status") not in ("created", "starting"):
                 return
-            g = json.loads(entry.value)
-            if g.get("status") not in ("created", "starting"):
-                return  # there already, or past it
             g["status"] = status
-            try:
-                await self.kv.update(f"games.{game_id}", json.dumps(g).encode(),
-                                     last=entry.revision)
+            if await self.write_listing(game_id, g, revision):
                 return
-            except Exception:
-                await asyncio.sleep(0.05)
 
     async def fetch_meta(self, game_id):
+        """The game's meta and the sequence to CAS it against."""
         raw = await self.js.get_last_msg(f"JETRIS_GAME_{game_id}",
                                          f"jetris.game.{game_id}.meta", direct=True)
         return json.loads(raw.data), raw.seq
 
+    async def write_meta(self, game_id, meta, seq):
+        await self.js.publish(f"jetris.game.{game_id}.meta", dumps(meta), headers={H_EXPECT_LAST: str(seq)})
+
     async def transition_meta(self, game_id, status):
-        """CAS the meta to a new status; never regress a completed game."""
+        """CAS the meta to a new status, never out of a completed game."""
         for _ in range(5):
             try:
                 meta, seq = await self.fetch_meta(game_id)
             except Exception:
                 return False
-            if meta["status"] in ("finished", "archived", "cancelled") and \
-               status not in ("archived",):
+            if meta["status"] in ("finished", "archived", "cancelled") and status != "archived":
                 return False
             if meta["status"] == status:
                 return True
@@ -796,9 +672,7 @@ class Agent:
             if status == "finished":
                 meta["finished_at"] = now_rfc3339()
             try:
-                await self.js.publish(f"jetris.game.{game_id}.meta",
-                                      json.dumps(meta).encode(),
-                                      headers={H_EXPECT_LAST: str(seq)})
+                await self.write_meta(game_id, meta, seq)
                 return True
             except Exception:
                 await asyncio.sleep(0.05)
@@ -806,118 +680,74 @@ class Agent:
 
     async def run_countdown(self, game_id):
         subject = f"jetris.game.{game_id}.countdown"
-        for i in range(5, 0, -1):
-            await self.js.publish(subject, json.dumps({"seconds": i}).encode())
-            await asyncio.sleep(1.0)
-        await self.js.publish(subject, json.dumps({"seconds": 0}).encode())
-        await asyncio.sleep(0.7)
+        for i in range(5, -1, -1):
+            await self.js.publish(subject, dumps({"seconds": i}))
+            await asyncio.sleep(1.0 if i else 0.7)
         if await self.transition_meta(game_id, "in_progress"):
             await self.set_listing_status(game_id, "in_progress")
 
     # ---- the wire: atomic CAS batches to our own cell subjects -----------
 
-    async def publish_batch(self, game, cells, cas):
-        """Publish cell updates as ONE atomic batch (guide §4.3). `cells` is a
-        list of ((row, col), cell-dict-or-None); None vacates (publishes {}).
-        Cells are ordered active → locked → empty so a relocating piece never
-        transiently vanishes on observers' ordered consumers. With cas=True
-        each message carries the per-subject expected-last-sequence; a mismatch
-        drops the whole batch (CASFailure). On success the per-cell sequences
-        advance by write-through: batch messages get consecutive stream
-        sequences ending at the commit ack's."""
-        def category(cell):
-            if cell and cell.get("a"):
-                return 0
-            if cell and cell.get("o"):
-                return 1
-            return 2
-        ordered = sorted(one_write_a_cell(cells), key=lambda e: (category(e[1]), e[0][0], e[0][1]))
-        n = len(ordered)
-        if n == 1:  # a batch of one is just a plain (optionally CAS) publish
-            (r, c), cell = ordered[0]
-            payload = json.dumps({k: v for k, v in (cell or {}).items() if v}).encode()
-            headers = {H_EXPECT_LAST: str(game.seqs.get((r, c), 0))} if cas else None
-            resp = await self.nc.request(game.cell_subject(r, c), payload,
-                                         timeout=5, headers=headers)
-            body = json.loads(resp.data) if resp.data else {}
-            if body.get("error"):
-                if body["error"].get("err_code") in CAS_ERR_CODES:
-                    raise CASFailure(body["error"].get("description", "cas"))
-                raise RuntimeError(f"publish: {body['error']}")
-            game.seqs[(r, c)] = body["seq"]
-            return
+    @staticmethod
+    def cell_messages(game, ordered, expect):
+        """The (subject, payload, headers) of each cell of a batch. A cell for which
+        expect(rc) holds carries a per-subject CAS: the sequence we know its last write
+        by, which must still be the last."""
+        return [(game.cell_subject(*rc), cell_payload(cell),
+                 {H_EXPECT_LAST: str(game.seqs.get(rc, 0))} if expect(rc) else {})
+                for rc, cell in ordered]
+
+    @staticmethod
+    def stamp_batch(msgs):
+        """Make the messages ONE atomic batch (guide §4.3): a shared ID, consecutive batch
+        sequences, and the commit mark on the last. All are stored, or none."""
         batch_id = secrets.token_hex(11)
-        for i, ((r, c), cell) in enumerate(ordered):
-            subject = game.cell_subject(r, c)
-            payload = json.dumps({k: v for k, v in (cell or {}).items() if v}).encode()
-            headers = {H_BATCH_ID: batch_id, H_BATCH_SEQ: str(i + 1)}
-            if cas:
-                headers[H_EXPECT_LAST] = str(game.seqs.get((r, c), 0))
-            last = i == n - 1
-            if last:
-                headers[H_BATCH_COMMIT] = "1"
-            if i == 0 or last:  # first (flow control) and commit are requests
-                resp = await self.nc.request(subject, payload, timeout=5, headers=headers)
-                body = json.loads(resp.data) if resp.data else {}
-                if body.get("error"):
-                    if body["error"].get("err_code") in CAS_ERR_CODES:
-                        raise CASFailure(body["error"].get("description", "cas"))
-                    raise RuntimeError(f"batch publish: {body['error']}")
-                if last:
-                    commit_seq = body["seq"]
+        for i, (_subject, _payload, headers) in enumerate(msgs, 1):
+            headers[H_BATCH_ID], headers[H_BATCH_SEQ] = batch_id, str(i)
+        msgs[-1][2][H_BATCH_COMMIT] = "1"
+
+    async def send_batch(self, msgs):
+        """Send the messages, the first (flow control) and the last (the commit) as
+        requests. Returns the stream sequence of the last: the others' are the ones right
+        before it."""
+        seq = 0
+        for i, (subject, payload, headers) in enumerate(msgs):
+            if i in (0, len(msgs) - 1):
+                seq = read_ack(await self.nc.request(subject, payload, timeout=5, headers=headers))
             else:
                 await self.nc.publish(subject, payload, headers=headers)
-        for i, ((r, c), _cell) in enumerate(ordered):  # write-through
-            game.seqs[(r, c)] = commit_seq - (n - 1 - i)
+        return seq
+
+    async def publish_batch(self, game, cells, cas):
+        """Publish cell updates, ((row, col), cell or None for an empty one), as ONE atomic
+        batch. With cas, a cell written behind our back drops it all (CASFailure)."""
+        ordered = batch_order(cells)
+        msgs = self.cell_messages(game, ordered, lambda rc: cas)
+        if len(msgs) > 1:  # a batch of one is just a plain publish
+            self.stamp_batch(msgs)
+        game.note_written([rc for rc, _ in ordered], await self.send_batch(msgs))
 
     async def publish_batch_pipelined(self, game, cells, flash_cells):
-        """Send one CAS move batch WITHOUT awaiting its commit ack (guide
-        §4.3 — the optimistic discipline the contract allows) and return
-        whether it went out. A cell an un-acked batch already wrote carries
-        NO expectation (its sequence is unknown until that ack, and on our
-        own competitive board no one else writes it); every other cell its
-        exact per-subject CAS. The whole batch — commit included —
-        is published on the calling flow, so the order of commits on the wire
-        is the order of the calls; a background task consumes the ack from a
-        reply inbox: on success the ACTUAL sequences write through, on a lost
-        CAS race (or a missing ack) the pipeline is marked BROKEN and the
-        caller settles (drain + repair + re-plan). At MAX_INFLIGHT batches in
-        flight the next one waits for a slot."""
-        def category(cell):
-            if cell and cell.get("a"):
-                return 0
-            if cell and cell.get("o"):
-                return 1
-            return 2
-        ordered = sorted(one_write_a_cell(cells), key=lambda e: (category(e[1]), e[0][0], e[0][1]))
-        n = len(ordered)
-        if n == 0:
-            return True
+        """Send one move batch WITHOUT awaiting its commit ack (guide §4.3), and return
+        whether it went out. A cell that an un-acked batch wrote carries NO expectation:
+        its sequence is unknown until that ack, and nobody else writes our own board. A
+        task folds the ack in; a lost batch BREAKS the pipeline, and the caller settles.
+        At MAX_INFLIGHT batches in flight the next one waits for a slot."""
+        ordered = batch_order(cells)
+        keys = [rc for rc, _cell in ordered]
         async with game.pipe_cond:
             while game.inflight >= MAX_INFLIGHT and not game.pipe_broken:
                 await game.pipe_cond.wait()
             if game.pipe_broken:
                 return False
-            batch_id = secrets.token_hex(11)
-            keys = [rc for rc, _cell in ordered]
-            for i, ((r, c), cell) in enumerate(ordered):
-                payload = json.dumps({k: v for k, v in (cell or {}).items() if v}).encode()
-                headers = {}
-                if n > 1:
-                    headers[H_BATCH_ID], headers[H_BATCH_SEQ] = batch_id, str(i + 1)
-                if not game.inflight_cells.get((r, c)):
-                    headers[H_EXPECT_LAST] = str(game.seqs.get((r, c), 0))
-                if i == n - 1:
-                    if n > 1:
-                        headers[H_BATCH_COMMIT] = "1"
-                    inbox = self.nc.new_inbox()
-                    ack_sub = await self.nc.subscribe(inbox)
-                    await self.nc.publish(game.cell_subject(r, c), payload,
-                                          reply=inbox, headers=headers)
-                else:
-                    await self.nc.publish(game.cell_subject(r, c), payload, headers=headers)
-            for rc in keys:
-                game.inflight_cells[rc] = game.inflight_cells.get(rc, 0) + 1
+            msgs = self.cell_messages(game, ordered, lambda rc: not game.inflight_cells[rc])
+            if len(msgs) > 1:
+                self.stamp_batch(msgs)
+            inbox = self.nc.new_inbox()
+            ack_sub = await self.nc.subscribe(inbox)
+            for i, (subject, payload, headers) in enumerate(msgs, 1):
+                await self.nc.publish(subject, payload, reply=inbox if i == len(msgs) else "", headers=headers)
+            game.inflight_cells.update(keys)
             game.inflight += 1
         task = asyncio.create_task(self._await_commit(game, keys, flash_cells, ack_sub))
         game.ack_tasks.add(task)
@@ -925,158 +755,107 @@ class Agent:
         return True
 
     async def _await_commit(self, game, keys, flash_cells, ack_sub):
-        """Resolve one pipelined batch: fold the commit ack in (write-through
-        of the ACTUAL sequences — the batch's messages get consecutive stream
-        sequences ending at the commit's) or break the pipeline on a loss."""
-        seq, lost, err = 0, False, None
+        """Resolve one pipelined batch: note the sequences its cells got, or break the
+        pipeline."""
+        seq, err = 0, None
         try:
-            resp = await ack_sub.next_msg(timeout=ACK_TIMEOUT)
-            body = json.loads(resp.data) if resp.data else {}
-            if body.get("error"):
-                lost = True
-                if body["error"].get("err_code") not in CAS_ERR_CODES:
-                    err = body["error"]
-            else:
-                seq = body["seq"]
+            seq = read_ack(await ack_sub.next_msg(timeout=ACK_TIMEOUT))
+            if not seq:
+                err = "nobody took the batch"
         except Exception as exc:
-            lost, err = True, exc
+            err = exc
         finally:
-            try:
+            with suppress(Exception):
                 await ack_sub.unsubscribe()
-            except Exception:
-                pass
         async with game.pipe_cond:
             game.inflight -= 1
-            for rc in keys:
-                game.inflight_cells[rc] -= 1
-                if game.inflight_cells[rc] <= 0:
-                    del game.inflight_cells[rc]
-            if not lost:
-                for i, rc in enumerate(keys):
-                    s = seq - (len(keys) - 1 - i)
-                    if s > game.seqs.get(rc, 0):
-                        game.seqs[rc] = s
+            game.inflight_cells.subtract(keys)
+            if err is None:
+                game.note_written(keys, seq)
             else:
-                first = not game.pipe_broken
-                game.pipe_broken = True
-                if err:
+                if not isinstance(err, CASFailure):
                     log(f"pipelined batch: {err}")
-                elif first:  # the loss itself was a CAS race: flash it
+                elif not game.pipe_broken:
                     await game.flash(flash_cells)
+                game.pipe_broken = True
             game.pipe_cond.notify_all()
 
     async def publish_gated_batch(self, game, txn, cells):
-        """Publish one BULK TRANSFORM (garbage application or line-clear
-        collapse) as a single gated atomic batch: message 1 is the board's txn
-        register carrying a per-subject CAS expectation — the exactly-once
-        gate — and every cell after it is NoCAS (the transform overrides
-        in-flight moves; a stale gate atomically rejects the WHOLE batch and
-        nothing is stored). Cells keep the active → locked → empty order. On
-        success the txn/cell sequences advance by write-through."""
-        def category(cell):
-            if cell and cell.get("a"):
-                return 0
-            if cell and cell.get("o"):
-                return 1
-            return 2
-        ordered = sorted(one_write_a_cell(cells), key=lambda e: (category(e[1]), e[0][0], e[0][1]))
-        n = len(ordered) + 1  # + the txn register message
-        batch_id = secrets.token_hex(11)
-        txn_payload = json.dumps({k: v for k, v in txn.items() if v or k == "applied"}).encode()
-        headers = {H_BATCH_ID: batch_id, H_BATCH_SEQ: "1",
-                   H_EXPECT_LAST: str(game.txn_seq)}
-        if n == 1:
-            headers[H_BATCH_COMMIT] = "1"
-        resp = await self.nc.request(game.txn_subject(), txn_payload, timeout=5, headers=headers)
-        body = json.loads(resp.data) if resp.data else {}
-        if body.get("error"):
-            if body["error"].get("err_code") in CAS_ERR_CODES:
-                raise CASFailure(body["error"].get("description", "cas"))
-            raise RuntimeError(f"gated batch: {body['error']}")
-        commit_seq = body.get("seq", 0)
-        for i, ((r, c), cell) in enumerate(ordered):
-            payload = json.dumps({k: v for k, v in (cell or {}).items() if v}).encode()
-            headers = {H_BATCH_ID: batch_id, H_BATCH_SEQ: str(i + 2)}
-            if i == len(ordered) - 1:
-                headers[H_BATCH_COMMIT] = "1"
-                resp = await self.nc.request(game.cell_subject(r, c), payload,
-                                             timeout=5, headers=headers)
-                body = json.loads(resp.data) if resp.data else {}
-                if body.get("error"):
-                    if body["error"].get("err_code") in CAS_ERR_CODES:
-                        raise CASFailure(body["error"].get("description", "cas"))
-                    raise RuntimeError(f"gated batch: {body['error']}")
-                commit_seq = body["seq"]
-            else:
-                await self.nc.publish(game.cell_subject(r, c), payload, headers=headers)
-        # Write-through: the txn is message 1 of n, cells follow.
-        game.txn_seq = commit_seq - (n - 1)
-        game.txn_applied = txn["applied"]
-        for i, ((r, c), _cell) in enumerate(ordered):
-            game.seqs[(r, c)] = commit_seq - (n - 1 - (i + 1))
+        """Publish one BULK TRANSFORM (garbage, a clear's collapse) as an atomic batch
+        whose first message is the board's txn register with a CAS: the gate. A
+        transform computed on a stale board is rejected whole, and applied exactly once.
+        The cells carry no expectation of their own."""
+        ordered = batch_order(cells)
+        register = dumps({k: v for k, v in txn.items() if v or k == "applied"})
+        msgs = [(game.txn_subject(), register, {H_EXPECT_LAST: str(game.txn_seq)}),
+                *self.cell_messages(game, ordered, lambda rc: False)]
+        self.stamp_batch(msgs)
+        seq = await self.send_batch(msgs)
+        game.note_written([rc for rc, _ in ordered], seq)
+        game.txn_seq, game.txn_applied = seq - len(ordered), txn["applied"]
 
     # ---- the replay archive (guide §5 step 6) ----------------------------
     #
-    # After the record is published and before the game stream is deleted,
-    # the whole game stream is copied into the shared JETRIS_REPLAY stream
-    # under jetris.replay.<gameID>.<original tail>, each copy carrying its
-    # ORIGINAL timestamp in a Jetris-Ts header, then a .done marker LAST. A
-    # replay is kept while its game is in the keep set: the top 10 of its
-    # bucket (mode, with/without agents), the 25 most recent games, or
-    # pinned (a pins.<gameID> key in the lobby KV). Every archiver cuts the
-    # same set from the same records, and purges the displaced replays
-    # FIRST.
+    # Before a finished game's stream is deleted, all of it is copied into the shared
+    # JETRIS_REPLAY stream as jetris.replay.<gameID>.<original tail>, with the original
+    # timestamp in a Jetris-Ts header, and a .done marker LAST. A replay is kept while its
+    # game is among the best of its bucket (mode, with or without agents), among the most
+    # recent, or pinned (a pins.<gameID> key in the lobby KV). Every archiver works out
+    # the same set from the same records, and purges the displaced replays FIRST.
 
     REPLAY_TOP_N, REPLAY_RECENT_N = 10, 25
 
     @staticmethod
     def _seq_ts(msg):
-        """A consumed message's stream sequence and ORIGINAL timestamp
-        (integer nanoseconds), off its $JS.ACK reply subject (the short form,
-        or the long one with a domain and an account hash)."""
+        """A consumed message's stream sequence and ORIGINAL timestamp in integer
+        nanoseconds, off its $JS.ACK reply subject, of 9 tokens or the longer form with a
+        domain and an account hash."""
         t = msg.reply.split(".")
-        if len(t) == 9:
-            return int(t[5]), int(t[7])
-        return int(t[7]), int(t[9])
+        return (int(t[5]), int(t[7])) if len(t) == 9 else (int(t[7]), int(t[9]))
+
+    @staticmethod
+    def _recent_key(rec):
+        fin = rec["_fin"]
+        return -fin.timestamp() if fin else 0.0, rec["game_id"]
 
     @staticmethod
     def _rank_key(rec):
-        """What a replay ranks by: the best player's score (desc), the
-        shorter game, the newer finish, the game ID."""
-        best = max([0] + [p.get("score", 0) for p in rec.get("players") or []])
-        dur = (rec["_fin"] - rec["_start"]).total_seconds() if rec["_start"] and rec["_fin"] else 0.0
-        fin = rec["_fin"].timestamp() if rec["_fin"] else 0.0
+        """What a replay ranks by: the game's score, the shorter game, the newer finish,
+        the game ID."""
         if rec.get("mode") == 0:  # cooperative: the shared total
             best = rec.get("total_score", 0)
         elif rec.get("mode") == 2 and rec.get("team_scores"):  # teams: the best team
-            best = max(0, max(rec["team_scores"]))
-        return (-best, max(dur, 0.0), -fin, rec.get("game_id", ""))
+            best = max(0, *rec["team_scores"])
+        else:
+            best = max([0, *(p.get("score", 0) for p in rec.get("players") or [])])
+        dur = (rec["_fin"] - rec["_start"]).total_seconds() if rec["_start"] and rec["_fin"] else 0.0
+        return -best, max(dur, 0.0), *Agent._recent_key(rec)
+
+    @staticmethod
+    def _with_times(rec):
+        """The record with its times decoded, for the keys above."""
+        return {**rec, **{k: datetime.fromisoformat(rec[f]) if rec.get(f) else None
+                          for k, f in (("_start", "started_at"), ("_fin", "finished_at"))}}
 
     async def _archive_records(self):
-        """Every archive record (one per game ID), drained off the archive
-        stream up to the last sequence it holds now."""
+        """Every archive record by game ID, up to the last one stored now."""
         last = (await self.js.stream_info(ARCHIVE_STREAM)).state.last_seq
-        recs = {}
+        recs, seq = {}, 0
         if not last:
             return recs
         sub = await self.js.subscribe(ARCHIVE_SUBJECT, stream=ARCHIVE_STREAM, ordered_consumer=True)
         deadline = time.monotonic() + 10.0
         try:
-            while time.monotonic() < deadline:
+            while seq < last and time.monotonic() < deadline:
                 try:
                     msg = await sub.next_msg(timeout=deadline - time.monotonic())
                 except Exception:
                     break
-                try:
-                    rec = json.loads(msg.data)
-                    rec["_start"] = parse_rfc3339(rec["started_at"]) if rec.get("started_at") else None
-                    rec["_fin"] = parse_rfc3339(rec["finished_at"]) if rec.get("finished_at") else None
-                    if rec.get("game_id"):
+                seq, _ts = self._seq_ts(msg)
+                with suppress(Exception):  # not a record we can read
+                    rec = self._with_times(json.loads(msg.data))
+                    if rec["game_id"]:
                         recs[rec["game_id"]] = rec
-                except Exception:
-                    pass
-                if self._seq_ts(msg)[0] >= last:
-                    break
         finally:
             await sub.unsubscribe()
         return recs
@@ -1085,11 +864,8 @@ class Agent:
         pinned = set()
         watcher = await self.kv.watch("pins.>", ignore_deletes=True, meta_only=True)
         try:
-            while True:
-                e = await watcher.updates(timeout=5.0)
-                if e is None:  # the current keys are all in
-                    break
-                pinned.add(e.key[len("pins."):])
+            while (e := await watcher.updates(timeout=5.0)) is not None:  # None: the current keys are all in
+                pinned.add(e.key.removeprefix("pins."))
         finally:
             await watcher.stop()
         return pinned
@@ -1097,99 +873,78 @@ class Agent:
     async def _replay_ids(self):
         """The games whose replay is complete: one .done marker subject each."""
         info = await self.js.stream_info(REPLAY_STREAM, subjects_filter=REPLAY_PREFIX + "*.done")
-        return [subj[len(REPLAY_PREFIX):-len(".done")] for subj in (info.state.subjects or {})]
+        return [s.removeprefix(REPLAY_PREFIX).removesuffix(".done") for s in info.state.subjects or {}]
+
+    async def _purge_replay(self, gid):
+        await self.js.purge_stream(REPLAY_STREAM, subject=f"{REPLAY_PREFIX}{gid}.>")
 
     async def archive_replay(self, record):
-        """Apply the retention policy for the record we JUST published, then
-        copy our game. Best-effort: a failed copy is purged again and the game
-        simply has no replay."""
+        """Apply the retention policy for the record we JUST published, then copy our game.
+        Best-effort: a failed copy is purged again, and the game has no replay."""
         gid = record["game_id"]
         try:
             recs = await self._archive_records()
         except Exception as e:
             log(f"replay {gid}: can't read the archive records: {e}")
             return
-        mine = dict(record, _start=parse_rfc3339(record["started_at"]),
-                    _fin=parse_rfc3339(record["finished_at"]))
-        recs[gid] = mine  # ours, whether or not the drain caught it yet
-        try:
-            pinned = await self._pinned_replays()
-        except Exception:
-            # Pins unreadable: purge NOTHING — the purge is the irreversible step.
-            pinned = None
-        keep = set()
+        recs[gid] = self._with_times(record)  # whether or not the drain caught it yet
         buckets = {}
         for r in recs.values():
             agents = any(p.get("agent") for p in r.get("players") or [])
             buckets.setdefault((r.get("mode"), agents), []).append(r)
-        for b in buckets.values():
-            keep.update(r["game_id"] for r in sorted(b, key=self._rank_key)[:self.REPLAY_TOP_N])
-        recent = sorted(recs.values(), key=lambda r: (-(r["_fin"].timestamp() if r["_fin"] else 0.0),
-                                                      r["game_id"]))
-        keep.update(r["game_id"] for r in recent[:self.REPLAY_RECENT_N])
-        if pinned is not None:
-            keep |= pinned
-            try:
-                for old in await self._replay_ids():
-                    if old in recs and old not in keep:
-                        await self.js.purge_stream(REPLAY_STREAM, subject=f"{REPLAY_PREFIX}{old}.>")
-            except Exception as e:
-                log(f"replay {gid}: displacement: {e}")
+        kept = [r for b in buckets.values() for r in sorted(b, key=self._rank_key)[:self.REPLAY_TOP_N]]
+        kept += sorted(recs.values(), key=self._recent_key)[:self.REPLAY_RECENT_N]
+        try:
+            # Pins that cannot be read purge NOTHING: the purge is the irreversible step.
+            keep = {r["game_id"] for r in kept} | await self._pinned_replays()
+            for old in await self._replay_ids():
+                if old in recs and old not in keep:
+                    await self._purge_replay(old)
+        except Exception as e:
+            log(f"replay {gid}: displacement: {e}")
         try:
             await self._copy_game_to_replay(gid)
             log(f"replay {gid}: archived")
         except Exception as e:
-            log(f"replay {gid}: {e or type(e).__name__}")
-            try:
-                await self.js.purge_stream(REPLAY_STREAM, subject=f"{REPLAY_PREFIX}{gid}.>")
-            except Exception:
-                pass
+            log(f"replay {gid}: {e!r}")
+            with suppress(Exception):
+                await self._purge_replay(gid)
 
     async def _copy_game_to_replay(self, gid):
-        """Republish every game-stream message: payload verbatim, original
-        headers dropped (their CAS expectations reference the dying stream),
-        every ack checked; the marker goes last, once every copy landed."""
+        """Republish the game stream's messages without their headers, whose CAS
+        expectations are about the game's stream. The marker goes last, once every copy
+        is acked."""
         stream = f"JETRIS_GAME_{gid}"
         last = (await self.js.stream_info(stream)).state.last_seq
         if not last:
             raise RuntimeError("empty game stream")
         prefix = f"jetris.game.{gid}."
         sub = await self.js.subscribe(prefix + ">", stream=stream, ordered_consumer=True)
-        pending, copied = [], 0
+        pending, copied, seq = [], 0, 0
         try:
-            while True:
+            while seq < last:
                 msg = await sub.next_msg(timeout=10.0)
-                sseq, ts = self._seq_ts(msg)
-                tail = msg.subject[len(prefix):]
-                if msg.subject.startswith(prefix) and tail:
-                    pending.append(await self.js.publish_async(
-                        f"{REPLAY_PREFIX}{gid}.{tail}", msg.data or b"", headers={"Jetris-Ts": str(ts)}))
-                    copied += 1
-                if len(pending) >= 512 or sseq >= last:
-                    for f in pending:
-                        await asyncio.wait_for(f, timeout=10.0)  # raises a failed publish's error
-                    pending.clear()
-                if sseq >= last:
-                    break
+                seq, ts = self._seq_ts(msg)
+                pending.append(await self.js.publish_async(
+                    f"{REPLAY_PREFIX}{gid}.{msg.subject.removeprefix(prefix)}", msg.data,
+                    headers={"Jetris-Ts": str(ts)}))
+                copied += 1
+                if len(pending) >= 512 or seq >= last:
+                    await asyncio.wait_for(asyncio.gather(*pending), timeout=10.0)
+                    pending = []
         finally:
             for f in pending:
                 f.cancel()
             await sub.unsubscribe()
-        await self.js.publish(f"{REPLAY_PREFIX}{gid}.done",
-                              json.dumps({"game_id": gid, "msgs": copied}).encode())
+        await self.js.publish(f"{REPLAY_PREFIX}{gid}.done", dumps({"game_id": gid, "msgs": copied}))
 
     # ---- one game --------------------------------------------------------
 
     async def play(self, game_id, player_idx):
-        game = Game(self, game_id, player_idx)
         try:
-            return await game.run()
+            return await Game(self, game_id, player_idx).run()
         finally:
-            self.presence_status, self.current_game = 0, ""
-            try:
-                await self.publish_presence()
-            except Exception:
-                pass
+            await self.set_presence(0, "")
 
     async def run(self):
         await self.connect()
@@ -1203,7 +958,7 @@ class Agent:
                     break
                 idx = await self.join_game(game_id, invited)
                 if idx is None:
-                    if invited:  # unsatisfiable invitation: decline, don't loop
+                    if invited:
                         await self.decline_invite(game_id)
                     await asyncio.sleep(1.0)
                     continue
@@ -1219,10 +974,8 @@ class Agent:
             self.stopping = True
             for t in tasks:
                 t.cancel()
-            try:  # clean teardown: free the presence entry
+            with suppress(Exception):
                 await self.kv.delete(f"players.{self.name}")
-            except Exception:
-                pass
             await self.nc.drain()
 
 
@@ -1232,59 +985,51 @@ class Game:
     def __init__(self, agent, game_id, player_idx):
         self.a = agent
         self.id = game_id
+        self.stream = f"JETRIS_GAME_{game_id}"
         self.idx = player_idx
-        self.locked = {}          # (r,c) -> settled cell dict
-        self.seqs = {}            # (r,c) -> last stream seq (CAS expectation)
-        self.piece = None         # [type, orient, row, col] while one is falling
+        self.locked = {}          # (r,c) -> settled cell
+        self.seqs = {}            # (r,c) -> last stream sequence, the CAS expectation
+        self.piece = None         # (type, orient, row, col) while one is falling
         self.piece_idx = 0
-        # Our own scoring (guide §4.6): cumulative points and lines, the
-        # Back-to-Back chain and the run of consecutive clearing locks.
         self.score = 0
         self.lines = 0
-        self.b2b = False
-        self.combo_run = 0
-        self.guideline = False    # meta guideline_garbage: the modern attack table
-        self.line_goal = 0        # meta line_goal: the first board to clear this many lines wins
+        self.b2b = False          # in a Back-to-Back chain
+        self.combo_run = 0        # consecutive clearing locks
+        self.guideline = False    # meta guideline_garbage
+        self.line_goal = 0        # meta line_goal
         self.goal_decided = False
         self.goal_won = False
         self.goal_winner = ""
-        # Gravity's schedule: when the next row falls (monotonic seconds).
-        self.next_gravity = 0.0
-        # What every player's events told us (theirs folded as deltas of
-        # their cumulative totals; ours counted as we score): the archive
-        # record's per-player figures and stats.
-        self.totals = {}          # pid -> (total_score, total_lines) from their events
-        self.pieces = {}          # pid -> the highest piece_count their events announced
-        self.stats = {}           # pid -> the record's stats tally
-        self.results = {}         # pid -> their game_over event
-        self.out_at = {}          # pid -> when the stream stamped their game_over
-        self.eliminated = set()   # player IDs seen in game_over events
-        self.had_rivals = False   # the roster held an opponent once (an open game's may go)
-        self.lock = asyncio.Lock()  # serializes board mutations + publishes
+        self.next_gravity = 0.0   # when the next row falls (monotonic seconds)
+        # What the players' events told us, by player ID.
+        self.totals = {}          # -> (total_score, total_lines)
+        self.pieces = {}          # -> piece_count
+        self.stats = defaultdict(Counter)  # -> the record's stats tally, ours too
+        self.results = {}         # -> their game_over
+        self.out_at = {}          # -> when the stream stamped their game_over
+        self.eliminated = set()
+        self.had_rivals = False   # an open game's rivals may leave
+        self.lock = asyncio.Lock()  # serializes board changes and their publishes
         self.started = asyncio.Event()
-        self.ended = asyncio.Event()  # set when meta goes finished/archived or stream dies
+        self.ended = asyncio.Event()
         self.dead = False         # we topped out
         self.meta = None
         self.roster = []
-        # Garbage protocol registers (guide §4.4): rows OWED to this board
-        # (attackers CAS-add our garbage register) vs rows APPLIED (recorded in
-        # our txn register, whose per-subject CAS gates every bulk transform).
+        # The garbage registers (guide §4.4): the rows OWED to this board, which attackers
+        # add to, and the rows APPLIED, in our txn register.
         self.garbage_owed = 0
         self.garbage_by = 0
         self.txn_applied = 0
-        self.txn_seq = 0          # txn register's last stream seq — the gate expectation
-        # The batch pipeline (guide §4.3): move batches in flight, the cells
-        # they wrote (no exact expectation until their acks), and whether a
-        # batch was lost (broken until the repair). pipe_cond wakes settlers
-        # and slot-waiters; ack_tasks keeps the resolver tasks alive.
-        self.inflight = 0
-        self.inflight_cells = {}  # (r,c) -> in-flight write count
-        self.pipe_broken = False
-        self.pipe_cond = asyncio.Condition()
+        self.txn_seq = 0          # the gate's CAS expectation
+        # The pipeline (guide §4.3).
+        self.inflight = 0         # un-acked move batches
+        self.inflight_cells = Counter()  # (r,c) -> how many of them write it
+        self.pipe_broken = False  # one was lost, and the board is not repaired yet
+        self.pipe_cond = asyncio.Condition()  # guards the three above
         self.ack_tasks = set()
 
-    def cell_subject(self, r, c):
-        return f"jetris.game.{self.id}.player.{self.a.name}.playfield.cell.{r}.{c}"
+    def cell_subject(self, r, c, player=None):
+        return f"jetris.game.{self.id}.player.{player or self.a.name}.playfield.cell.{r}.{c}"
 
     def garbage_subject(self, player=None):
         return f"jetris.game.{self.id}.player.{player or self.a.name}.playfield.garbage"
@@ -1294,53 +1039,51 @@ class Game:
 
     # ---- consumers -------------------------------------------------------
 
-    async def meta_loop(self):
+    async def follow(self, subject, handle):
+        """Hand every message on a subject of the game stream, from its start, to
+        handle(message, its JSON)."""
+        sub = await self.a.js.subscribe(subject, stream=self.stream, ordered_consumer=True)
         try:
-            sub = await self.a.js.subscribe(f"jetris.game.{self.id}.meta",
-                                            stream=f"JETRIS_GAME_{self.id}",
-                                            ordered_consumer=True)
             async for msg in sub.messages:
-                meta = json.loads(msg.data)
-                self.meta = meta
-                if meta["status"] == "in_progress":
-                    self.started.set()
-                if meta["status"] in ("finished", "archived", "cancelled"):
-                    self.ended.set()
+                await handle(msg, loads(msg.data))
+        finally:
+            # Or the client goes on recreating it on the deleted stream.
+            await sub.unsubscribe()
+
+    async def meta_loop(self):
+        async def handle(_msg, meta):
+            self.meta = meta
+            if meta["status"] == "in_progress":
+                self.started.set()
+            if meta["status"] in ("finished", "archived", "cancelled"):
+                self.ended.set()
+
+        try:
+            await self.follow(f"jetris.game.{self.id}.meta", handle)
         except Exception:
-            self.ended.set()  # stream deleted → the game is gone
+            self.ended.set()  # the stream is gone, and the game with it
 
     async def events_loop(self):
-        """Events live on per-kind, per-player subjects (events.<kind>.<pid>)
-        so per-subject retention can never trim one player's event with
-        another's. Garbage is NOT an event — it arrives via the garbage
-        register (garbage_loop below)."""
+        async def handle(msg, ev):
+            kind, pid = ev.get("kind"), ev.get("player_id")
+            if kind == "line_clear":
+                self.fold(ev)
+                self.check_line_goal(ev)
+            elif kind == "game_over":
+                self.out_at[pid] = msg.metadata.timestamp
+                self.fold(ev)
+                self.eliminated.add(pid)
+                if pid != self.a.name:
+                    self.results[pid] = ev
+
         try:
-            sub = await self.a.js.subscribe(f"jetris.game.{self.id}.events.>",
-                                            stream=f"JETRIS_GAME_{self.id}",
-                                            ordered_consumer=True)
-            async for msg in sub.messages:
-                ev = json.loads(msg.data)
-                kind, pid = ev.get("kind"), ev.get("player_id")
-                if kind == "line_clear":
-                    self.fold(ev)
-                    self.check_line_goal(ev)
-                elif kind == "game_over":
-                    try:  # where the player's time played ends (the record's stats)
-                        self.out_at[pid] = msg.metadata.timestamp
-                    except Exception:
-                        pass
-                    self.fold(ev)  # its totals: the player's last points
-                    self.eliminated.add(pid)
-                    if pid != self.a.name:
-                        self.results[pid] = ev
+            await self.follow(f"jetris.game.{self.id}.events.>", handle)
         except Exception:
             self.ended.set()
 
     def fold(self, ev):
-        """Fold another player's cumulative totals (a line_clear's, or the
-        ones a game_over carries) as deltas against the last seen from them:
-        a line_clear that moves them is one lock for their tally, one that
-        moves nothing a replay of one counted."""
+        """Fold another player's event. Its totals are cumulative, so a lost one is made up
+        for by the next, and one that moves nothing is a replay."""
         pid = ev.get("player_id")
         if pid == self.a.name:
             return  # our own echo: counted when we scored it
@@ -1351,104 +1094,96 @@ class Game:
         self.totals[pid] = now
         self.pieces[pid] = max(self.pieces.get(pid, 0), ev.get("piece_count", 0))
         if ev.get("kind") == "line_clear" and now != last:
-            tally(self.stats.setdefault(pid, {}), Clear.of_event(ev), ev.get("t_spin", 0), self.guideline)
+            tally(self.stats[pid], Clear.of_event(ev), ev.get("t_spin", 0), self.guideline)
 
     def check_line_goal(self, ev):
-        """On every line_clear consumed off the ordered stream (our own echo
-        included), the same point in every engine: once the sender's board
-        has cleared the meta's line_goal the game is decided — its player
-        wins — and every player finishes it (guide §5)."""
+        """The first board to clear the meta's line_goal wins (guide §5): decided on the
+        ordered event stream, our own echo included, so that every engine agrees."""
         if self.line_goal <= 0 or self.goal_decided:
             return
         pid = ev.get("player_id")
         lines = self.lines if pid == self.a.name else self.totals.get(pid, (0, 0))[1]
-        if lines < self.line_goal:
-            return
-        self.goal_decided, self.goal_won, self.goal_winner = True, pid == self.a.name, pid
-        log(f"line goal reached by {pid}: {'we win' if self.goal_won else 'we lose'}")
-        self.ended.set()
+        if lines >= self.line_goal:
+            self.goal_decided, self.goal_won, self.goal_winner = True, pid == self.a.name, pid
+            log(f"line goal reached by {pid}: {'we win' if self.goal_won else 'we lose'}")
+            self.ended.set()
 
     async def garbage_loop(self):
-        """Watch our garbage register — the cumulative rows OWED to this
-        board, CAS-added by attackers — and apply the deficit. The register
-        is a monotonic total, so a trimmed intermediate value or a missed
-        message is subsumed by the next one."""
+        """Apply the garbage our register says we are owed: a cumulative total, so a missed
+        message is made up for by the next."""
+        async def handle(_msg, reg):
+            self.garbage_owed = max(self.garbage_owed, reg.get("total", 0))
+            self.garbage_by = reg.get("by", 0)
+            if self.garbage_owed > self.txn_applied and not self.dead:
+                await self.apply_owed_garbage()
+
+        with suppress(Exception):
+            await self.follow(self.garbage_subject(), handle)
+
+    async def read_register(self, subject):
+        """A register's value and sequence, ({}, 0) when it was never written."""
         try:
-            sub = await self.a.js.subscribe(self.garbage_subject(),
-                                            stream=f"JETRIS_GAME_{self.id}",
-                                            ordered_consumer=True)
-            async for msg in sub.messages:
-                reg = json.loads(msg.data) if msg.data else {}
-                self.garbage_owed = max(self.garbage_owed, reg.get("total", 0))
-                self.garbage_by = reg.get("by", 0)
-                if self.garbage_owed > self.txn_applied and not self.dead:
-                    await self.apply_owed_garbage()
+            raw = await self.a.js.get_last_msg(self.stream, subject, direct=True)
+            return loads(raw.data), raw.seq
         except Exception:
-            pass
+            return {}, 0
 
     async def refresh_registers(self):
-        """Reload both registers from the stream (after a lost gate race or a
-        board resync)."""
-        for subject, apply in ((self.txn_subject(), "txn"), (self.garbage_subject(), "owed")):
-            try:
-                raw = await self.a.js.get_last_msg(f"JETRIS_GAME_{self.id}", subject, direct=True)
-                body = json.loads(raw.data) if raw.data else {}
-                if apply == "txn":
-                    self.txn_seq = raw.seq
-                    self.txn_applied = body.get("applied", 0)
-                else:
-                    self.garbage_owed = max(self.garbage_owed, body.get("total", 0))
-                    self.garbage_by = body.get("by", self.garbage_by)
-            except Exception:
-                if apply == "txn":
-                    self.txn_seq, self.txn_applied = 0, 0
+        txn, self.txn_seq = await self.read_register(self.txn_subject())
+        self.txn_applied = txn.get("applied", 0)
+        owed, _seq = await self.read_register(self.garbage_subject())
+        self.garbage_owed = max(self.garbage_owed, owed.get("total", 0))
+        self.garbage_by = owed.get("by", self.garbage_by)
+
+    def note_written(self, keys, seq):
+        """Take in the sequences a batch gave its cells: consecutive, ending at seq."""
+        for s, rc in enumerate(keys, seq - len(keys) + 1):
+            self.seqs[rc] = max(s, self.seqs.get(rc, 0))
 
     # ---- our engine ------------------------------------------------------
 
     @property
     def height(self):
-        return 24  # 4 headroom + 20 visible, the same board in every mode
+        return 24  # 4 headroom + 20 visible
 
     def gravity_now(self):
-        """Seconds per row at our level: our OWN lines' in competitive."""
+        """Seconds per row at our level."""
         return gravity_interval(level_of(self.lines))
 
     def active_cells(self):
         return piece_cells(*self.piece) if self.piece else []
 
-    def active_cell_payload(self, pt, orient, row, col):
-        return {"t": pt, "a": True, "r": orient, "ar": row, "ac": col}
+    def active_cells_at(self, piece):
+        """The updates that write a falling piece: each cell says which piece it is part
+        of, and where that stands."""
+        pt, orient, row, col = piece
+        cell = {"t": pt, "a": True, "r": orient, "ar": row, "ac": col}
+        return [(rc, cell) for rc in piece_cells(*piece)]
 
     async def publish_piece_move(self, new):
-        """CAS-batch the diff between the current active cells and `new`
-        (type, orient, row, col). Optimistic (the default): the batch is sent
-        and we move on — a loss surfaces later and settles the pipeline.
-        Pessimistic (--publish pessimistic): block on the ack; a dropped
-        write flashes and resyncs."""
-        old = set(self.active_cells())
-        cells = [((r, c), self.active_cell_payload(*new)) for r, c in piece_cells(*new)]
-        cells += [((r, c), None) for r, c in old - set(piece_cells(*new))]
+        """Batch the piece's move to `new`, vacating the cells it leaves. False when the
+        batch was lost, the board then being as the stream has it."""
+        old = self.active_cells()
+        # (batch_order lets a cell the piece still covers win over its vacate)
+        cells = [(rc, None) for rc in old] + self.active_cells_at(new)
         if self.a.publish != "pessimistic":
-            if not await self.a.publish_batch_pipelined(self, cells, sorted(old)):
+            if not await self.a.publish_batch_pipelined(self, cells, old):
                 await self.settle()
                 return False
-            self.piece = list(new)  # the optimistic projection; acks reconcile
-            return True
-        try:
-            await self.a.publish_batch(self, cells, cas=True)
-        except CASFailure:
-            await self.flash(old)
-            await self.resync()
-            return False
-        self.piece = list(new)
+        else:
+            try:
+                await self.a.publish_batch(self, cells, cas=True)
+            except CASFailure:
+                await self.flash(old)
+                await self.resync()
+                return False
+        self.piece = new  # optimistic: the ack is still to come
         return True
 
     async def settle(self):
-        """The barrier (guide §4.3): return once no batch is in flight and,
-        if one was lost meanwhile, the board is repaired — so the caller's
-        write (a spawn, a lock-in, a gated transform) is computed from
-        converged state with exact expectations. True = a repair ran and the
-        caller should re-plan."""
+        """The barrier (guide §4.3) before a write that must be exact (a spawn, a lock, a
+        transform): wait for the batches in flight, and repair the board if one was lost.
+        True when it was, and the caller must plan again."""
         async with self.pipe_cond:
             while self.inflight:
                 await self.pipe_cond.wait()
@@ -1459,24 +1194,17 @@ class Game:
         return True
 
     async def settle_for_lock(self, pos):
-        """settle() before an authoritative lock-in; True = re-plan instead
-        of locking (a repair ran, or the piece is no longer where the lock
-        decision left it)."""
-        if await self.settle():
-            return True
-        return self.piece is None or tuple(self.piece) != tuple(pos)
+        """settle() before a lock at pos. True when the piece is no longer there."""
+        return await self.settle() or self.piece != pos
 
     async def repair(self):
-        """Recover from a lost pipelined batch (guide §4.3): refetch the
-        committed board — adopting the stream's truth wholesale, our piece
-        included — and vacate every STRAY cell the batches poisoned behind
-        the loss left committed: cells carrying our active piece at an anchor
-        the adopted piece no longer stands at."""
+        """Recover from a lost pipelined batch (guide §4.3): take the board as the stream
+        has it, our piece included, and vacate the STRAY cells that the batches behind
+        the loss left."""
         for _ in range(3):
             snap = await self.resync()
-            own = set(piece_cells(*self.piece)) if self.piece else set()
-            strays = [(rc, None) for rc, cell in snap.items()
-                      if cell.get("a") and rc not in own]
+            own = self.active_cells()
+            strays = [(rc, None) for rc, cell in snap.items() if cell.get("a") and rc not in own]
             if not strays:
                 return
             try:
@@ -1484,146 +1212,100 @@ class Game:
                 log(f"pipeline repaired: {len(strays)} stray cell(s) vacated")
                 return
             except CASFailure:
-                continue  # the board moved under the repair: refetch, retry
+                continue
         log("repair: gave up after 3 attempts — the next resync converges")
 
     async def flash(self, cells):
-        """Broadcast a CAS-failure flash so spectators see the dropped write
-        (core NATS, never the stream — guide §4.3)."""
-        payload = {"pi": self.idx, "tm": 0, "c": [[r, c] for r, c in cells]}
+        """Show the spectators a dropped write (core NATS, never the stream)."""
         await self.a.nc.publish(f"jetris.flash.{self.id}.{self.a.name}",
-                                json.dumps(payload).encode())
+                                dumps({"pi": self.idx, "tm": 0, "c": [[r, c] for r, c in cells]}))
 
     async def resync(self):
-        """After a dropped CAS write, refetch our own board from the stream to
-        recover the true cell contents and sequences. Returns the snapshot it
-        adopted, {(r,c): cell-dict} (the repair scans it for strays)."""
+        """Refetch our board, contents and sequences, from the stream. Returns it as
+        {(r,c): cell}."""
         self.locked, self.seqs, self.piece = {}, {}, None
         snap = {}
-        for r in range(self.height):
-            for c in range(WIDTH):
-                try:
-                    raw = await self.a.js.get_last_msg(f"JETRIS_GAME_{self.id}",
-                                                       self.cell_subject(r, c), direct=True)
-                except Exception:
-                    continue
-                self.seqs[(r, c)] = raw.seq
-                cell = json.loads(raw.data) if raw.data else {}
-                snap[(r, c)] = cell
-                if cell.get("a"):
-                    self.piece = [cell.get("t", 0), cell.get("r", 0),
-                                  cell.get("ar", 0), cell.get("ac", 0)]
-                elif cell.get("o"):
-                    self.locked[(r, c)] = cell
+        for rc in ((r, c) for r in range(self.height) for c in range(WIDTH)):
+            cell, seq = await self.read_register(self.cell_subject(*rc))
+            if not seq:
+                continue  # never written
+            self.seqs[rc], snap[rc] = seq, cell
+            if cell.get("a"):
+                self.piece = tuple(cell.get(k, 0) for k in ("t", "r", "ar", "ac"))
+            elif cell.get("o"):
+                self.locked[rc] = cell
         return snap
 
     async def spawn(self):
-        await self.settle()  # barrier: exact expectations, converged board
+        await self.settle()
         if self.piece:
-            # A live piece survived (adopted by a repair): resume it instead
-            # of spawning over it — the caller re-plans from where it stands.
+            # A repair adopted a live piece: play it on, or its cells would be orphaned.
             if not self.next_gravity:
                 self.next_gravity = time.monotonic() + self.gravity_now()
-            return time.monotonic()
-        pt = piece_at(self.meta["seed"], self.piece_idx, self.meta.get("bag", ""))
-        row, col = 2, (WIDTH - 4) // 2
-        cells = piece_cells(pt, 0, row, col)
-        if not can_place(self.locked, self.height, cells):
-            raise GameOver()  # spawn blocked by settled cells: top-out
-        new = (pt, 0, row, col)
-        payload = [((r, c), self.active_cell_payload(*new)) for r, c in cells]
+            return
+        new = (piece_at(self.meta["seed"], self.piece_idx, self.meta.get("bag", "")), 0, 2, (WIDTH - 4) // 2)
+        if not can_place(self.locked, self.height, piece_cells(*new)):
+            raise GameOver()
         try:
-            await self.a.publish_batch(self, payload, cas=True)
-            self.piece = list(new)
+            await self.a.publish_batch(self, self.active_cells_at(new), cas=True)
+            self.piece = new
         except CASFailure:
-            await self.flash(cells)
+            await self.flash(piece_cells(*new))
             await self.resync()
         self.next_gravity = time.monotonic() + self.gravity_now()
-        return time.monotonic()
 
-    async def lock_piece(self, dest, fell=0):
-        """Authoritative NoCAS: settle the piece at `dest`, then run line
-        clears and the scoring, the piece-index bump, all per the guide.
-        `fell` is how many rows the hard drop took it (two points a cell;
-        nothing when gravity landed it)."""
-        pt = self.piece[0]
-        old = set(self.active_cells())
-        dest_cells = piece_cells(pt, dest[1], dest[2], dest[3])
-        cells = [((r, c), self.locked_payload(pt)) for r, c in dest_cells]
-        cells += [((r, c), None) for r, c in old - set(dest_cells)]
-        await self.a.publish_batch(self, cells, cas=False)
-        for rc in dest_cells:
-            self.locked[rc] = self.locked_payload(pt)
+    async def lock_piece(self, fell=0):
+        """Settle the piece `fell` rows below where it is, then clear, score and move on to
+        the next one. The lock carries no CAS: nobody else writes our board."""
+        pt, orient, row, col = self.piece
+        cell = {"o": True, "t": pt}
+        if self.idx:
+            cell["pi"] = self.idx
+        landed = dict.fromkeys(piece_cells(pt, orient, row + fell, col), cell)
+        await self.a.publish_batch(self, [*((rc, None) for rc in self.active_cells()), *landed.items()], cas=False)
+        self.locked.update(landed)
         self.piece = None
 
         done = completed_rows(self.locked, self.height)
         if not done or not await self.clear_rows(done, fell):
-            await self.score_lock(0, fell, [])  # no line: the drop's points, and the combo ends
+            await self.score_lock(0, fell, [])
         self.piece_idx += 1
         await self.bump_meta_piece_idx()
 
-    def locked_payload(self, pt):
-        cell = {"o": True, "t": pt}
-        if self.idx:
-            cell["pi"] = self.idx
-        return cell
+    def diff(self, new):
+        """The cell updates that turn the settled cells into `new`."""
+        return [(rc, new.get(rc)) for rc in self.locked.keys() | new.keys() if new.get(rc) != self.locked.get(rc)]
 
     async def clear_rows(self, rows, fell):
-        """Collapse completed rows as a GATED transform (guide §4.4): the txn
-        register gates the batch, so a garbage application racing this clear
-        can never be clobbered by a stale collapse — the loser recomputes from
-        fresh state. Then score the clear, announce it, and CAS-add the attack
-        to every surviving opponent's garbage register. False when nothing
-        was cleared after all."""
-        cleared, cleared_rows = 0, []
+        """Collapse the completed rows as a GATED transform (guide §4.4), then score the
+        clear and attack. False when nothing was cleared after all."""
         for attempt in range(3):
             if attempt > 0:
-                # Lost the gate (our own garbage application landed between
-                # detection and publish): converge and re-detect.
+                # Garbage of our own was applied in between: look at the board again.
                 await self.refresh_registers()
                 await self.resync()
                 rows = completed_rows(self.locked, self.height)
                 if not rows:
                     return False
-            new = {}
-            removed = set(rows)
-            shift = 0
-            for r in range(self.height - 1, -1, -1):
-                if r in removed:
-                    shift += 1
-                    continue
-                for c in range(WIDTH):
-                    if (r, c) in self.locked:
-                        new[(r + shift, c)] = self.locked[(r, c)]
-            diff = []
-            for r in range(self.height):
-                for c in range(WIDTH):
-                    if new.get((r, c)) != self.locked.get((r, c)):
-                        diff.append(((r, c), new.get((r, c))))
-            txn = {"applied": self.txn_applied, "op": "clear", "by": self.idx}
+            new = {(r + sum(1 for done in rows if done > r), c): cell
+                   for (r, c), cell in self.locked.items() if r not in rows}
             try:
-                await self.a.publish_gated_batch(self, txn, diff)
+                await self.a.publish_gated_batch(
+                    self, {"applied": self.txn_applied, "op": "clear", "by": self.idx}, self.diff(new))
             except CASFailure:
                 continue
             self.locked = new
-            cleared, cleared_rows = len(rows), sorted(rows)
-            break
-        if not cleared:
-            return False
-        clear = await self.score_lock(cleared, fell, cleared_rows)
-        rows = clear.attack_rows(self.guideline)
-        if rows:
-            await self.bump_victim_ledgers(rows)
-        return True
+            clear = await self.score_lock(len(rows), fell, rows)
+            attack = clear.attack_rows(self.guideline)
+            if attack:
+                await self.bump_victim_ledgers(attack)
+            return True
+        return False
 
     async def score_lock(self, lines, fell, cleared_rows):
-        """Score the lock that just settled by the modern table (guide §4.6):
-        the clear at the level BEFORE it (the run of consecutive clearing
-        locks is the combo, a quad extends the Back-to-Back chain and a plain
-        clear breaks it, an empty board after it is a perfect clear) plus the
-        hard drop's two points a cell. A lock that clears nothing ends the
-        combo and leaves the chain alone; in competitive only a clear is
-        announced (a drop's points ride on the next event)."""
+        """Score the lock that just settled (guide §4.6): the clear at the level BEFORE it,
+        plus two points per row of hard drop. In competitive only a clear is announced: a
+        drop's points ride on the next event."""
         level = level_of(self.lines)
         clear = Clear()
         if lines > 0:
@@ -1633,24 +1315,22 @@ class Game:
             self.b2b = clear.difficult()
         else:
             self.combo_run = 0
-        pts = clear.points(level) + 2 * max(fell, 0)
+        pts = clear.points(level) + 2 * fell
         self.score += pts
         self.lines += lines
         if lines > 0:
-            tally(self.stats.setdefault(self.a.name, {}), clear, 0, self.guideline)
+            tally(self.stats[self.a.name], clear, 0, self.guideline)
             log(f"cleared {lines} line(s): +{pts}, score {self.score}, level {level_of(self.lines)}")
             await self.publish_line_clear(clear, pts, cleared_rows)
         return clear
 
     async def publish_line_clear(self, clear, pts, cleared_rows):
-        """Announce a clear with our CUMULATIVE totals (receivers fold
-        deltas, so a trimmed intermediate event is subsumed), the cleared
-        rows' pre-collapse indices and the clear's names."""
+        """Announce a clear: its rows as they were before the collapse, its names, and our
+        CUMULATIVE totals."""
         ev = {"kind": "line_clear", "player_id": self.a.name, "player_idx": self.idx,
               "lines_cleared": clear.lines, "cleared_rows": cleared_rows, "score": pts,
               "team": 0, "total_score": self.score, "total_lines": self.lines,
-              # our pieces so far, the locking one included
-              "piece_count": self.piece_idx + 1}
+              "piece_count": self.piece_idx + 1}  # the locking one included
         if clear.back_to_back:
             ev["back_to_back"] = True
         if clear.combo > 0:
@@ -1658,192 +1338,124 @@ class Game:
         if clear.perfect:
             ev["perfect"] = True
         try:
-            await self.a.js.publish(f"jetris.game.{self.id}.events.line_clear.{self.a.name}",
-                                    json.dumps(ev).encode())
+            await self.a.js.publish(f"jetris.game.{self.id}.events.line_clear.{self.a.name}", dumps(ev))
         except Exception as e:
             log(f"line_clear: {e}")
 
     async def bump_victim_ledgers(self, lines):
-        """The attack: CAS-add `lines` to every surviving opponent's garbage
-        register. The register is a cumulative total, so simultaneous
-        attackers' adds serialize on the per-subject expectation and converge
-        to the exact sum — an attack can never be lost."""
+        """Attack: CAS-add `lines` to every surviving opponent's garbage register, a
+        cumulative total, so that no attack is ever lost to a simultaneous one."""
         for p in self.roster:
             pid = p["player_id"]
             if pid == self.a.name or pid in self.eliminated:
                 continue
             subject = self.garbage_subject(pid)
             for _ in range(20):
-                total, seq = 0, 0
+                owed, seq = await self.read_register(subject)
                 try:
-                    raw = await self.a.js.get_last_msg(f"JETRIS_GAME_{self.id}",
-                                                       subject, direct=True)
-                    body = json.loads(raw.data) if raw.data else {}
-                    total, seq = body.get("total", 0), raw.seq
-                except Exception:
-                    pass  # never written: expect 0
-                payload = json.dumps({"total": total + lines, "by": self.idx}).encode()
-                try:
-                    resp = await self.a.nc.request(subject, payload, timeout=5,
-                                                   headers={H_EXPECT_LAST: str(seq)})
-                    body = json.loads(resp.data) if resp.data else {}
-                    if not body.get("error"):
-                        break
-                    if body["error"].get("err_code") not in CAS_ERR_CODES:
-                        log(f"ledger bump {pid}: {body['error']}")
-                        break
-                    # Lost the add race to another attacker: refresh, re-add.
+                    read_ack(await self.a.nc.request(
+                        subject, dumps({"total": owed.get("total", 0) + lines, "by": self.idx}), timeout=5,
+                        headers={H_EXPECT_LAST: str(seq)}))
+                    break
+                except CASFailure:
+                    continue  # another attacker added first: add to theirs
                 except Exception as exc:
                     log(f"ledger bump {pid}: {exc}")
                     break
 
     async def bump_meta_piece_idx(self):
-        """Best-effort: mirror our piece cursor into the meta (informational)."""
-        try:
+        """Mirror our piece cursor into the meta: informational, so best-effort."""
+        with suppress(Exception):
             meta, seq = await self.a.fetch_meta(self.id)
             meta["piece_idx"] = self.piece_idx
-            await self.a.js.publish(f"jetris.game.{self.id}.meta",
-                                    json.dumps(meta).encode(),
-                                    headers={H_EXPECT_LAST: str(seq)})
-        except Exception:
-            pass  # racing writers are fine; this field is advisory
+            await self.a.write_meta(self.id, meta, seq)
+
+    def hole_columns(self):
+        """The empty columns of a raised row, by the meta's garbage_holes (0 = solid)."""
+        n = min(max(int(self.meta.get("garbage_holes", 0)), 0), 4)
+        return set(random.sample(range(WIDTH), n))
 
     async def apply_owed_garbage(self):
-        """Apply the outstanding deficit (owed − applied) as ONE gated cascade
-        transform: shift the stack up, fill the bottom with adversarial rows
-        (punched with the game's garbage_holes — the same columns on every row
-        of the raise), keep the falling piece at its position unless the
-        risen stack overlaps it — then lift it the MINIMUM amount that clears
-        the conflict, and top out if it's pushed off the board. Locked cells
-        shoved past row 0 mean the whole board is full: also a top-out. The
-        txn register (message 1 of the batch, per-subject CAS) makes the
-        application exactly-once across duplicate signals and replays."""
+        """Apply the garbage owed as ONE gated transform (guide §4.4): shift the stack up,
+        fill the bottom rows, and lift the falling piece as little as clears the risen
+        stack. A piece pushed off the top tops us out, and so do locked cells."""
         async with self.lock:
-            await self.settle()  # barrier: the gated batch needs exact expectations
-            for attempt in range(3):
+            await self.settle()
+            for _ in range(3):
                 n = self.garbage_owed - self.txn_applied
                 if n <= 0 or self.dead:
                     return
-                causer_idx = self.garbage_by
+                causer = self.garbage_by
                 garbage = {"o": True, "t": 1, "g": True}
-                if causer_idx:
-                    garbage["pi"] = causer_idx
-                # The game's garbage_holes (meta; absent = 0 = solid rows):
-                # empty cells in every raised row — one random column set for
-                # the whole raise, or one per row when random_garbage_holes is
-                # set — always leaving adversarial cells in the row.
-                meta = self.meta or {}
-                hole_count = min(max(int(meta.get("garbage_holes", 0)), 0), 4, WIDTH - 1)
-                per_row = bool(meta.get("random_garbage_holes"))
-                holes = set(random.sample(range(WIDTH), hole_count))
-                board_full = any(r < n for r, _c in self.locked)
-                new = {}
-                for (r, c), cell in self.locked.items():
-                    if r - n >= 0:
-                        new[(r - n, c)] = cell
-                for i, r in enumerate(range(self.height - n, self.height)):
-                    if per_row and i > 0:
-                        holes = set(random.sample(range(WIDTH), hole_count))
-                    for c in range(WIDTH):
-                        if c not in holes:
-                            new[(r, c)] = garbage
-                old_wire = {rc: self.locked.get(rc) for rc in set(self.locked) | set(new)}
-                new_piece, squeezed = self.piece, False
-                if self.piece:
-                    squeezed = True
-                    k = 0
-                    while True:
-                        cand = [self.piece[0], self.piece[1], self.piece[2] - k, self.piece[3]]
-                        cand_cells = piece_cells(*cand)
-                        if min(r for r, _c in cand_cells) < 0:
-                            break  # off the top: squeezed out
-                        if can_place(new, self.height, cand_cells):
-                            new_piece, squeezed = cand, False
-                            break
-                        k += 1
-                diff = [(rc, cell) for rc, cell in
-                        ((rc, new.get(rc)) for rc in old_wire) if cell != old_wire[rc]]
-                if self.piece:
-                    old_active = set(self.active_cells())
-                    if squeezed:
-                        diff += [((r, c), None) for r, c in old_active if (r, c) not in new]
-                    elif new_piece != self.piece:
-                        new_cells = set(piece_cells(*new_piece))
-                        diff += [((r, c), self.active_cell_payload(*new_piece)) for r, c in new_cells]
-                        diff += [((r, c), None) for r, c in old_active - new_cells
-                                 if (r, c) not in new]
-                txn = {"applied": self.garbage_owed, "op": "shrink", "by": self.idx}
-                if squeezed:
-                    txn["topped"] = [self.idx]
-                if board_full:
-                    txn["full"] = True
+                if causer:
+                    garbage["pi"] = causer
+                full = any(r < n for r, _c in self.locked)
+                new = {(r - n, c): cell for (r, c), cell in self.locked.items() if r >= n}
+                holes = self.hole_columns()
+                for r in range(self.height - n, self.height):
+                    new.update({(r, c): garbage for c in range(WIDTH) if c not in holes})
+                    if self.meta.get("random_garbage_holes"):  # every row its own
+                        holes = self.hole_columns()
+                diff = self.diff(new)
+                piece = self.piece
+                while piece and not can_place(new, self.height, piece_cells(*piece)):
+                    pt, orient, row, col = piece
+                    piece = (pt, orient, row - 1, col) if min(piece_cells(*piece))[0] > 0 else None
+                if piece != self.piece:
+                    # The risen stack takes the cells it needs, the piece the ones it moves to.
+                    diff += [(rc, None) for rc in self.active_cells() if rc not in new]
+                    diff += self.active_cells_at(piece) if piece else []
+                squeezed = self.piece is not None and piece is None
+                txn = {"applied": self.garbage_owed, "op": "shrink", "by": self.idx,
+                       "topped": [self.idx] if squeezed else [], "full": full}
                 try:
                     await self.a.publish_gated_batch(self, txn, diff)
                 except CASFailure:
-                    # A replayed signal lost the gate: converge and re-check.
                     await self.refresh_registers()
                     await self.resync()
                     continue
-                self.locked = new
-                if squeezed:
-                    self.piece = None
-                elif self.piece:
-                    self.piece = new_piece
-                log(f"garbage: +{n} row(s) from player {causer_idx}")
-                if squeezed or board_full:
+                self.locked, self.piece = new, piece
+                log(f"garbage: +{n} row(s) from player {causer}")
+                if squeezed or full:
                     self.dead = True  # the play loop raises GameOver on its next step
                 return
 
     # ---- outcome ---------------------------------------------------------
 
     async def publish_game_over(self):
-        """Per-player subject: our one game_over can never be trimmed by
-        another player's events. It carries our cumulative totals (the points
-        of our last locks may never have been announced) and the level our
-        lines reached. Nothing can stand in for it: retried past a blip."""
+        """Our one game_over, with our final totals. Every verdict runs on it, so it is
+        retried past a blip."""
         ev = {"kind": "game_over", "player_id": self.a.name, "player_idx": self.idx,
               "score": self.score, "level": level_of(self.lines), "piece_count": self.piece_idx,
               "team": 0, "total_score": self.score, "total_lines": self.lines}
-        for attempt in range(5):
+        for attempt in range(1, 6):
             try:
-                await self.a.js.publish(
-                    f"jetris.game.{self.id}.events.game_over.{self.a.name}",
-                    json.dumps(ev).encode())
+                await self.a.js.publish(f"jetris.game.{self.id}.events.game_over.{self.a.name}", dumps(ev))
                 return
             except Exception as e:
-                log(f"game_over: attempt {attempt + 1} failed: {e}")
-                await asyncio.sleep((attempt + 1) * 0.25)
+                log(f"game_over: attempt {attempt} failed: {e}")
+                await asyncio.sleep(attempt * 0.25)
 
     async def archive(self):
-        """We finished the game: transition finished→archived (CAS elects
-        one archiver), publish the ArchiveRecord at once, archive the replay,
-        then — 5 s after the finish, so every peer has seen the final events
-        — delete the game's resources. Guide §5.5: don't disconnect until
-        this is done."""
+        """We finished the game (guide §5.5): elect one archiver by a CAS of the meta to
+        archived, publish the ArchiveRecord, archive the replay, then delete the game's
+        resources, 5 s after the finish so that every peer has seen the last events."""
         finished = time.monotonic()
         try:
             meta, seq = await self.a.fetch_meta(self.id)
+            if meta["status"] != "finished":
+                return
+            meta["status"] = "archived"
+            await self.a.write_meta(self.id, meta, seq)
         except Exception:
-            return
-        if meta["status"] != "finished":
-            return
-        meta["status"] = "archived"
-        try:
-            await self.a.js.publish(f"jetris.game.{self.id}.meta",
-                                    json.dumps(meta).encode(),
-                                    headers={H_EXPECT_LAST: str(seq)})
-        except Exception:
-            return  # someone else won the archive CAS
-        started_at = meta.get("started_at") or meta["created_at"]
+            return  # somebody else archives it
         finished_at = meta.get("finished_at") or now_rfc3339()
         record = {
-            # version 4: levels as the game shows them (1 at the start),
-            # every player's score their own locks' total, a stats tally each
             "version": 4,
             "game_id": self.id, "mode": MODE_COMPETITIVE,
             "player_count": meta["player_count"],
             "players": self.player_results(meta.get("started_at"), finished_at),
-            "started_at": started_at,
+            "started_at": meta.get("started_at") or meta["created_at"],
             "finished_at": finished_at,
             "winning_team": -1,
             "boards": await self.board_pictures(),
@@ -1851,39 +1463,25 @@ class Game:
         if self.line_goal > 0:
             record["line_goal"] = self.line_goal
         try:
-            await self.a.js.publish(ARCHIVE_SUBJECT, json.dumps(record).encode())
+            await self.a.js.publish(ARCHIVE_SUBJECT, dumps(record))
         except Exception as e:
             log(f"archive publish: {e}")
-            return  # an unlisted game is never ranked: no replay, stream left for cleanup
+            return  # an unlisted game is never ranked: no replay, and the stream stays
         await self.a.archive_replay(record)
-        wait = ARCHIVE_GRACE - (time.monotonic() - finished)
-        if wait > 0:
-            await asyncio.sleep(wait)
-        try:
-            await self.a.js.delete_stream(f"JETRIS_GAME_{self.id}")
-        except Exception:
-            pass
-        try:
-            await self.a.kv.delete(f"games.{self.id}")
-        except Exception:
-            pass
-        try:
-            await self.a.js.purge_stream(CHAT_STREAM,
-                                         subject=f"jetris.chat.{self.id}")
-        except Exception:
-            pass
+        await asyncio.sleep(max(ARCHIVE_GRACE - (time.monotonic() - finished), 0))
+        for step in (self.a.js.delete_stream(self.stream), self.a.kv.delete(f"games.{self.id}"),
+                     self.a.js.purge_stream(CHAT_STREAM, subject=f"jetris.chat.{self.id}")):
+            with suppress(Exception):
+                await step
         log(f"archived game {self.id}")
 
     def player_results(self, started_at, finished_at):
-        """The record's `players`: each one's own totals (ours as we scored
-        them, a topped-out player's from their game_over, a survivor's from
-        their last line_clear), verdict and stats tally — played_ms from the
-        start to the stream's stamp on their game_over, or to the finish."""
-        try:
-            started = parse_rfc3339(started_at) if started_at else None
-            finished = parse_rfc3339(finished_at)
-        except Exception:
-            started = finished = None
+        """The record's `players`: each one's totals, verdict and stats, with the time
+        played: from the start to the player's game_over, or to the finish."""
+        started = finished = None
+        with suppress(ValueError):
+            finished = datetime.fromisoformat(finished_at)
+            started = datetime.fromisoformat(started_at or "")
         out = []
         for p in self.roster:
             pid = p["player_id"]
@@ -1895,20 +1493,15 @@ class Game:
                                         ev.get("piece_count", 0))
             else:
                 (score, lines), pieces = self.totals.get(pid, (0, 0)), self.pieces.get(pid, 0)
-            r = {"player_id": pid, "score": score, "piece_count": pieces,
-                 "level": level_of(lines)}
-            if lines:
-                r["lines"] = lines
-            stats = {k: v for k, v in self.stats.get(pid, {}).items() if v}
+            stats = {k: v for k, v in self.stats[pid].items() if v}
             if started and finished:
                 played = int(max(((self.out_at.get(pid) or finished) - started).total_seconds(), 0) * 1000)
                 if played:
                     stats["played_ms"] = played
-            r["stats"] = stats
-            if self.goal_decided:
-                if pid == self.goal_winner:
-                    r["winner"] = True
-            elif pid not in self.eliminated:
+            r = {"player_id": pid, "score": score, "piece_count": pieces, "level": level_of(lines), "stats": stats}
+            if lines:
+                r["lines"] = lines
+            if (pid == self.goal_winner) if self.goal_decided else (pid not in self.eliminated):
                 r["winner"] = True
             if p.get("agent"):
                 r["agent"] = True
@@ -1916,35 +1509,23 @@ class Game:
         return out
 
     async def board_pictures(self):
-        """Sparse per-player snapshots of the visible region (rows 4..end),
-        fetched from the stream BEFORE it is deleted; row 0 = first visible."""
+        """Every player's board without its headroom, fetched before the stream goes."""
         pics = []
-        ids = sorted(p["player_id"] for p in self.roster)
-        for i, pid in enumerate(ids):
+        for i, pid in enumerate(sorted(p["player_id"] for p in self.roster)):
             cells = []
-            fetches = [(r, c, self.a.js.get_last_msg(
-                f"JETRIS_GAME_{self.id}",
-                f"jetris.game.{self.id}.player.{pid}.playfield.cell.{r}.{c}",
-                direct=True))
-                for r in range(HEADROOM, self.height) for c in range(WIDTH)]
-            for r, c, fut in fetches:
-                try:
-                    raw = await fut
-                except Exception:
-                    continue
-                if raw.data and raw.data != b"{}":
-                    cells.append({"r": r - HEADROOM, "c": c,
-                                  "d": json.loads(raw.data)})
-            pics.append({"label": pid, "idx": i, "w": WIDTH,
-                         "h": self.height - HEADROOM, "cells": cells})
+            for r in range(HEADROOM, self.height):
+                for c in range(WIDTH):
+                    cell, _seq = await self.read_register(self.cell_subject(r, c, pid))
+                    if cell:
+                        cells.append({"r": r - HEADROOM, "c": c, "d": cell})
+            pics.append({"label": pid, "idx": i, "w": WIDTH, "h": self.height - HEADROOM, "cells": cells})
         return pics
 
     # ---- the play loop ---------------------------------------------------
 
     def refresh_roster(self):
-        """The roster is who the listing seats now: an open game's seats may
-        come and go, and a board nobody holds any more is out. The listing's
-        last roster is kept once the archiver deletes it."""
+        """Take the roster off the listing: an open game's seats come and go. The last one
+        is kept once the listing is gone."""
         players = (self.a.listings.get(self.id) or {}).get("players")
         if players:
             self.roster = [dict(p) for p in players]
@@ -1952,11 +1533,11 @@ class Game:
                 self.had_rivals = True
 
     async def run(self):
-        meta, _ = await self.a.fetch_meta(self.id)
-        self.meta = meta
-        self.piece_idx = meta.get("piece_idx", 0)
-        self.guideline = bool(meta.get("guideline_garbage"))
-        self.line_goal = max(int(meta.get("line_goal", 0) or 0), 0)
+        """Play the game. Returns whether we won, None if it never started."""
+        self.meta, _seq = await self.a.fetch_meta(self.id)
+        self.piece_idx = self.meta.get("piece_idx", 0)
+        self.guideline = bool(self.meta.get("guideline_garbage"))
+        self.line_goal = max(int(self.meta.get("line_goal", 0) or 0), 0)
         if self.line_goal:
             log(f"line goal: the first board to clear {self.line_goal} lines wins")
         self.refresh_roster()
@@ -1967,29 +1548,24 @@ class Game:
             if await self.a.toggle_ready(self.id):
                 log("all ready — running the countdown")
                 await self.a.run_countdown(self.id)
-            # A game that never fills or readies must not wedge the agent:
-            # past START_WAIT, or when we are stopped, walk away cleanly.
             deadline = time.monotonic() + START_WAIT
             while not self.started.is_set():
                 if self.ended.is_set():
-                    return None  # cancelled before it started
+                    return None  # cancelled
                 if self.a.stopping or time.monotonic() > deadline:
                     log(f"game {self.id} never started: un-joining")
                     await self.a.unjoin_game(self.id)
                     return None
-                try:
+                with suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(self.started.wait(), timeout=0.5)
-                except asyncio.TimeoutError:
-                    pass
-            self.refresh_roster()  # the roster may have filled after our snapshot
+            self.refresh_roster()
             log("game started")
             won = await self.play_pieces()
             if self.a.stopping and not self.ended.is_set() and not self.dead:
                 await self.leave_running()
                 return False
             if won or self.goal_decided:
-                # A winner finishes the game; a goal-ended one is finished by
-                # every player alike (the CAS makes it idempotent).
+                # Every player finishes a goal-ended game: the CAS makes it idempotent.
                 await self.transition_finished_and_archive()
             else:
                 await self.wait_for_end()
@@ -1999,9 +1575,8 @@ class Game:
                 t.cancel()
 
     async def leave_running(self):
-        """Stopped mid-game (guide §5.7): FIRST vacate our own falling piece
-        (gated, like every transform of our board), THEN free the seat — in
-        an open game; an invite game's seat is kept for us to rejoin."""
+        """Stopped mid-game (guide §5.7): FIRST vacate our falling piece, THEN free the
+        seat (an invite game's is kept for us)."""
         async with self.lock:
             await self.settle()
             for _ in range(5):
@@ -2026,22 +1601,18 @@ class Game:
                     raise GameOver()
                 async with self.lock:
                     await self.spawn()
-                # The think pause, never longer than PAUSE_ROWS rows of
-                # gravity: the clock runs through it.
                 await asyncio.sleep(min(THINK_PAUSE, PAUSE_ROWS * self.gravity_now()))
                 replans = 0
                 while self.piece is not None and not self.ended.is_set() and not self.a.stopping:
                     if self.dead:
                         raise GameOver()
-                    # Planned from where gravity has the piece by now: the
-                    # walk starts there, and what the stack walls off from
-                    # there is out of reach.
-                    pt, o, row, col = self.fallen_at(time.monotonic())
-                    plan = plan_placement(self.locked, self.height, pt, o, row, col)
+                    # Planned from where gravity has the piece by now.
+                    plan = plan_placement(self.locked, self.height,
+                                          *self.fallen(self.piece, self.rows_owed(time.monotonic())))
                     if plan is None:
                         raise GameOver()
                     if await self.execute(plan, final=replans >= MAX_REPLANS):
-                        break  # locked
+                        break
                     replans += 1
                 self.refresh_roster()
                 if self.win_check():
@@ -2052,36 +1623,32 @@ class Game:
             await self.publish_game_over()
             log(f"topped out (score {self.score})")
             if len(self.eliminated | {self.a.name}) >= self.meta["player_count"]:
-                await self.transition_finished_and_archive()  # simultaneous draw
+                await self.transition_finished_and_archive()  # a simultaneous draw
             return False
 
     def win_check(self):
-        """Every other board out — topped out or, in an open game, its seat
-        gone — and ours standing; or the line goal decided in our favour."""
+        """Every other board is out, topped out or its seat given up, and ours stands; or
+        the line goal decided in our favour."""
         if self.goal_decided:
             return self.goal_won
         others = {p["player_id"] for p in self.roster} - {self.a.name}
         return (others <= self.eliminated if others else self.had_rivals) and not self.dead
 
-    def fallen_at(self, at):
-        """The piece as gravity will have it at the instant `at`: down the
-        rows the clock owes by then, as far as the stack lets it."""
-        pt, o, row, col = self.piece
-        if at >= self.next_gravity:
-            owed = 1 + int((at - self.next_gravity) / self.gravity_now())
-            while owed > 0 and can_place(self.locked, self.height, piece_cells(pt, o, row + 1, col)):
-                row, owed = row + 1, owed - 1
-        return pt, o, row, col
+    def rows_owed(self, now):
+        """How many rows gravity's clock says are due."""
+        return 1 + int((now - self.next_gravity) / self.gravity_now()) if now >= self.next_gravity else 0
+
+    def fallen(self, piece, rows):
+        """The piece that many rows down, or as far as the stack lets it."""
+        pt, o, row, col = piece
+        return pt, o, min(row + rows, drop_row(self.locked, self.height, pt, o, row, col)), col
 
     async def execute(self, plan, final=False):
-        """Drive the piece to (orient, col), then hard-drop and lock it. Each
-        turn first pays the rows gravity owes — several at once when the
-        level is faster than the turns — as ONE batch, and the walk goes on
-        from where the piece fell to in the SAME turn, so a fast level never
-        keeps it from walking. True once the piece has locked (or is gone);
-        False to plan again from where it stands: the stack or a garbage
-        raise stopped it short of the plan (with `final`, it drops where it
-        stands instead)."""
+        """Walk the piece to (orient, col), then hard-drop and lock it. Each turn first
+        pays the rows gravity owes as ONE batch, and walks on in the SAME turn, so a fast
+        level never keeps the piece from walking. True once the piece has locked, or is
+        gone; False to plan again from where it stands, the stack or a garbage raise being
+        in its way (with `final` it drops there instead)."""
         target_o, target_c = plan
         while True:
             if self.dead:
@@ -2090,51 +1657,37 @@ class Game:
                 return True
             async with self.lock:
                 if self.pipe_broken:
-                    # A pipelined batch was lost: drain, repair, re-plan.
                     await self.settle()
                     return False
                 if self.piece is None:
-                    return True  # a shrink squeezed the piece away
-                pt, o, row, col = self.piece
-                now = time.monotonic()
-                if now >= self.next_gravity:
-                    step = self.gravity_now()
-                    owed = min(1 + int((now - self.next_gravity) / step), self.height)
-                    self.next_gravity += owed * step
-                    r = row
-                    while owed > 0 and can_place(self.locked, self.height, piece_cells(pt, o, r + 1, col)):
-                        r, owed = r + 1, owed - 1
-                    if r > row:
-                        if not await self.publish_piece_move((pt, o, r, col)):
-                            return False  # lost on the wire: the board is re-adopted, re-plan
-                        row = r
-                    elif (o, col) == (target_o, target_c) or final:
-                        # Resting on the stack: lock where it stands.
-                        if await self.settle_for_lock((pt, o, row, col)):
+                    return True  # squeezed off by a raise
+                at_target = self.piece[1] == target_o and self.piece[3] == target_c
+                owed = min(self.rows_owed(time.monotonic()), self.height)
+                if owed:
+                    self.next_gravity += owed * self.gravity_now()
+                    down = self.fallen(self.piece, owed)
+                    if down != self.piece:
+                        if not await self.publish_piece_move(down):
                             return False
-                        await self.lock_piece((pt, o, row, col))
+                    elif at_target or final:  # on the stack: lock where it stands
+                        if await self.settle_for_lock(down):
+                            return False
+                        await self.lock_piece()
                         return True
                     else:
-                        return False  # resting short of its plan: plan again from here
+                        return False
+                pt, o, row, col = self.piece
                 if o != target_o:
                     nxt = (pt, (o + 1) % 4, row, col)
-                elif col != target_c:
-                    nxt = (pt, o, row, col + (1 if target_c > col else -1))
                 else:
-                    if await self.settle_for_lock((pt, o, row, col)):
+                    nxt = (pt, o, row, col + (target_c > col) - (target_c < col))
+                clear = can_place(self.locked, self.height, piece_cells(*nxt))
+                if at_target or (final and not clear):
+                    if await self.settle_for_lock(self.piece):
                         return False
-                    dest_r = drop_row(self.locked, self.height, pt, o, row, col)
-                    await self.lock_piece((pt, o, dest_r, col), fell=dest_r - row)
+                    await self.lock_piece(fell=drop_row(self.locked, self.height, pt, o, row, col) - row)
                     return True
-                if not can_place(self.locked, self.height, piece_cells(*nxt)):
-                    if not final:
-                        return False  # blocked (the board changed under us): plan again
-                    if await self.settle_for_lock((pt, o, row, col)):
-                        return False
-                    dest_r = drop_row(self.locked, self.height, pt, o, row, col)
-                    await self.lock_piece((pt, o, dest_r, col), fell=dest_r - row)
-                    return True
-                if not await self.publish_piece_move(nxt):
+                if not clear or not await self.publish_piece_move(nxt):
                     return False
             # The move step: never longer than a row of the level takes.
             await asyncio.sleep(max(min(MOVE_STEP, self.gravity_now()), MIN_STEP))
@@ -2145,20 +1698,15 @@ class Game:
         self.ended.set()
 
     async def wait_for_end(self):
-        """We lost: linger until the winner archives (meta terminal or the
-        stream disappears), so our seat and consumers wind down cleanly."""
-        try:
+        """We lost: linger until the winner archives the game."""
+        with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self.ended.wait(), timeout=120)
-        except asyncio.TimeoutError:
-            pass
 
 
 # --------------------------------------------------------------------------
 
 def selftest():
-    """Offline conformance checks: RNG parity with the Go implementation and
-    basic geometry sanity. The expected sequences below were generated by the
-    repo's Go rng package (internal/rng) for the given seeds."""
+    """Offline conformance checks. The sequences come from the repo's internal/rng."""
     expected = {
         42: [2, 3, 4, 1, 0, 5, 6, 6, 0, 5, 4, 2, 3, 1, 2, 1, 4, 3, 6, 5, 0],
         12345: [6, 3, 2, 1, 0, 4, 5, 0, 1, 5, 3, 2, 6, 4, 3, 6, 4, 2, 5, 1, 0],
@@ -2169,8 +1717,6 @@ def selftest():
         bag = sorted(got[:7])
         assert bag == [0, 1, 2, 3, 4, 5, 6], f"first bag not a permutation: {bag}"
         assert [piece_at(seed, i, "triple") for i in range(len(seq))] == seq
-    # The bag rule (meta ``bag``, guide §1.3): the double bag and no bag, the
-    # same fixtures internal/rng's TestBagFixtures pins.
     double = {
         42: [6, 5, 2, 3, 0, 3, 2, 4, 1, 4, 0, 1, 6, 5, 4, 5, 4, 1, 3, 1, 3, 6, 0, 2, 5, 6, 0, 2],
         12345: [3, 5, 4, 0, 3, 0, 6, 1, 6, 1, 5, 2, 2, 4, 4, 4, 1, 1, 0, 2, 0, 3, 5, 6, 6, 5, 3, 2],
@@ -2189,10 +1735,8 @@ def selftest():
     assert piece_cells(0, 0, 2, 3) == [(3, 3), (3, 4), (3, 5), (3, 6)]  # I spawn
     assert len({tuple(sorted(piece_cells(t, o, 0, 0))) for t in range(7)
                 for o in range(4)}) > 7
-    # Level and gravity (gameplays §7): 1-based, 15 at most, 1 s down to 7 ms.
     assert [level_of(n) for n in (0, 9, 10, 139, 140, 1000)] == [1, 1, 2, 14, 15, 15]
     assert abs(gravity_interval(1) - 1.0) < 1e-9 and 0.006 < gravity_interval(15) < 0.008
-    # The modern scoring and attack tables (guide §4.6, §4.4).
     assert Clear(1).points(1) == 100 and Clear(4).points(3) == 2400
     assert Clear(4, back_to_back=True).points(1) == 1200
     assert Clear(2, combo=2).points(2) == 2 * (300 + 100)
@@ -2200,10 +1744,9 @@ def selftest():
     assert [Clear(n).attack_rows(True) for n in range(5)] == [0, 0, 1, 2, 4]
     assert Clear(4, back_to_back=True).attack_rows(True) == 6
     assert Clear(1, perfect=True).attack_rows(True) == 10 and Clear(3).attack_rows(False) == 3
-    # One write a cell: a cell written beats a cell vacated.
     assert one_write_a_cell([((5, 5), None), ((5, 5), {"a": True}), ((5, 5), None)]) == [((5, 5), {"a": True})]
-    # A piece wedged in a turned orientation still has its placements: an I
-    # standing in a one-wide shaft, where orientation 0 cannot be.
+    # An I standing in a one-wide shaft, where orientation 0 cannot be, still has a
+    # placement.
     wall = {(r, c): {"o": True} for r in range(10, 24) for c in range(WIDTH) if c != 5}
     assert plan_placement(wall, 24, 0, 1, 10, 3) == (1, 3)
     print("selftest OK")

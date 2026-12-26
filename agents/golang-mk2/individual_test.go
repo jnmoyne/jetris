@@ -5,19 +5,17 @@ import (
 	"time"
 )
 
-// A board scored per seat: another seat's line_clear folds the crew's lines
-// (the shared level) but never their points; the ranking names the top
-// scorer(s) — ourselves from our own score, a topped-out player from their
-// game_over, everyone else from the last total their events carried.
+// On a board scored per seat another seat's line_clear folds its lines but
+// never its points, and the ranking goes by each player's latest total.
 func TestFoldIndividual(t *testing.T) {
-	g := &Game{mode: modeCooperative, individual: true, senderTotals: map[string][2]int{}, results: map[string]event{}}
-	g.a = &Agent{name: "me"}
+	g := newGame(&Agent{name: "me"}, "crew", 0)
+	g.mode, g.individual = modeCooperative, true
 	g.foldLineClear(event{Kind: "line_clear", PlayerID: "other", TotalScore: 300, TotalLines: 2})
 	if g.sharedScore != 0 || g.totalLines != 2 {
 		t.Fatalf("shared score %d, lines %d; want 0 and 2", g.sharedScore, g.totalLines)
 	}
-	shared := &Game{mode: modeCooperative, senderTotals: map[string][2]int{}, results: map[string]event{}}
-	shared.a = &Agent{name: "me"}
+	shared := newGame(&Agent{name: "me"}, "crew", 0)
+	shared.mode = modeCooperative
 	shared.foldLineClear(event{Kind: "line_clear", PlayerID: "other", TotalScore: 300, TotalLines: 2})
 	if shared.sharedScore != 300 {
 		t.Fatalf("a shared board folds the points: %d, want 300", shared.sharedScore)

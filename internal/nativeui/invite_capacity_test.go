@@ -7,11 +7,9 @@ import (
 	"jetris/internal/lobby"
 )
 
-// The picker's capacity guard counts seats spoken for — roster members plus
-// pending (not declined) invitations — so selections beyond the free seats
-// are refused at click time.
+// Roster members and pending invitations count as taken seats, declined ones do
+// not.
 func TestInviteSeatUsage(t *testing.T) {
-	// Competitive: 1 joined + 2 pending + 1 declined = 3 seats spoken for.
 	g := lobby.GameListing{
 		PlayerCount: 4,
 		Players:     []lobby.PlayerSummary{{PlayerID: "host"}},
@@ -25,7 +23,6 @@ func TestInviteSeatUsage(t *testing.T) {
 		t.Errorf("competitive usage = %d, want 3 (1 joined + 2 pending)", n[0])
 	}
 
-	// Teams: usage is per team; the declined B invite frees that seat.
 	g = lobby.GameListing{
 		PlayerCount: 4,
 		TeamSize:    2,
@@ -43,8 +40,7 @@ func TestInviteSeatUsage(t *testing.T) {
 		t.Errorf("teams usage = %v, want [2 1]", n)
 	}
 
-	// Three teams: the tally is as wide as the game, and an invitation naming
-	// a team the game does not have is counted against nobody.
+	// An invitation to a team the game does not have counts for nobody.
 	g = lobby.GameListing{
 		Mode:        config.ModeTeams,
 		PlayerCount: 6,
@@ -66,8 +62,7 @@ func TestInviteSeatUsage(t *testing.T) {
 	}
 }
 
-// pickerRowStatus derives each row's live state: roster beats invitation, and
-// the invitation's Declined flag distinguishes waiting from refused.
+// The roster beats an invitation, and a declined one shows as such.
 func TestPickerRowStatus(t *testing.T) {
 	g := lobby.GameListing{
 		Players: []lobby.PlayerSummary{

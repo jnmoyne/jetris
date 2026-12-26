@@ -33,7 +33,6 @@ func TestFFTMatchesTheDFT(t *testing.T) {
 				t.Fatalf("n=%d: inverse(forward(x))[%d] = %v, want %v", n, i, got[i], x[i])
 			}
 		}
-		// The real pair: n real samples there and back through n/2+1 bins.
 		r := make([]float64, n)
 		for i := range r {
 			r[i] = rng.NormFloat64()

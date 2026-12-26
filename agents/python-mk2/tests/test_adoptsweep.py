@@ -1,5 +1,5 @@
-"""Our own piece off the stream: adopted whole or not at all, and the strays
-an adoption leaves swept with the next write."""
+"""Our own piece off the stream: adopted whole or not at all, and the strays an
+adoption leaves swept by the next write."""
 
 from helpers import make_game
 
@@ -9,14 +9,11 @@ from python_mk2.wire import WireCell
 
 
 def crew_seat_game():
-    """A crew game's seat 1 on a board of its own, its cells folded off the
-    stream by hand."""
     return make_game(idx=1, mode=MODE_COOPERATIVE, w=14, h=24)
 
 
 class Folder:
-    """Folds a piece's cells, or the given ones of them, as seat g.idx's
-    active cells at fresh sequences."""
+    """Folds cells of a piece as our active cells, at fresh sequences."""
 
     def __init__(self, g):
         self.g, self.seq = g, 0
@@ -28,44 +25,36 @@ class Folder:
 
 
 async def test_adopt_own_piece_whole_only():
-    # A committed transform of a crewmate's (a clear shifting it down) moves
-    # our piece: we adopt the anchor it put our piece at, once the stream
-    # holds all four of its cells. Never from a part of a piece: adopting a
-    # partial copy would orphan the piece, its cells left as a ghost.
-    # Whatever an adoption leaves behind is a stray, for the next write to
-    # sweep. And nothing is adopted while our own batches are in flight.
+    # Another player's transform may move our piece: adopted once the stream holds all
+    # four of its cells (part of one would leave a ghost), and never with batches of
+    # ours in flight.
     g = crew_seat_game()
     f = Folder(g)
     a = Active(pt=2, orient=0, row=5, col=4)
     f.fold(a)
     assert g.piece == a
 
-    # Three cells of another anchor: a part of a piece, not adopted, and
-    # strays, all three.
+    # Three cells of another anchor: strays, not a piece.
     b = Active(pt=2, orient=0, row=8, col=4)
     bc = b.cells()
     f.fold(b, bc[:3])
     assert g.piece == a, "adopted a piece in part"
     assert len(g.stray_own_cells()) == 3
 
-    # The fourth: the piece is whole there, and adopted; the old anchor's
-    # cells are the strays now.
+    # The fourth makes it whole; the old anchor's cells are the strays now.
     f.fold(b, bc[3:])
     assert g.piece == b, "a whole piece at a new anchor not adopted"
     strays = g.stray_own_cells()
     assert len(strays) == 4 and set(strays) == set(a.cells())
 
-    # A batch of ours in flight: the echo is the stream catching up to our
-    # projection, nothing is adopted off it.
+    # With a batch of ours in flight, an echo is only the stream catching up.
     g.inflight = 1
     f.fold(Active(pt=2, orient=0, row=11, col=4))
     assert g.piece == b, "adopted with a batch in flight"
 
 
 async def test_move_batch_sweeps_strays():
-    # A write of the piece vacates the cells it leaves (the piece's old
-    # cells AND every stray of ours on the stream) in the one batch that
-    # moves the piece.
+    # A move vacates the cells it leaves and every stray in the one batch.
     g = crew_seat_game()
     f = Folder(g)
     a = Active(pt=2, orient=0, row=5, col=4)
@@ -82,6 +71,5 @@ async def test_move_batch_sweeps_strays():
     assert new_set <= written, "the move does not write the piece's new cells"
     assert all(c in new_set or c in vacated for c in b.cells()), "the move leaves one of the piece's old cells"
     assert set(a.cells()) <= vacated, "the move leaves a stray"
-    # The cells the move leaves (what flashes if it is lost): the piece's
-    # four and the four strays.
+    # What flashes if the move is lost: the piece's four cells and the four strays.
     assert len(old) == 8

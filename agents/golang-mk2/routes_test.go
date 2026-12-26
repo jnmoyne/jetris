@@ -12,16 +12,14 @@ import (
 
 // peerPiece puts a teammate's falling piece on the board.
 func peerPiece(g *Game, seat int, p active) {
-	for _, c := range pieceCells(p.pt, p.orient, p.row, p.col) {
+	for _, c := range p.cells() {
 		g.othersAct[c] = seat
 	}
 	g.othersPiece[seat] = p
 }
 
-// A claim said again for the same placement of the same piece — a wait
-// announced, a preview refreshed — keeps its place in the right of way; a
-// claim for another landing takes a new one. And a claim that says it
-// waits on us ends our think pause.
+// A claim said again for the same placement keeps its place in the right of
+// way; one that waits on us ends our think pause.
 func TestClaimKeepsItsPlaceWhenSaidAgain(t *testing.T) {
 	g := coordTestGame()
 	c := planned(1, 4, 2, 1, 9, 0)
@@ -60,8 +58,8 @@ func TestClaimKeepsItsPlaceWhenSaidAgain(t *testing.T) {
 	}
 }
 
-// The optional fields are optional: a claim without them reads as a
-// hard-dropping piece that waits on nobody, and one with them round-trips.
+// A claim without the optional fields is a hard-dropping piece that waits on
+// nobody.
 func TestClaimOptionalFields(t *testing.T) {
 	var c claim
 	if err := json.Unmarshal([]byte(`{"v":1,"seat":1,"piece":3,"type":2,"rot":1,"col":5,"phase":"planned"}`), &c); err != nil {
@@ -82,9 +80,8 @@ func TestClaimOptionalFields(t *testing.T) {
 	}
 }
 
-// The forecast: a piece whose claim says it lands before we move is gone;
-// one that lands later, soft-drops, waits or says nothing is in the air —
-// where it is, and the rows gravity takes it through until we move.
+// A piece whose claim says it lands before we move is gone; any other is where
+// gravity will have it.
 func TestForecast(t *testing.T) {
 	g := coordTestGame()
 	now := time.Now()
@@ -118,15 +115,14 @@ func TestForecast(t *testing.T) {
 	}
 }
 
-// A placement's walk is priced by the path, and a crewmate's piece across
-// the way by the wait for it to go — nothing when its claim says it will
-// have gone by the time we move.
+// A crewmate's piece across the way costs the wait for it to go, nothing when
+// it will have gone by then.
 func TestRouteCostsPriceTheWaitNotTheDistance(t *testing.T) {
 	g := coordTestGame()
 	now := time.Now()
 	theirs := active{0 /*I*/, 1, 0, 6} // vertical I in column 8 (rows 0-3)…
 	peerPiece(g, 1, theirs)
-	wall := pieceCells(theirs.pt, theirs.orient, theirs.row, theirs.col)[0].c
+	wall := theirs.cells()[0].c
 	lockColumn(g, wall, 4) // …on a stack filling the column below it
 	p := active{1 /*O*/, 0, spawnRow, g.spawnC}
 	near, far := [2]int{0, g.spawnC - 2}, [2]int{0, 11}
@@ -160,9 +156,7 @@ func TestRouteCostsPriceTheWaitNotTheDistance(t *testing.T) {
 	}
 }
 
-// The cells a wait keeps out of are the drop shafts of the claims with the
-// right of way over ours — not of the ones made after it — and a waiting
-// spot is chosen outside them.
+// A wait keeps out of the drop shafts of the earlier claims only.
 func TestKeepOutOfEarlierShafts(t *testing.T) {
 	g := coordTestGame()
 	mine := planned(0, 2, 1, 0, 2, 20)
@@ -178,22 +172,20 @@ func TestKeepOutOfEarlierShafts(t *testing.T) {
 		t.Errorf("a later claim's shaft is kept out of: %d cell(s)", len(keep))
 	}
 
-	closed := map[pathState]bool{{2, 3, 0}: true, {2, 9, 0}: true, {2, 7, 0}: true}
-	dist := map[pathState]float64{{2, 3, 0}: 0, {2, 9, 0}: 6, {2, 7, 0}: 4}
+	s := &search{pt: 1, start: pathState{2, 3, 0},
+		closed: map[pathState]bool{{2, 3, 0}: true, {2, 9, 0}: true, {2, 7, 0}: true},
+		dist:   map[pathState]float64{{2, 3, 0}: 0, {2, 9, 0}: 6, {2, 7, 0}: 4}}
 	keepCells := map[cell]bool{{2, 10}: true, {3, 10}: true} // an O at column 9 stands in it
-	spot, ok := waitingSpot(closed, dist, pathState{2, 3, 0}, placement{orient: 0, col: 11}, nil, keepCells, 1)
-	if !ok || spot.col != 7 {
-		t.Errorf("waiting spot at col %d (moved %v), want 7: the nearest outside the shaft", spot.col, ok)
+	if spot := s.waitingSpot(placement{orient: 0, col: 11}, nil, keepCells); spot.col != 7 {
+		t.Errorf("waiting spot at col %d, want 7: the nearest outside the shaft", spot.col)
 	}
-	spot, _ = waitingSpot(closed, dist, pathState{2, 3, 0}, placement{orient: 0, col: 11}, nil, nil, 1)
-	if spot.col != 9 {
+	if spot := s.waitingSpot(placement{orient: 0, col: 11}, nil, nil); spot.col != 9 {
 		t.Errorf("with nothing to keep out of: waiting spot at col %d, want 9", spot.col)
 	}
 }
 
-// Who waits and for how long is the right of way's: a piece nobody claimed
-// gets a short patience, an earlier claim twice what it says it needs, and
-// against later claims we hold the plan — they are the ones to move.
+// Patience is short for a piece nobody claimed, twice what an earlier claim
+// says it needs, and against later claims we hold the plan.
 func TestBlockPatience(t *testing.T) {
 	g := coordTestGame()
 	now := time.Now()
@@ -218,9 +210,8 @@ func TestBlockPatience(t *testing.T) {
 	}
 }
 
-// The line the lookahead found best is one placement per upcoming piece,
-// and its evaluations add up to the lookahead's own score — with a well
-// and without.
+// The lookahead's best line is one placement per upcoming piece, and adds up to
+// its score.
 func TestPrincipalVariationMatchesLookahead(t *testing.T) {
 	rnd := rand.New(rand.NewPCG(7, 11))
 	for trial := 0; trial < 20; trial++ {
@@ -232,8 +223,7 @@ func TestPrincipalVariationMatchesLookahead(t *testing.T) {
 		}
 		upcoming := []int{rnd.IntN(7), rnd.IntN(7), rnd.IntN(7)}
 		for _, ws := range []wellSpec{noWell, {col: 13}, {col: 13, high: true}} {
-			want := lookaheadWell(g, 3, upcoming, ws)
-			line := principalVariation(g, 3, upcoming, ws)
+			want, line := lookahead(g, 3, upcoming, ws)
 			if len(line) != len(upcoming) {
 				t.Fatalf("trial %d: line of %d placement(s) for %d piece(s)", trial, len(line), len(upcoming))
 			}
@@ -271,9 +261,8 @@ func touches(pl placement, col int) bool {
 	return false
 }
 
-// Keeping the well: an I piece goes down it once four rows are banked and
-// stays out of it before — unless the stack stands high, when it takes the
-// rows there are; and no other piece is laid in or across it.
+// An I goes down the well once four rows are banked, or the stack stands high;
+// no other piece is laid in or across it.
 func TestWellPlacements(t *testing.T) {
 	on := &projection{well: 21, wellOn: true}
 	high := &projection{well: 21, wellOn: true, wellHigh: true}
@@ -297,8 +286,7 @@ func TestWellPlacements(t *testing.T) {
 			}
 		}
 	}
-	// Played plainly, the same board has its deep well capped by the first
-	// piece that fits across it — what keeping the well is there to stop.
+	// A cover over the well is priced for the cells it buries.
 	g := wellBoard(5)
 	covering := placement{dest: [4]cell{{18, 18}, {18, 19}, {18, 20}, {18, 21}}}
 	after, lines, eroded := simulateLock(g, covering.dest)
@@ -310,8 +298,8 @@ func TestWellPlacements(t *testing.T) {
 	}
 }
 
-// buriesWell reports whether the placement, once locked and its rows
-// cleared, leaves an empty cell of the column with something over it.
+// buriesWell reports whether the placement leaves an empty cell of the column
+// with something over it.
 func buriesWell(g *grid, dest [4]cell, col int) bool {
 	after, _, _ := simulateLock(g, dest)
 	covered := false
@@ -325,13 +313,8 @@ func buriesWell(g *grid, dest [4]cell, col int) bool {
 	return false
 }
 
-// A teammate's I claimed down the well completes four rows on the
-// projection for whatever is placed next — and that is their quad, not the
-// placement's: the well is kept all the same. (Every candidate read as a
-// four-row clear and was let off the well's price: a T laid across the
-// well's top, five cells buried under it, for the next hundred plans.) A
-// piece may still take the one row left banked over the quad, when that
-// leaves the well open and nothing spoiled.
+// The rows a teammate's claimed I completes down the well are its quad, not the
+// next placement's: the well is kept all the same.
 func TestWellKeptUnderATeammatesQuad(t *testing.T) {
 	for _, upcoming := range [][]int{nil, {1, 2, 3}, {5, 6, 2, 4, 1, 3}} {
 		for pt := 0; pt < 7; pt++ {
@@ -348,8 +331,8 @@ func TestWellKeptUnderATeammatesQuad(t *testing.T) {
 			if !touches(best, 21) {
 				continue
 			}
-			// The one way into the well here: a piece that takes the fifth
-			// row with it and leaves nothing banked behind, the well open.
+			// The one way into the well: a piece that takes the fifth row with
+			// it and leaves the well open.
 			after, _, _ := simulateLock(g, best.dest)
 			if buriesWell(g, best.dest, 21) || best.lines == 0 || wellReady(after, 21) != 0 || pt == 0 {
 				t.Errorf("piece %d (preview %v) under a teammate's quad: laid in the well, rot %d col %d row %d (%d line(s))", pt, upcoming, best.orient, best.col, best.dropRow, best.lines)
@@ -358,10 +341,7 @@ func TestWellKeptUnderATeammatesQuad(t *testing.T) {
 	}
 }
 
-// Whatever the board and the preview, a piece is not hung into the well
-// over an empty cell of it while there is anywhere else to put it: what the
-// lookahead makes of the cells it no longer sees (the well's column reads as
-// filled) is not worth the well.
+// No piece is hung into the well while there is anywhere else to put it.
 func TestWellNeverBuried(t *testing.T) {
 	rnd := rand.New(rand.NewPCG(7, 11))
 	for trial := 0; trial < 300; trial++ {
@@ -391,9 +371,7 @@ func TestWellNeverBuried(t *testing.T) {
 	}
 }
 
-// A garbage row whose hole comes up in the well's column, under the well's
-// floor, is buried — and not the next piece's doing: a piece is still laid
-// beside the well, and an I still goes down it for four.
+// A garbage row's hole under the well's floor does not give the well up.
 func TestWellOverABuriedHole(t *testing.T) {
 	board := func(ready int) *grid {
 		g := newGrid(24, 22)
@@ -435,10 +413,8 @@ func TestWellOverABuriedHole(t *testing.T) {
 	}
 }
 
-// The well is kept when the agent wants one, every teammate's claim names
-// the same column and nothing of the crew's sits over it — a garbage row's
-// hole under its floor is not that; a high stack is said, not a reason to
-// stop.
+// The well is kept when the agent wants one, every teammate's claim names the
+// same column and nothing sits over it.
 func TestWellFor(t *testing.T) {
 	g := coordTestGame()
 	g.a.well = "auto"
@@ -480,8 +456,7 @@ func TestWellFor(t *testing.T) {
 	if _, on, high := g.wellFor(g.toGridProjected()); !on || !high {
 		t.Errorf("twelve rows banked: on %v high %v, want the well kept and the stack called high", on, high)
 	}
-	// A cell over the well: no well to keep, and the rows under it are not
-	// there for the taking.
+	// A cell over the well: no well to keep, and no rows ready.
 	g.locked[cell{g.height() - 13, w}] = wireCell{O: true, T: 1}
 	if _, on, _ := g.wellFor(g.toGridProjected()); on {
 		t.Error("the well is on with a cell sitting over it")
@@ -490,8 +465,7 @@ func TestWellFor(t *testing.T) {
 		t.Errorf("rows ready under a cell sitting over the well: %d, want 0", got)
 	}
 	delete(g.locked, cell{g.height() - 13, w})
-	// A garbage row whose hole came up in the well's column, under a floor
-	// of ours: nothing of ours is buried, and the well is kept.
+	// A garbage row's hole under a floor of ours: the well is kept.
 	for r := g.height() - 12; r < g.height(); r++ {
 		for c := 0; c < g.w; c++ {
 			delete(g.locked, cell{r, c})
@@ -520,9 +494,8 @@ func TestWellFor(t *testing.T) {
 	}
 }
 
-// A teammate's tentative placements for its NEXT pieces are a nudge on the
-// projection — the first weighted 1, the second a half, dropped on the
-// first — never a wall; nonsense is ignored.
+// A teammate's tentative placements are a nudge, the second half the first;
+// nonsense is ignored.
 func TestStampTentative(t *testing.T) {
 	g := coordTestGame()
 	c := planned(1, 4, 2, 0, 9, 10)
@@ -565,14 +538,14 @@ func TestStampTentative(t *testing.T) {
 	}
 }
 
-// A landing that would cover more than its plan expected is not locked: it
-// is planned again, a bounded number of times.
+// A landing that would cover more than its plan expected is planned again, a
+// bounded number of times.
 func TestSpoils(t *testing.T) {
 	g := coordTestGame()
 	h := g.height()
 	fillRow(g, h-1, 5, 6) // a two-cell gap on the floor
 	bridge := active{0 /*I*/, 0, h - 3, 4}
-	for _, c := range pieceCells(bridge.pt, bridge.orient, bridge.row, bridge.col) {
+	for _, c := range bridge.cells() {
 		if c.r != h-2 {
 			t.Fatalf("test geometry: the I lies on row %d, want %d", c.r, h-2)
 		}
@@ -597,10 +570,8 @@ func TestSpoils(t *testing.T) {
 	}
 }
 
-// A collapse's batch writes every cell once: a teammate's piece shifted
-// down into cells the stack held takes them — the write beats the vacate,
-// whichever came first — and so does a piece shifted into the cells the
-// piece under it has left.
+// A teammate's piece shifted into cells the stack held takes them, in one write
+// a cell.
 func TestClearBatchWritesEachCellOnce(t *testing.T) {
 	g := coordTestGame()
 	h := g.height()
@@ -610,7 +581,7 @@ func TestClearBatchWritesEachCellOnce(t *testing.T) {
 	delete(g.locked, cell{h - 5, 0})       // …the top one short of a cell: four clear, one stays
 	theirs := active{1 /*O*/, 0, h - 8, 6} // an O a row above the stack
 	peerPiece(g, 1, theirs)
-	rows := g.completedRowsShared()
+	rows := g.completedRows()
 	if len(rows) != 4 {
 		t.Fatalf("completed rows: %v, want the bottom four", rows)
 	}
@@ -621,7 +592,7 @@ func TestClearBatchWritesEachCellOnce(t *testing.T) {
 	diff := g.diffCells(newLocked)
 	np := moved[1]
 	pl := wireCell{T: np.pt, A: true, R: np.orient, Ar: np.row, Ac: np.col, Pi: 1}
-	for _, c := range pieceCells(np.pt, np.orient, np.row, np.col) {
+	for _, c := range np.cells() {
 		cc := pl
 		diff = append(diff, cellUpd{at: c, c: &cc})
 	}
@@ -648,25 +619,17 @@ func TestClearBatchWritesEachCellOnce(t *testing.T) {
 			t.Errorf("cell %v is written %d times in the batch", at, n)
 		}
 	}
-	for _, c := range pieceCells(np.pt, np.orient, np.row, np.col) {
+	for _, c := range np.cells() {
 		for _, u := range merged {
 			if u.at == c && (u.c == nil || !u.c.A || u.c.Pi != 1) {
 				t.Errorf("cell %v: the shifted piece does not hold it: %+v", c, u.c)
 			}
 		}
 	}
-	// A vacate that comes after a write for the same cell does not undo it.
-	wc := wireCell{T: 2, A: true, Pi: 1}
-	out := mergeCells([]cellUpd{{at: cell{3, 3}, c: &wc}, {at: cell{3, 3}, guard: true}})
-	if len(out) != 1 || out[0].c == nil || !out[0].guard {
-		t.Errorf("a write, then a vacate of the same cell: %+v", out)
-	}
 }
 
-// With the preview looked at, a ready well is still taken: the rows banked
-// beside it are not worth more kept than cleared. (They were: a row full
-// but for the well counts no transitions, the empty row a clear leaves
-// counts two — and the lookahead's every ply preferred the hoard.)
+// With the preview looked at, the banked rows are not worth more kept than
+// cleared.
 func TestLookaheadTakesAReadyWell(t *testing.T) {
 	upcoming := []int{1, 2, 1, 1, 2, 3} // no I to come: this one, or none
 	for _, ready := range []int{4, 6, 10} {

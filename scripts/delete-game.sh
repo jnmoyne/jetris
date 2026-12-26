@@ -1,26 +1,12 @@
 #!/usr/bin/env bash
-# Deletes everything one Jetris game left on the server: its stream, its
-# lobby listing (and replay pin), its archive record, its replay copy and
-# its chat. For a game that got stranded — listed and joinable long after it
-# ended, or archived by a client that went away mid-way — or simply one you
-# want gone from the history.
+# Deletes everything one Jetris game left on the server: its stream, lobby
+# listing, replay pin, archive record, replay and chat. For a stranded game, or
+# one you want gone from the history.
 #
 #   scripts/delete-game.sh [--context <name>] <game-id>
 #
 # Uses the nats CLI with the currently selected context unless --context is
-# given. Every step is best-effort: what is not there is reported and skipped.
-#
-# Coverage notes (config.go):
-#   - Stream JETRIS_GAME_<id> holds the meta, the board, the events and the
-#     roster entries — one deletion covers them all.
-#   - Lobby KV JETRIS_LOBBY: games.<id> is the listing, pins.<id> the replay
-#     pin. Invitations (invites.<player>.<id>) are TTL'd and expire on their
-#     own.
-#   - JETRIS_ARCHIVE: one jetris.archive message per game, found by its
-#     game_id — the stream has no per-game subject, so it is scanned.
-#   - JETRIS_REPLAY: jetris.replay.<id>.> (the copy and its .done marker).
-#   - JETRIS_CHAT: jetris.chat.<id>.
-
+# given. What is not there is reported and skipped.
 set -euo pipefail
 
 usage() {
@@ -41,8 +27,27 @@ if [[ ! "$ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
   exit 2
 fi
 
-# (The empty-array expansion idiom keeps bash 3.2, macOS's, happy under set -u.)
+# bash 3.2 (macOS) needs this to expand an empty array under set -u.
 n() { nats ${NATS_ARGS[@]+"${NATS_ARGS[@]}"} "$@"; }
+
+# drop_key <lobby KV key>
+drop_key() {
+  if n kv get JETRIS_LOBBY "$1" >/dev/null 2>&1; then
+    n kv del JETRIS_LOBBY "$1" -f >/dev/null
+    echo "  deleted"
+  else
+    echo "  not found (ok)"
+  fi
+}
+
+# purge <stream> <subject>
+purge() {
+  if n stream purge "$1" --subject "$2" -f >/dev/null 2>&1; then
+    echo "  purged"
+  else
+    echo "  not found (ok)"
+  fi
+}
 
 echo "Deleting game $ID"
 
@@ -54,26 +59,14 @@ else
 fi
 
 echo "Lobby listing games.$ID..."
-if n kv get JETRIS_LOBBY "games.$ID" >/dev/null 2>&1; then
-  n kv del JETRIS_LOBBY "games.$ID" -f >/dev/null
-  echo "  deleted"
-else
-  echo "  not found (ok)"
-fi
+drop_key "games.$ID"
 
 echo "Replay pin pins.$ID..."
-if n kv get JETRIS_LOBBY "pins.$ID" >/dev/null 2>&1; then
-  n kv del JETRIS_LOBBY "pins.$ID" -f >/dev/null
-  echo "  deleted"
-else
-  echo "  not found (ok)"
-fi
+drop_key "pins.$ID"
 
 echo "Archive record..."
-# The archive stream keeps one record per game on a single subject, so the
-# record is found by scanning: a subscription replays exactly the stream's
-# current message count (nats sub never returns on its own otherwise), and
-# every message's header line carries its sequence, its payload the game_id.
+# All the records share a subject, so read them all, as many as there are (nats
+# sub does not stop by itself), for the sequence of the game's.
 count=$(n stream info JETRIS_ARCHIVE --json 2>/dev/null | jq -r '.state.messages // 0' || echo 0)
 seqs=""
 if [[ "$count" -gt 0 ]]; then
@@ -95,17 +88,9 @@ else
 fi
 
 echo "Replay copy jetris.replay.$ID.>..."
-if n stream purge JETRIS_REPLAY --subject "jetris.replay.$ID.>" -f >/dev/null 2>&1; then
-  echo "  purged"
-else
-  echo "  not found (ok)"
-fi
+purge JETRIS_REPLAY "jetris.replay.$ID.>"
 
 echo "Chat jetris.chat.$ID..."
-if n stream purge JETRIS_CHAT --subject "jetris.chat.$ID" -f >/dev/null 2>&1; then
-  echo "  purged"
-else
-  echo "  not found (ok)"
-fi
+purge JETRIS_CHAT "jetris.chat.$ID"
 
 echo "Done."

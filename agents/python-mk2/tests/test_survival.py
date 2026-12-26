@@ -1,8 +1,8 @@
-"""The rising floor: its pace, the rows a raise brings and where their holes
-go, pinned against the game's own values."""
+"""The rising floor: its pace, its rows and their holes, pinned against the game's
+own values."""
 
-from python_mk2.survival import (MIN_SURVIVAL_HOLES, normalize_survival, survival_holes, survival_interval,
-                                 survival_interval_ns, survival_raise_rows)
+from python_mk2.rules import MIN_SURVIVAL_HOLES, normalize_survival
+from python_mk2.survival import survival_holes, survival_interval, survival_interval_ns, survival_raise_rows
 
 
 def test_survival_curve_parity():
@@ -24,8 +24,7 @@ def test_survival_curve_parity():
 
 
 def test_survival_rows_parity():
-    # Easy and below one, Hard four, Normal the seeded draw: the twenty
-    # raises of seed 42.
+    # Easy and below one, Hard four, Normal the seeded draw: seed 42's twenty raises.
     want = [4, 4, 3, 4, 4, 3, 4, 1, 1, 2, 2, 1, 1, 3, 1, 1, 3, 2, 2, 4]
     for i, n in enumerate(want):
         assert survival_raise_rows("normal", 42, i + 1) == n, i + 1
@@ -36,8 +35,7 @@ def test_survival_rows_parity():
 
 
 def test_survival_holes_parity():
-    # The seeded well (rows 0-3 share a column, the next four another) and
-    # the random draw, from the same seed and ordinals.
+    # The seeded well (rows 0-3 share a column, the next four another) and the random draw.
     well = []
     for h in survival_holes(10, 1, 0, 12, False, 42):
         assert len(h) == 1

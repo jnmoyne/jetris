@@ -1,23 +1,12 @@
-"""The planner's board.
+"""The planner's board of settled cells.
 
-Grid is a settled-cells board used only for planning: one cell state per
-square, no falling piece. 0 = empty, 1 = solid stack, 2 = adversarial garbage
-(filled for every feature; a row of nothing but garbage can never complete, a
-garbage row whose holes the stack has filled clears like any other), 3 =
-another player's falling piece (filled for every feature, and a row it
-crosses never completes), 4 = a teammate's claimed landing: where their piece
-is going to settle, by their claim on the blackboard or by its straight drop
-(coord.build_projection): stack for every feature, a row it fills completing
-like any other, since it will be stack by the time our piece lands (or we
-wait until it is).
+A cell is 0 empty, 1 stack, 2 garbage, 3 another player's falling piece or 4 a
+teammate's claimed landing. All but 0 are filled for every feature; a full row
+clears when it holds some stack (1 or 4) and no falling piece.
 
-The cells are kept as bit masks, a row at a time (bit c set for column c):
-every filled cell, and the kinds a clear cares about. Python's integers have
-no width, so a board may be as wide as the game makes it.
-
-Packed is the same board as three whole-board integers, a row every w+1 bits
-(one spare bit a row, always clear): what the planner's search runs on, where
-a feature is a handful of integer operations instead of a loop over rows.
+Grid keeps a bit mask a row (bit c for column c). Geometry packs the same board
+into whole-board integers, a row every w+1 bits (the spare bit always clear),
+which is what the planner's search runs on.
 """
 
 from .pieces import PIECES, piece_cells
@@ -31,8 +20,8 @@ class Grid:
     def __init__(self, h, w):
         self.h, self.w = h, w
         self.rows = [0] * h      # every filled cell
-        self.stack = [0] * h     # kinds 1 and 4: what lets a full row clear
-        self.foreign = [0] * h   # kind 3: what keeps a full row from clearing
+        self.stack = [0] * h     # kinds 1 and 4
+        self.foreign = [0] * h   # kind 3
         self.claimed = [0] * h   # kind 4
         self.full = (1 << w) - 1
 
@@ -66,6 +55,12 @@ class Grid:
             self.stack[r] |= bit
             self.claimed[r] |= bit
 
+    def fill(self, cells, v):
+        """Set the cells that are on the board."""
+        for r, c in cells:
+            if 0 <= r < self.h and 0 <= c < self.w:
+                self.set(r, c, v)
+
     def filled(self, r, c):
         return self.rows[r] >> c & 1 == 1
 
@@ -77,7 +72,6 @@ class Grid:
         return g
 
     def can_place(self, cells):
-        """Whether the four cells are all in bounds and empty."""
         h, w, rows = self.h, self.w, self.rows
         for r, c in cells:
             if r < 0 or r >= h or c < 0 or c >= w or rows[r] >> c & 1:
@@ -85,23 +79,22 @@ class Grid:
         return True
 
     def drop_row(self, pt, orient, row, col):
-        """The lowest row the piece can occupy in column col at orientation
-        orient, starting the search from row."""
+        """The lowest row the piece falls to from row, at the given orientation and
+        column."""
         while self.can_place(piece_cells(pt, orient, row + 1, col)):
             row += 1
         return row
 
     def completed_rows(self):
-        """The indices of full rows that can actually clear: every column
-        filled, at least one of them by the stack (a solid garbage row is
-        permanent), and no foreign falling piece in the row."""
+        """The full rows that clear: some stack in them (a solid garbage row is
+        permanent) and no foreign falling piece."""
         full = self.full
         return [r for r in range(self.h)
                 if self.rows[r] == full and self.stack[r] and not self.foreign[r]]
 
     def clear_rows(self, rows):
-        """A new grid with the given rows removed and everything above each
-        cleared row shifted down to fill the gap (standard gravity collapse)."""
+        """A new grid with the given rows removed and the ones above shifted
+        down."""
         removed = set(rows)
         keep = [r for r in range(self.h) if r not in removed]
         pad = [0] * (self.h - len(keep))
@@ -113,11 +106,11 @@ class Grid:
         out.claimed = pad + [self.claimed[r] for r in keep]
         return out
 
-    # ---- Dellacherie's features, a row at a time ---------------------------
+    # Dellacherie's features.
 
     def row_transitions(self):
-        """Over every row, the changes between filled and empty going across
-        it, the walls counting as filled."""
+        """The changes between filled and empty along every row, the walls
+        filled."""
         wall = 1 << self.w
         n = 0
         for m in self.rows:
@@ -125,8 +118,8 @@ class Grid:
         return n
 
     def col_transitions(self):
-        """Down every column, the changes between filled and empty, the space
-        above the board counting as empty and the floor as filled."""
+        """The changes between filled and empty down every column, the top empty
+        and the floor filled."""
         rows = self.rows
         n = rows[0].bit_count()
         for r in range(1, self.h):
@@ -141,11 +134,16 @@ class Grid:
             covered |= m
         return n
 
+    def holes_added(self, cells):
+        """How many more holes the board has once the cells are filled."""
+        g = self.clone()
+        g.fill(cells, 1)
+        return g.holes() - self.holes()
+
     def wells(self):
-        """Dellacherie's cumulative well depth: 1+2+…+d for a well of depth d.
-        Every well cell (empty, walled on both sides) adds the empty cells
-        from it down to the first filled one. One pass up the board: the run
-        of empty cells below each column is kept as the pass climbs."""
+        """The cumulative well depth, 1+2+…+d for a well of depth d: every well
+        cell (empty, walled on both sides) adds the empty cells from it down to
+        the first filled one."""
         w, full = self.w, self.full
         last = 1 << (w - 1)
         run = [0] * w
@@ -163,12 +161,9 @@ class Grid:
         return n
 
 
-# ---- the packed board --------------------------------------------------------
-
-
 class Geometry:
-    """Everything about an h×w board the packed search needs, computed once:
-    the masks, and every piece's shape as a mask with its extents."""
+    """What the packed search needs of an h×w board, computed once: the masks,
+    and every piece's shapes."""
 
     _cache = {}
 
@@ -180,15 +175,11 @@ class Geometry:
         self.pads = self.ones << w                                # the spare bit of every row
         self.last = self.ones << (w - 1)                          # the last column of every row
         self.cells = self.full * self.ones                        # every cell of the board
-        self.floor = self.full << (h * s)                         # the row below the board, filled
+        self.floor = self.full << (h * s)                         # the row below the board
         self.low = [(1 << (r * s)) - 1 for r in range(h + 2)]     # every row above r
         self.row_mask = [self.full << (r * s) for r in range(h)]
         self.col_mask = [self.ones << c for c in range(w)]
-        self.smears = []
-        k = 1
-        while k < h:
-            self.smears.append(k * s)
-            k *= 2
+        self.smears = [s << i for i in range((h - 1).bit_length())]  # doubling shifts, h rows in all
         # shapes[pt][orient] = (mask at anchor (0,0), min col, max col,
         # max row offset, sum of row offsets, ((col off, top off, bottom off), …),
         # the four (row off, col off), the distinct row offsets ascending)
@@ -223,7 +214,7 @@ class Geometry:
         return g
 
     def pack(self, grid):
-        """A Grid as (filled, stack, foreign) whole-board integers."""
+        """A Grid as (filled, stack, foreign) integers."""
         s = self.stride
         b = st = f = 0
         for r in range(self.h):
@@ -233,31 +224,9 @@ class Geometry:
             f |= grid.foreign[r] << sh
         return b, st, f
 
-    def features(self, a):
-        """Dellacherie's four board features of the packed board a: row
-        transitions, column transitions, holes, wells (Grid's, each in a few
-        whole-board operations)."""
-        s = self.stride
-        left = (a << 1) | self.ones                      # the left neighbour filled, the wall counting
-        rt = (left ^ (a | self.pads)).bit_count()
-        ct = ((a << s) ^ (a | self.floor)).bit_count()
-        empty = self.cells ^ a
-        cov = a
-        for k in self.smears:
-            cov |= cov << k
-        holes = ((cov << s) & empty).bit_count()
-        cur = left & ((a >> 1) | self.last) & empty      # the well cells
-        wells = cur.bit_count()
-        below = empty
-        while cur:
-            below >>= s
-            cur &= below
-            wells += cur.bit_count()
-        return rt, ct, holes, wells
-
     def clear(self, a, rows):
-        """a with the given rows (ascending) removed and the rows above each
-        shifted down."""
+        """The packed board a with the given rows (ascending) removed and the ones
+        above shifted down."""
         s, low = self.stride, self.low
         for r in rows:
             a = (a & ~low[r + 1]) | ((a & low[r]) << s)

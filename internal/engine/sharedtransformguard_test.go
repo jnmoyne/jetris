@@ -8,63 +8,28 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"jetris/internal/config"
 	"jetris/internal/game"
 	natspkg "jetris/internal/nats"
-	"jetris/internal/testutil"
 )
 
-// A shared board's transform against a lock its snapshot did not see: a
-// teammate's piece that spawned AND locked between the snapshot and the
-// batch. No snapshot piece guards it; the stack's own expectations do
-// (transform.go) — the batch meets the footing the lock rewrote, or a cell
-// of its landing, is rejected whole, and is projected again with the piece
-// in it.
+// A shared board's transform against a teammate's piece that spawned and locked since its
+// snapshot: the batch meets the footing the lock rewrote, or a cell of its landing, is rejected
+// whole, and is projected again with the piece in it.
 
-// startOneTeamEngine brings up a 2v2 teams game with only p0's engine
-// running: seat 1, the teammate, is played by hand, straight to the stream.
+// startOneTeamEngine starts a 2v2 teams game with only p0's engine: the tests play seat 1 by hand.
 func startOneTeamEngine(t *testing.T, gameID string) (jetstream.JetStream, *Engine) {
 	t.Helper()
-	url, _ := testutil.StartServer(t)
-	nc, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
-		t.Fatal(err)
-	}
-	meta := config.GameMeta{
-		GameID: gameID, Mode: config.ModeTeams, PlayerCount: 4, TeamSize: 2,
-		Seed: 42, Status: config.GameStatusInProgress,
-		CreatorID: "p0", CreatedAt: time.Now(), StartedAt: time.Now(),
-	}
-	data, _ := json.Marshal(meta)
-	if err := natspkg.PublishMeta(ctx, js, gameID, data, 0); err != nil {
-		t.Fatal(err)
-	}
-	e := New(js, gameID, "p0", "", config.ModeTeams, ModePlayer, 0, 0, 0)
-	if err := e.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(e.Stop)
+	js := newGame(t, gameID, config.GameMeta{Mode: config.ModeTeams, PlayerCount: 4, TeamSize: 2, Seed: 42})
+	e := start(t, New(js, gameID, "p0", "", config.ModeTeams, ModePlayer, 0, 0, 0))
 	waitUntil(t, 5*time.Second, func() bool { return e.Playfield().ActivePieceForPlayer(0) != nil }, "p0's first piece")
 	return js, e
 }
 
-// teammateSpawnAndLock plays seat 1 by hand, as a faithful peer does: the
-// spawn (an O's active cells in the headroom, near the right wall), then the
-// lock as one CAS batch — the landing's cells on the stack whose top is row
-// rest, the spawn's cells vacated, and the footing written again as it is,
-// every message expecting the sequence the stream holds.
+// teammateSpawnAndLock plays seat 1 as an engine would: an O spawns in the headroom, then locks on
+// the stack whose top is row rest in one CAS batch, its footing rewritten as it is.
 func teammateSpawnAndLock(t *testing.T, js jetstream.JetStream, gameID string, subject func(r, c int) string, width, rest int) {
 	t.Helper()
 	ctx := context.Background()
@@ -116,8 +81,7 @@ func teammateSpawnAndLock(t *testing.T, js jetstream.JetStream, gameID string, s
 	}
 }
 
-// fillBottomButLanding fills the bottom row except where p0's piece lands,
-// so p0's hard drop completes it.
+// fillBottomButLanding fills the bottom row but for p0's landing, so its hard drop completes it.
 func fillBottomButLanding(t *testing.T, e *Engine, publishRow func(row int, cells []game.Cell)) {
 	t.Helper()
 	pf := e.Playfield()
@@ -147,9 +111,8 @@ func fillBottomButLanding(t *testing.T, e *Engine, publishRow func(row int, cell
 	}, "the bottom row to apply")
 }
 
-// bottomRowsOnStream reads the board's bottom rows off the STREAM, with a
-// drawing of them: 1 a settled cell of seat 1's, # any other settled cell, a
-// an active one.
+// bottomRowsOnStream reads the bottom rows off the stream, and draws them: 1 a settled cell of
+// seat 1's, # another settled cell, a an active one.
 func bottomRowsOnStream(t *testing.T, js jetstream.JetStream, gameID string, subject func(r, c int) string, width, height, rows int) (string, map[game.CellPos]game.Cell) {
 	t.Helper()
 	var subjects []string
@@ -188,8 +151,8 @@ func bottomRowsOnStream(t *testing.T, js jetstream.JetStream, gameID string, sub
 	return b.String(), cells
 }
 
-// assertTeammatePieceStands: seat 1's locked piece is on the stream whole,
-// every cell of it over the floor, a settled cell, or another of its own.
+// assertTeammatePieceStands checks that seat 1's locked piece is on the stream whole, every cell
+// over the floor or a settled one.
 func assertTeammatePieceStands(t *testing.T, js jetstream.JetStream, gameID string, subject func(r, c int) string, e *Engine) {
 	t.Helper()
 	pf := e.Playfield()
@@ -215,13 +178,8 @@ func assertTeammatePieceStands(t *testing.T, js jetstream.JetStream, gameID stri
 	}
 }
 
-// TestTeamCollapseOlderThanALock: a team board's collapse projected off a
-// snapshot a teammate's piece was not in yet, committed after that piece
-// locked on the row being cleared. The gate says nothing — a lock is no
-// transform — and no snapshot piece guards it: the collapse took the row
-// and left the piece a row over the floor. The collapse's write of the
-// lock's footing carries the snapshot's sequence, meets the one the lock
-// gave it, and the collapse is projected again with the piece in it.
+// A collapse projected before the piece locked on the row being cleared would leave it in the air:
+// the lock's footing turns it away.
 func TestTeamCollapseOlderThanALock(t *testing.T) {
 	const gameID = "team-collapse-older-than-lock"
 	js, e := startOneTeamEngine(t, gameID)
@@ -246,8 +204,7 @@ func TestTeamCollapseOlderThanALock(t *testing.T) {
 	assertTeammatePieceStands(t, js, gameID, subject, e)
 }
 
-// TestCoopCollapseOlderThanALock: the same on a crew's board, whose collapse
-// has always carried every cell's expectation (publishCoopTransform).
+// The same on a crew's board (publishCoopTransform).
 func TestCoopCollapseOlderThanALock(t *testing.T) {
 	const gameID = "coop-collapse-older-than-lock"
 	js, es := startCrewGame(t, gameID, 2, 1, 4)
@@ -265,18 +222,15 @@ func TestCoopCollapseOlderThanALock(t *testing.T) {
 	assertTeammatePieceStands(t, js, gameID, subject, e)
 }
 
-// TestTeamRaiseOlderThanALock: the same race lost by a garbage raise — the
-// risen stack written through the bottom rows of a piece the raise's
-// snapshot did not hold. The raise writes the landing's cells (the stack
-// comes up into them), meets the lock's sequences there, and is projected
-// again: the piece rises with the stack, whole.
+// A raise from before the lock would write the stack through the piece: it meets the lock's
+// sequences in the landing, and the piece rises whole.
 func TestTeamRaiseOlderThanALock(t *testing.T) {
 	const gameID = "team-raise-older-than-lock"
 	js, e := startOneTeamEngine(t, gameID)
 	subject := func(r, c int) string { return config.TeamCellSubject(gameID, 0, r, c) }
 	pf := e.Playfield()
 	bottom := pf.Height - 1
-	// A low stack under where the teammate's piece lands, clear of p0's.
+	// A low stack under the teammate's landing, clear of p0's.
 	cells := make([]game.Cell, pf.Width)
 	for c := pf.Width - 5; c < pf.Width; c++ {
 		cells[c] = game.Cell{Occupied: true, PieceType: game.PieceL, PlayerIdx: 0}
@@ -304,28 +258,23 @@ func TestTeamRaiseOlderThanALock(t *testing.T) {
 	assertTeammatePieceStands(t, js, gameID, subject, e)
 }
 
-// TestGatedItemsExpectations pins what a transform's batch asserts: nothing
-// but the gate on a board of the player's own; on a shared one every cell's
-// snapshot sequence — but an interior cell's message, which carries the
-// expectation of a teammate's piece the transform leaves untouched.
+// On a private board only the gate; on a shared one every cell's snapshot sequence, but for an
+// interior cell that carries the expectation of a piece left alone.
 func TestGatedItemsExpectations(t *testing.T) {
 	snap := game.NewPlayfieldWithHeight(10, config.TotalRows)
 	bottom := snap.Height - 1
 	settled := game.Cell{Occupied: true, PieceType: game.PieceL}
-	snap.Apply(bottom, 0, settled, 11)   // interior: (bottom-1, 0) is settled over it
-	snap.Apply(bottom-1, 0, settled, 12) // a surface cell: a lock's footing, if one landed here
+	snap.Apply(bottom, 0, settled, 11)   // interior: settled over it
+	snap.Apply(bottom-1, 0, settled, 12) // surface: may be a lock's footing
 	snap.Apply(bottom, 5, game.Cell{Active: true, PieceType: game.PieceO, AnchorRow: bottom - 1, AnchorCol: 5, PlayerIdx: 1}, 13)
 	diff := map[game.CellPos]game.Cell{
 		{Row: bottom, Col: 0}:     {},
 		{Row: bottom - 1, Col: 0}: {},
-		{Row: bottom - 2, Col: 0}: settled, // empty in the snapshot: a landing, if a piece locked here
+		{Row: bottom - 2, Col: 0}: settled, // empty in the snapshot: may be a lock's landing
 	}
 	expect := func(e *Engine) map[game.CellPos]natspkg.CellUpdate {
 		t.Helper()
-		items, err := e.buildGatedItems(snap, diff, TxnRegister{}, 7)
-		if err != nil {
-			t.Fatal(err)
-		}
+		items := e.buildGatedItems(snap, diff, TxnRegister{}, 7)
 		if !items[0].isTxn || items[0].u.ExpectLastSeq != 7 {
 			t.Fatalf("the batch does not open with the gate at 7: %+v", items[0])
 		}
@@ -355,9 +304,8 @@ func TestGatedItemsExpectations(t *testing.T) {
 	}
 }
 
-// TestSplitGatedItemsKeepsTheGuardsThatMatter: an oversized shared-board
-// batch gives up interior expectations first, the stack's after, the
-// teammates' guards never — and what spills to the tail carries none.
+// An oversized batch gives up the interior expectations first, then the stack's, never the
+// teammates' guards; the tail carries none.
 func TestSplitGatedItemsKeepsTheGuardsThatMatter(t *testing.T) {
 	items := []gatedUpdate{{isTxn: true}}
 	add := func(n, rank int) {
@@ -389,7 +337,7 @@ func TestSplitGatedItemsKeepsTheGuardsThatMatter(t *testing.T) {
 		}
 	}
 
-	// A board of the player's own: the gate, and plain cells either side.
+	// A private board: the gate, and plain cells either side.
 	items = []gatedUpdate{{isTxn: true}}
 	for i := 0; i < 1500; i++ {
 		items = append(items, gatedUpdate{u: natspkg.CellUpdate{Expect: natspkg.ExpectNone}})

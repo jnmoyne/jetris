@@ -1,4 +1,4 @@
-"""The JetStream plumbing against a live server (JETRIS_NATS_URL)."""
+"""The JetStream plumbing, on a live server."""
 
 import asyncio
 import secrets
@@ -69,8 +69,8 @@ async def test_atomic_batch_is_all_or_nothing(nc):
             return seq, False
 
         seq, conflict = await batch([0, 0, 0, 0])
-        assert not conflict and seq == 4  # four consecutive sequences ending at the commit's
-        # One stale expectation rejects the whole batch: nothing is stored.
+        assert not conflict and seq == 4  # consecutive sequences, ending at the commit's
+        # One stale expectation rejects the whole batch.
         seq, conflict = await batch([1, 2, 3, 99])
         assert conflict
         info = await js.stream_info(stream)
@@ -99,7 +99,7 @@ async def test_multi_get_reads_a_600_cell_board(nc):
         assert len(got) == 200
         assert {m.subject for m in got} == {s for i, s in enumerate(subjects) if i % 3 == 0}
         assert all(m.seq > 0 and m.data == b'{"o":true,"t":2}' for m in got)
-        # Nothing written under the subjects asked for: an empty answer, not an error.
+        # Nothing under the subjects asked for: an empty answer, not an error.
         assert await jsx.get_last_msgs_for(nc, js, stream, [f"{base}.playfield.cell.99.{c}" for c in range(5)]) == []
     finally:
         await js.delete_stream(stream)
@@ -110,7 +110,7 @@ async def test_kv_ttl_put_expires_and_the_watch_sees_it(nc):
     bucket = "JETRIS_BLACKBOARD_TEST_" + secrets.token_hex(4)
     kv = await jsx.ensure_kv(js, bucket, api.StorageType.MEMORY, 30.0)
     try:
-        # Idempotent: a second ensure binds to the same bucket.
+        # Idempotent.
         await jsx.ensure_kv(js, bucket, api.StorageType.MEMORY, 30.0)
         w = await jsx.KvWatch.start(kv, "g1.crew.*")
         seen = []
@@ -122,7 +122,7 @@ async def test_kv_ttl_put_expires_and_the_watch_sees_it(nc):
         task = asyncio.ensure_future(follow())
         r1 = await jsx.kv_put_ttl(nc, bucket, "g1.crew.0", b'{"v":1}', 1)
         r2 = await jsx.kv_put_ttl(nc, bucket, "g1.crew.1", b'{"v":1}', 30)
-        await jsx.kv_put_ttl(nc, bucket, "g2.crew.0", b'{"v":1}', 30)  # another board's key: not ours to see
+        await jsx.kv_put_ttl(nc, bucket, "g2.crew.0", b'{"v":1}', 30)  # another board's key
         assert r2 == r1 + 1
         for _ in range(60):
             if any(e is not None and e[0] == "g1.crew.0" and e[3] != jsx.KV_PUT for e in seen):
@@ -130,7 +130,7 @@ async def test_kv_ttl_put_expires_and_the_watch_sees_it(nc):
             await asyncio.sleep(0.1)
         await w.stop()
         await task
-        assert seen[0] is None  # the initial values (none) are in
+        assert seen[0] is None  # the (empty) initial values are in
         puts = [e for e in seen if e is not None and e[3] == jsx.KV_PUT]
         assert [(e[0], e[2]) for e in puts] == [("g1.crew.0", r1), ("g1.crew.1", r2)]
         gone = [e for e in seen if e is not None and e[3] != jsx.KV_PUT]

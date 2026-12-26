@@ -13,59 +13,43 @@ import (
 	"jetris/internal/config"
 )
 
-// ExpectMode selects which CAS expectation (if any) a batch message carries.
-// A message can carry at most ONE expectation: about its own subject or about
-// another subject (a "carrier" guard for state the batch doesn't rewrite).
+// ExpectMode is what a batch message expects of the stream (CAS). A message
+// can carry only one expectation.
 type ExpectMode int
 
 const (
-	// ExpectOwnSubject asserts ExpectLastSeq against the message's own subject
-	// (Nats-Expected-Last-Subject-Sequence). The zero value, so existing
-	// callers that fill only Subject/Payload/ExpectLastSeq keep per-cell CAS.
+	// ExpectOwnSubject expects ExpectLastSeq to be the last sequence of the
+	// message's own subject.
 	ExpectOwnSubject ExpectMode = iota
-	// ExpectNone carries no expectation — an authoritative overwrite inside a
-	// batch whose consistency is guarded by another (gated) message.
+	// ExpectNone overwrites, guarded by another message of the batch if at all.
 	ExpectNone
-	// ExpectForSubject asserts ExpectLastSeq against ExpectSubject instead of
-	// the message's own subject. The server rejects the whole batch if that
-	// subject's last sequence moved — used to guard other players' piece cells
-	// without rewriting them. Note the server rejects an expectation about a
-	// subject the SAME batch already wrote earlier, so carriers must precede
-	// any write to their asserted subject.
+	// ExpectForSubject expects ExpectLastSeq to be the last sequence of
+	// ExpectSubject, guarding a cell without rewriting it. It must come
+	// before any write to that subject in the batch, or the server rejects
+	// the batch.
 	ExpectForSubject
 )
 
-// CellUpdate represents a single cell's new state and the CAS expectation. The
-// caller supplies the fully-built cell subject — this package is subject-agnostic
-// and knows nothing about game modes or players.
+// CellUpdate is one message of a batch.
 type CellUpdate struct {
 	Subject       string
 	Payload       []byte
 	ExpectLastSeq uint64
 	Expect        ExpectMode
-	ExpectSubject string // required when Expect == ExpectForSubject
+	ExpectSubject string // for ExpectForSubject
 }
 
-// Sentinel errors for batch publish outcomes, matched with errors.Is.
+// Outcomes of a batch, for errors.Is. In each of them nothing was stored.
 var (
-	// ErrCASFailure indicates a CAS sequence expectation was not met (the whole
-	// atomic batch was rejected; nothing was stored).
+	// ErrCASFailure: an expectation was not met.
 	ErrCASFailure = errors.New("CAS sequence expectation not met")
-	// ErrBatchTransient indicates the server temporarily refused the batch
-	// (incomplete/abandoned batch state or too many inflight batches); the
-	// operation can be recomputed and retried.
+	// ErrBatchTransient: the server refused the batch for now; recompute and
+	// retry.
 	ErrBatchTransient = errors.New("transient batch publish failure")
-	// ErrBatchTooLarge indicates the batch exceeded the server's atomic batch
-	// size limit — a programming error, batches must be pre-chunked.
+	// ErrBatchTooLarge: a bug, the caller must split its batches.
 	ErrBatchTooLarge = errors.New("atomic batch exceeds server limit")
 )
 
-// batchNoAckFirst disables the extra first-message ack round trip. Per-message
-// acks carry no error information (all expectation checks happen at commit), so
-// AckFirst only costs a full RTT per batch. Commit waits on the context.
-var batchNoAckFirst = jetstreamext.BatchFlowControl{AckFirst: false}
-
-// batchMsgOpts maps a CellUpdate's expectation mode to batch message options.
 func batchMsgOpts(u CellUpdate) []jetstreamext.BatchMsgOpt {
 	switch u.Expect {
 	case ExpectNone:
@@ -77,21 +61,12 @@ func batchMsgOpts(u CellUpdate) []jetstreamext.BatchMsgOpt {
 	}
 }
 
-// PublishMoveAtomically publishes a set of cell updates as an atomic batch,
-// each message carrying the CAS expectation selected by its ExpectMode
-// (per-subject CAS by default). Consumers never observe a torn intermediate
-// state — either every cell is committed or none is: every expectation is
-// checked at commit time and a single failure rejects the whole batch, which
-// surfaces here as ErrCASFailure.
+// PublishMoveAtomically publishes the updates as one atomic batch: they are
+// all stored, or none is. A batch must stay within the server's limit, 1000
+// messages by default.
 //
-// Callers must keep a batch within the server's atomic-batch limit (default
-// max_batch_size is 1000 messages); the engine chunks larger writes.
-//
-// On success it returns the commit ack's stream sequence — the sequence assigned
-// to the LAST message in the batch. The batch's messages get consecutive stream
-// sequences, so the caller can infer every cell's assigned sequence from this and
-// the batch order (message i of N → commitSeq-(N-1-i)) and advance its own
-// per-subject sequence tracking without waiting for the consumer echo.
+// It returns the sequence of the last message. The batch's sequences are
+// consecutive: message i of N has the returned one less N-1-i.
 func PublishMoveAtomically(
 	ctx context.Context,
 	js jetstream.JetStream,
@@ -101,91 +76,44 @@ func PublishMoveAtomically(
 		return 0, nil
 	}
 
-	batch, err := jetstreamext.NewBatchPublisher(js, batchNoAckFirst)
+	// AckFirst would cost a round trip for nothing: expectations are only
+	// checked at commit.
+	batch, err := jetstreamext.NewBatchPublisher(js, jetstreamext.BatchFlowControl{AckFirst: false})
 	if err != nil {
 		return 0, err
 	}
-
-	// Add all cells except the last as batch messages
-	for i := 0; i < len(updates)-1; i++ {
-		u := updates[i]
-		msg := &natsclient.Msg{
-			Subject: u.Subject,
-			Data:    u.Payload,
-			Header:  natsclient.Header{},
-		}
-		if err := batch.AddMsg(msg, batchMsgOpts(u)...); err != nil {
+	msg := func(u CellUpdate) *natsclient.Msg {
+		return &natsclient.Msg{Subject: u.Subject, Data: u.Payload, Header: natsclient.Header{}}
+	}
+	last := len(updates) - 1
+	for _, u := range updates[:last] {
+		if err := batch.AddMsg(msg(u), batchMsgOpts(u)...); err != nil {
 			_ = batch.Discard()
 			return 0, classifyPublishErr(err)
 		}
 	}
-
-	// Commit with the last update
-	last := updates[len(updates)-1]
-	commitMsg := &natsclient.Msg{
-		Subject: last.Subject,
-		Data:    last.Payload,
-		Header:  natsclient.Header{},
-	}
-	ack, err := batch.CommitMsg(ctx, commitMsg, batchMsgOpts(last)...)
+	ack, err := batch.CommitMsg(ctx, msg(updates[last]), batchMsgOpts(updates[last])...)
 	if err != nil {
 		return 0, classifyPublishErr(err)
 	}
-
 	return ack.Sequence, nil
 }
 
-// PublishCellsAtomicallyNoCAS publishes a set of cell updates as an atomic
-// batch without CAS expectations. Used for authoritative state changes (lock,
-// hard-drop landing, and the NoCAS tail of an oversized gated transform) where
-// the publisher's view is the new ground truth and partial writes must not be
-// visible to consumers.
-//
-// Like PublishMoveAtomically it is subject to the server's atomic-batch limit
-// (default 1000 messages) and returns the commit ack's stream sequence (the
-// last message's sequence) so the caller can advance its own per-subject
-// sequence tracking from the inferred consecutive sequences.
+// PublishCellsAtomicallyNoCAS is PublishMoveAtomically without expectations,
+// whatever the updates say: for writes that are the new truth, such as a lock.
 func PublishCellsAtomicallyNoCAS(
 	ctx context.Context,
 	js jetstream.JetStream,
 	updates []CellUpdate,
 ) (uint64, error) {
-	if len(updates) == 0 {
-		return 0, nil
+	plain := make([]CellUpdate, len(updates))
+	for i, u := range updates {
+		plain[i] = CellUpdate{Subject: u.Subject, Payload: u.Payload, Expect: ExpectNone}
 	}
-
-	batch, err := jetstreamext.NewBatchPublisher(js, batchNoAckFirst)
-	if err != nil {
-		return 0, err
-	}
-
-	for i := 0; i < len(updates)-1; i++ {
-		u := updates[i]
-		msg := &natsclient.Msg{
-			Subject: u.Subject,
-			Data:    u.Payload,
-			Header:  natsclient.Header{},
-		}
-		if err := batch.AddMsg(msg); err != nil {
-			_ = batch.Discard()
-			return 0, classifyPublishErr(err)
-		}
-	}
-
-	last := updates[len(updates)-1]
-	commitMsg := &natsclient.Msg{
-		Subject: last.Subject,
-		Data:    last.Payload,
-		Header:  natsclient.Header{},
-	}
-	ack, err := batch.CommitMsg(ctx, commitMsg)
-	if err != nil {
-		return 0, classifyPublishErr(err)
-	}
-	return ack.Sequence, nil
+	return PublishMoveAtomically(ctx, js, plain)
 }
 
-// PublishMeta publishes a game metadata update with a CAS expectation.
+// PublishMeta publishes the game's meta if its last one is at expectLastSeq.
 func PublishMeta(
 	ctx context.Context,
 	js jetstream.JetStream,
@@ -195,24 +123,11 @@ func PublishMeta(
 ) error {
 	_, err := js.Publish(ctx, config.MetaSubject(gameID), payload,
 		jetstream.WithExpectLastSequencePerSubject(expectLastSeq))
-	if err != nil {
-		return classifyPublishErr(err)
-	}
-	return nil
+	return classifyPublishErr(err)
 }
 
-// classifyPublishErr maps JetStream publish errors onto the package's sentinel
-// errors so callers can branch with errors.Is:
-//
-//   - 10071 (wrong last sequence for subject) and 10164 (the batch/in-process
-//     variant of the same check) → ErrCASFailure: an expectation lost the race,
-//     the batch was atomically rejected, recompute from converged state.
-//   - 10176 (batch incomplete/abandoned), 10210/10211 (too many inflight
-//     batches) → ErrBatchTransient: server-side pressure, retry.
-//   - 10199 (batch too large) → ErrBatchTooLarge: a bug — batches are chunked
-//     client-side and must never exceed the server limit.
-//
-// Anything else is returned unchanged.
+// classifyPublishErr maps publish errors onto the package's own; any other is
+// returned unchanged.
 func classifyPublishErr(err error) error {
 	if err == nil {
 		return nil
@@ -220,9 +135,9 @@ func classifyPublishErr(err error) error {
 	var apiErr *jetstream.APIError
 	if errors.As(err, &apiErr) {
 		switch apiErr.ErrorCode {
-		case 10071, 10164:
+		case 10071, 10164: // wrong last sequence; the same, within a batch
 			return ErrCASFailure
-		case 10176, 10210, 10211:
+		case 10176, 10210, 10211: // batch incomplete; too many batches in flight
 			return fmt.Errorf("%w: %s", ErrBatchTransient, apiErr.Description)
 		case 10199:
 			return fmt.Errorf("%w: %s", ErrBatchTooLarge, apiErr.Description)

@@ -1,21 +1,16 @@
 package gamepad
 
-// digitizer turns a backend's readings into button edges: the digital
-// buttons by their bits, the left stick's four directions and the two
-// triggers by thresholds with hysteresis — a stick pushed past stickOn is
-// down until it comes back inside stickOff, so a hand resting near the
-// threshold does not stutter presses. One per pad; the backend feeds it
-// every reading and pushes what comes out.
+// digitizer turns one pad's readings into button edges. The stick and the
+// triggers have hysteresis, so that a hand resting near a threshold does not
+// stutter presses.
 type digitizer struct {
 	down [buttonCount]bool
 }
 
+// The thresholds, as fractions of full travel: down past On, up inside Off.
 const (
-	// stickOn/stickOff are the left stick's thresholds, as a fraction of
-	// full travel: on past stickOn, off again inside stickOff.
-	stickOn  = 0.5
-	stickOff = 0.35
-	// triggerOn/triggerOff are the analog triggers'.
+	stickOn    = 0.5
+	stickOff   = 0.35
 	triggerOn  = 0.5
 	triggerOff = 0.3
 )
@@ -24,14 +19,11 @@ const (
 func (d *digitizer) update(r Raw) []Event {
 	var evs []Event
 	set := func(b Button, on bool) {
-		if d.down[b] == on {
-			return
+		if d.down[b] != on {
+			d.down[b] = on
+			evs = append(evs, Event{Button: b, Pressed: on})
 		}
-		d.down[b] = on
-		evs = append(evs, Event{Button: b, Pressed: on})
 	}
-	// analog is a threshold with hysteresis: v past on turns the button on,
-	// v back inside off turns it off, in between it keeps its state.
 	analog := func(b Button, v, on, off float32) {
 		switch {
 		case v >= on:
@@ -42,20 +34,11 @@ func (d *digitizer) update(r Raw) []Event {
 	}
 	for b := DPadUp; b <= RStick; b++ {
 		on := r.Buttons&b.Bit() != 0
-		switch b {
-		case LT:
-			// A digital trigger is its bit; an analog one its travel.
-			if on {
-				set(b, true)
-			} else {
-				analog(b, r.LT, triggerOn, triggerOff)
-			}
-		case RT:
-			if on {
-				set(b, true)
-			} else {
-				analog(b, r.RT, triggerOn, triggerOff)
-			}
+		switch {
+		case b == LT && !on:
+			analog(b, r.LT, triggerOn, triggerOff)
+		case b == RT && !on:
+			analog(b, r.RT, triggerOn, triggerOff)
 		default:
 			set(b, on)
 		}
@@ -67,16 +50,14 @@ func (d *digitizer) update(r Raw) []Event {
 	return evs
 }
 
-// releaseAll is the edges that let go of every button held — what a pad
-// coming unplugged owes the UI, so no machine is left running on a release
-// that will never come.
+// releaseAll lets go of every button held, for a pad unplugged.
 func (d *digitizer) releaseAll() []Event {
 	var evs []Event
-	for b := Button(0); b < buttonCount; b++ {
-		if d.down[b] {
-			d.down[b] = false
-			evs = append(evs, Event{Button: b, Pressed: false})
+	for b, down := range d.down {
+		if down {
+			evs = append(evs, Event{Button: Button(b)})
 		}
 	}
+	d.down = [buttonCount]bool{}
 	return evs
 }

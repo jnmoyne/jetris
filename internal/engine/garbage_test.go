@@ -12,48 +12,25 @@ import (
 	"jetris/internal/config"
 	"jetris/internal/game"
 	natspkg "jetris/internal/nats"
-	"jetris/internal/testutil"
 )
 
-// setupCompetitiveGame starts n competitive engines ("p1".."pn", playerIdx
-// 0..n-1) in one in-progress game, each consuming every other player's board.
-// Seed 5 makes everyone's first piece a horizontal I (cols 3-6).
+// setupCompetitiveGame starts n competitive engines ("p1".."pn") in one running game, each
+// following every other board. Seed 5: everyone's first piece is a horizontal I at
+// columns 3-6.
 func setupCompetitiveGame(t *testing.T, gameID string, n int) (jetstream.JetStream, []*Engine) {
 	t.Helper()
 	return setupCompetitiveGameWith(t, gameID, n, nil, nil)
 }
 
-// setupCompetitiveGameWith is setupCompetitiveGame with two hooks: metaTweak
-// adjusts the game's meta before it is published (a garbage_holes rule),
-// engineTweak adjusts each engine before it starts (a pinned hole draw).
+// setupCompetitiveGameWith also takes a tweak of the meta, and one of each engine before it
+// starts.
 func setupCompetitiveGameWith(t *testing.T, gameID string, n int, metaTweak func(*config.GameMeta), engineTweak func(i int, e *Engine)) (jetstream.JetStream, []*Engine) {
 	t.Helper()
-	url, _ := testutil.StartServer(t)
-	nc, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
-		t.Fatal(err)
-	}
-	meta := config.GameMeta{
-		GameID: gameID, Mode: config.ModeCompetitive, PlayerCount: n,
-		Seed: 5, Status: config.GameStatusInProgress,
-		CreatorID: "p1", CreatedAt: time.Now(), StartedAt: time.Now(),
-	}
+	meta := config.GameMeta{Mode: config.ModeCompetitive, PlayerCount: n, Seed: 5}
 	if metaTweak != nil {
 		metaTweak(&meta)
 	}
-	data, _ := json.Marshal(meta)
-	if err := natspkg.PublishMeta(ctx, js, gameID, data, 0); err != nil {
-		t.Fatal(err)
-	}
+	js := newGame(t, gameID, meta)
 
 	ids := make([]string, n)
 	for i := range ids {
@@ -66,12 +43,8 @@ func setupCompetitiveGameWith(t *testing.T, gameID string, n int, metaTweak func
 		if engineTweak != nil {
 			engineTweak(i, e)
 		}
-		if err := e.Start(); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(e.Stop)
-		// Attach consumers for the remaining opponents (the lobby's roster
-		// consumer would discover them in a real game).
+		start(t, e)
+		// The other opponents, which the roster consumer finds in a real game.
 		for j, opp := range ids {
 			if j != i && opp != firstOpp {
 				e.startOpponentConsumer(e.ctx, opp)
@@ -90,8 +63,7 @@ func setupCompetitiveGameWith(t *testing.T, gameID string, n int, metaTweak func
 	return js, engines
 }
 
-// prefillBottomForI fills a player's bottom row except the I's drop columns
-// 3-6, so their first hard drop completes exactly one line.
+// prefillBottomForI fills the bottom row but for the first I's columns.
 func prefillBottomForI(t *testing.T, js jetstream.JetStream, gameID, playerID string, bottom int) {
 	t.Helper()
 	for c := 0; c < config.StandardWidth; c++ {
@@ -103,9 +75,8 @@ func prefillBottomForI(t *testing.T, js jetstream.JetStream, gameID, playerID st
 	}
 }
 
-// scoredClear reports whether e has scored a clear of at least lines rows —
-// the Guideline's points for it (a hard drop alone scores too, two points a
-// cell, so a bare Score() > 0 does not mean a line went).
+// scoredClear reports whether e has scored a clear of lines rows: a hard drop alone scores
+// too.
 func scoredClear(e *Engine, lines int) bool {
 	return e.Score() >= game.Clear{Lines: lines}.Points(1)
 }
@@ -142,9 +113,7 @@ func fetchTxnRegister(t *testing.T, js jetstream.JetStream, gameID, subject stri
 	return txn
 }
 
-// TestCompetitiveRaiseLedgerFlow drives the full attack path end-to-end: A's
-// line clear CAS-adds B's garbage register, B applies the deficit as a gated
-// cascade transform, and the garbage lands exactly once.
+// An attack, end to end: the clear adds to b's register, b applies it once.
 func TestCompetitiveRaiseLedgerFlow(t *testing.T) {
 	gameID := "garbage-ledger-flow"
 	js, engines := setupCompetitiveGame(t, gameID, 2)
@@ -159,12 +128,11 @@ func TestCompetitiveRaiseLedgerFlow(t *testing.T) {
 	a.HardDrop()
 	waitUntil(t, 3*time.Second, func() bool { return scoredClear(a, 1) }, "a's clear to score")
 
-	// B receives exactly one garbage row.
 	waitUntil(t, 3*time.Second, func() bool {
 		return b.Playfield().AdversarialRowCount() == 1
 	}, "b's board to gain one garbage row")
 
-	// Give a double-application time to surface, then re-assert.
+	// Time for a second application to show.
 	time.Sleep(500 * time.Millisecond)
 	if got := b.Playfield().AdversarialRowCount(); got != 1 {
 		t.Fatalf("b has %d adversarial rows, want exactly 1", got)
@@ -173,7 +141,6 @@ func TestCompetitiveRaiseLedgerFlow(t *testing.T) {
 		t.Fatalf("attacker's own board has %d adversarial rows, want 0", got)
 	}
 
-	// Registers converge: owed == applied == 1, attributed to a (playerIdx 0).
 	reg, _ := fetchGarbageRegister(t, js, gameID, config.CompetitiveGarbageSubject(gameID, "p2"))
 	if reg.Total != 1 || reg.By != 0 {
 		t.Fatalf("b's garbage register = %+v, want total 1 by 0", reg)
@@ -182,23 +149,19 @@ func TestCompetitiveRaiseLedgerFlow(t *testing.T) {
 	if txn.Applied != 1 || txn.Op != "shrink" {
 		t.Fatalf("b's txn register = %+v, want applied 1 op shrink", txn)
 	}
-	// B keeps its falling piece (garbage rose beneath it, no conflict).
 	if b.Playfield().ActivePieceForPlayer(1) == nil {
 		t.Fatal("b lost its active piece during the raise")
 	}
 }
 
-// TestMultiLineClearSendsAllGarbage: one drop that completes TWO rows must
-// clear both rows from the attacker's board and owe the victim two garbage
-// rows — the attack strength is the full clear count, not one row per lock.
+// A double owes the victim two rows, not one per lock.
 func TestMultiLineClearSendsAllGarbage(t *testing.T) {
 	gameID := "garbage-multiline"
 	js, engines := setupCompetitiveGame(t, gameID, 2)
 	a, b := engines[0], engines[1]
 	bottom := config.TotalRows - 1
 
-	// Fill the bottom TWO rows except column 5 — the column the seed-5 I
-	// occupies after one clockwise rotation (spawn col 3 + vertical offset 2).
+	// Column 5 is where the I stands after one clockwise turn.
 	for _, r := range []int{bottom - 1, bottom} {
 		for c := 0; c < config.StandardWidth; c++ {
 			if c == 5 {
@@ -220,11 +183,9 @@ func TestMultiLineClearSendsAllGarbage(t *testing.T) {
 	}, "a's I to rotate vertical")
 
 	a.HardDrop()
-	// Competitive score = lines cleared, so a double is worth exactly 2.
 	waitUntil(t, 3*time.Second, func() bool { return scoredClear(a, 2) }, "a's double clear to score")
 
-	// Both rows are gone from a's board: the pre-fill vanished and only the
-	// I's two leftover cells (column 5) shifted down into the bottom rows.
+	// Only the I's two other cells are left.
 	pf := a.Playfield()
 	for _, r := range []int{bottom - 1, bottom} {
 		for c := 0; c < config.StandardWidth; c++ {
@@ -239,7 +200,6 @@ func TestMultiLineClearSendsAllGarbage(t *testing.T) {
 		}
 	}
 
-	// The victim owes and applies BOTH rows, exactly once.
 	waitUntil(t, 5*time.Second, func() bool {
 		return b.Playfield().AdversarialRowCount() == 2
 	}, "b's board to gain both garbage rows")
@@ -257,10 +217,7 @@ func TestMultiLineClearSendsAllGarbage(t *testing.T) {
 	}
 }
 
-// TestCompetitiveSimultaneousAttacksSum is the high-RTT double-clear scenario:
-// two players clear at nearly the same instant, and every victim's register
-// must converge to the SUM of the attacks — the CAS-add serializes the bumps,
-// so no attack is lost (the old event-based path collapsed them into one).
+// Two attacks at once add up in every victim's register.
 func TestCompetitiveSimultaneousAttacksSum(t *testing.T) {
 	gameID := "garbage-simultaneous"
 	js, engines := setupCompetitiveGame(t, gameID, 3)
@@ -274,12 +231,10 @@ func TestCompetitiveSimultaneousAttacksSum(t *testing.T) {
 			b.Playfield().Rows[bottom].Cells[0].Occupied
 	}, "pre-fills to apply")
 
-	// Both clear as close to simultaneously as the harness allows.
 	a.HardDrop()
 	b.HardDrop()
 	waitUntil(t, 5*time.Second, func() bool { return scoredClear(a, 1) && scoredClear(b, 1) }, "both clears to score")
 
-	// The bystander owes 2 — one from each attacker — and applies both.
 	waitUntil(t, 5*time.Second, func() bool {
 		reg, _ := fetchGarbageRegister(t, js, gameID, config.CompetitiveGarbageSubject(gameID, "p3"))
 		return reg.Total == 2
@@ -288,7 +243,6 @@ func TestCompetitiveSimultaneousAttacksSum(t *testing.T) {
 		return c.Playfield().AdversarialRowCount() == 2
 	}, "c's board to gain both garbage rows")
 
-	// The attackers hit each other exactly once each.
 	waitUntil(t, 5*time.Second, func() bool {
 		return a.Playfield().AdversarialRowCount() == 1 &&
 			b.Playfield().AdversarialRowCount() == 1
@@ -304,17 +258,15 @@ func TestCompetitiveSimultaneousAttacksSum(t *testing.T) {
 	}
 }
 
-// TestShrinkCascadeTopsOutSqueezedPlayer: a raise big enough to drive the
-// stack over the victim's hovering piece must push the piece off the top and
-// eliminate the victim — the piece is never merged into the garbage.
+// A raise that squeezes the falling piece off the top eliminates the victim; the piece never
+// merges into the garbage.
 func TestShrinkCascadeTopsOutSqueezedPlayer(t *testing.T) {
 	gameID := "garbage-topout"
 	js, engines := setupCompetitiveGame(t, gameID, 2)
 	victim := engines[1]
 	height := config.TotalRows
 
-	// Fill victim rows 4..bottom except column 0 (never completable, and the
-	// I at cols 3-6 can never rest anywhere inside it).
+	// Rows that cannot complete, nor take the I.
 	for r := 4; r < height; r++ {
 		for col := 1; col < config.StandardWidth; col++ {
 			publishCompetitiveCell(t, js, gameID, "p2", r, col,
@@ -325,9 +277,7 @@ func TestShrinkCascadeTopsOutSqueezedPlayer(t *testing.T) {
 		return victim.Playfield().Rows[4].Cells[1].Occupied
 	}, "victim wall to apply")
 
-	// Owe 4 rows directly (as if an opponent cleared 4 lines at once): the stack
-	// rises to the very top, the hovering I has nowhere to go, and the victim
-	// is squeezed out.
+	// The stack rises to the top.
 	payload, _ := json.Marshal(GarbageRegister{Total: 4, By: 0})
 	if _, err := js.Publish(context.Background(), config.CompetitiveGarbageSubject(gameID, "p2"), payload); err != nil {
 		t.Fatal(err)
@@ -352,46 +302,18 @@ func TestShrinkCascadeTopsOutSqueezedPlayer(t *testing.T) {
 	}
 }
 
-// TestLateJoinAppliesOwedGarbage: rows owed BEFORE an engine starts are
-// reconciled from the snapshot — the durable-register fix for attacks lost at
-// high RTT or across reconnects.
+// Rows owed before the engine started are applied from the snapshot.
 func TestLateJoinAppliesOwedGarbage(t *testing.T) {
 	gameID := "garbage-latejoin"
-	url, _ := testutil.StartServer(t)
-	nc, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx := context.Background()
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
-		t.Fatal(err)
-	}
-	meta := config.GameMeta{
-		GameID: gameID, Mode: config.ModeCompetitive, PlayerCount: 2,
-		Seed: 5, Status: config.GameStatusInProgress,
-		CreatorID: "p1", CreatedAt: time.Now(), StartedAt: time.Now(),
-	}
-	data, _ := json.Marshal(meta)
-	if err := natspkg.PublishMeta(ctx, js, gameID, data, 0); err != nil {
-		t.Fatal(err)
-	}
+	js := newGame(t, gameID, config.GameMeta{Mode: config.ModeCompetitive, PlayerCount: 2, Seed: 5})
 
-	// The attack lands while p1 is "offline".
 	payload, _ := json.Marshal(GarbageRegister{Total: 2, By: 1})
 	if _, err := js.Publish(ctx, config.CompetitiveGarbageSubject(gameID, "p1"), payload); err != nil {
 		t.Fatal(err)
 	}
 
-	e := New(js, gameID, "p1", "", config.ModeCompetitive, ModePlayer, 0, 0, 0)
-	if err := e.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer e.Stop()
+	e := start(t, New(js, gameID, "p1", "", config.ModeCompetitive, ModePlayer, 0, 0, 0))
 
 	waitUntil(t, 5*time.Second, func() bool {
 		return e.Playfield().AdversarialRowCount() == 2
@@ -402,20 +324,13 @@ func TestLateJoinAppliesOwedGarbage(t *testing.T) {
 	}
 }
 
-// TestSpectatorNeverAppliesGarbage: garbage application is structural to the
-// victim's own runInput goroutine, which spectators never run — a spectator
-// (or an eliminated player) must not write cells anywhere, even when a
-// register in its namespace is bumped (the old event path had this hole).
+// Only the victim's own runInput applies garbage: a spectator writes nothing, even with a
+// register in its namespace.
 func TestSpectatorNeverAppliesGarbage(t *testing.T) {
 	gameID := "garbage-spectator"
-	js, engines := setupCompetitiveGame(t, gameID, 2)
-	_ = engines
+	js, _ := setupCompetitiveGame(t, gameID, 2)
 
-	spec := New(js, gameID, "watcher", "p1", config.ModeCompetitive, ModeSpectator, 0, 0, 0)
-	if err := spec.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer spec.Stop()
+	start(t, New(js, gameID, "watcher", "p1", config.ModeCompetitive, ModeSpectator, 0, 0, 0))
 
 	payload, _ := json.Marshal(GarbageRegister{Total: 3, By: 0})
 	if _, err := js.Publish(context.Background(), config.CompetitiveGarbageSubject(gameID, "watcher"), payload); err != nil {
@@ -423,7 +338,6 @@ func TestSpectatorNeverAppliesGarbage(t *testing.T) {
 	}
 	time.Sleep(500 * time.Millisecond)
 
-	// Nothing may have been written to the spectator's phantom board.
 	subjects := []string{
 		config.CompetitiveTxnSubject(gameID, "watcher"),
 		config.CompetitiveCellSubject(gameID, "watcher", config.TotalRows-1, 0),
@@ -437,14 +351,11 @@ func TestSpectatorNeverAppliesGarbage(t *testing.T) {
 	}
 }
 
-// TestGarbageHolesClearLikeAnyLine: in a garbage_holes game a raise lands
-// rows punched with the game's hole count, and a garbage row whose holes the
-// victim fills clears like any other line — it scores, collapses off the
-// board, and owes the attacker a row of its own.
+// A garbage row whose holes the victim fills clears like any other: it scores, and attacks
+// back.
 func TestGarbageHolesClearLikeAnyLine(t *testing.T) {
 	gameID := "garbage-holes"
-	// Pin the victim's hole draw to the I's columns (seed 5: a horizontal I
-	// at cols 3-6), so its hard drop falls straight into the holes.
+	// The holes under the first I.
 	js, engines := setupCompetitiveGameWith(t, gameID, 2,
 		func(m *config.GameMeta) { m.GarbageHoles = 4 },
 		func(i int, e *Engine) {
@@ -463,7 +374,6 @@ func TestGarbageHolesClearLikeAnyLine(t *testing.T) {
 		t.Fatalf("engines read garbage holes %d/%d random %v from the meta, want 4/4 false", attacker.GarbageHoles(), victim.GarbageHoles(), victim.RandomGarbageHoles())
 	}
 
-	// Owe the victim one row (as if the attacker had cleared a line).
 	payload, _ := json.Marshal(GarbageRegister{Total: 1, By: 0})
 	if _, err := js.Publish(context.Background(), config.CompetitiveGarbageSubject(gameID, "p2"), payload); err != nil {
 		t.Fatal(err)
@@ -487,8 +397,6 @@ func TestGarbageHolesClearLikeAnyLine(t *testing.T) {
 		t.Fatal("victim lost its falling piece during the raise")
 	}
 
-	// The I drops straight into the four holes: the garbage row completes,
-	// scores one line, collapses, and sends one row back to the attacker.
 	victim.HardDrop()
 	waitUntil(t, 5*time.Second, func() bool { return scoredClear(victim, 1) }, "victim's clear of the garbage row to score")
 	waitUntil(t, 5*time.Second, func() bool {
@@ -506,7 +414,7 @@ func TestGarbageHolesClearLikeAnyLine(t *testing.T) {
 	if reg.Total != 1 || reg.By != 1 {
 		t.Fatalf("attacker's garbage register = %+v, want total 1 by 1", reg)
 	}
-	// The attacker's row came from the live draw: 4 holes, 6 garbage cells.
+	// The attacker's row has the live draw's four holes.
 	holes, garbage := 0, 0
 	for _, c := range attacker.Playfield().Rows[bottom].Cells {
 		switch {
@@ -521,9 +429,7 @@ func TestGarbageHolesClearLikeAnyLine(t *testing.T) {
 	}
 }
 
-// TestGuidelineGarbageSingleSendsNothing: in a guideline_garbage game a
-// single line clear owes the opponent no garbage at all (the Guideline
-// table: 0/1/2/4 rows for 1/2/3/4 lines) — the register is never bumped.
+// The Guideline table sends 0/1/2/4 rows for 1/2/3/4 lines.
 func TestGuidelineGarbageSingleSendsNothing(t *testing.T) {
 	gameID := "guideline-single"
 	js, engines := setupCompetitiveGameWith(t, gameID, 2,
@@ -535,8 +441,7 @@ func TestGuidelineGarbageSingleSendsNothing(t *testing.T) {
 	}
 
 	prefillBottomForI(t, js, gameID, "p1", bottom)
-	// A spare cell above the row: the single must not empty the board, or
-	// it is a perfect clear and sends ten (TestGuidelineGarbagePerfectClearSendsTen).
+	// A spare cell above, or it is a perfect clear.
 	publishCompetitiveCell(t, js, gameID, "p1", bottom-1, 0,
 		game.Cell{Occupied: true, PieceType: game.PieceL, PlayerIdx: 0})
 	waitUntil(t, 3*time.Second, func() bool {
@@ -546,7 +451,7 @@ func TestGuidelineGarbageSingleSendsNothing(t *testing.T) {
 	a.HardDrop()
 	waitUntil(t, 3*time.Second, func() bool { return scoredClear(a, 1) }, "a's single to score")
 
-	// Give a wrongly sent attack time to land, then assert nothing did.
+	// Time for a wrong attack to land.
 	time.Sleep(700 * time.Millisecond)
 	if got := b.Playfield().AdversarialRowCount(); got != 0 {
 		t.Fatalf("b has %d adversarial rows after a single, want 0", got)
@@ -557,10 +462,7 @@ func TestGuidelineGarbageSingleSendsNothing(t *testing.T) {
 	}
 }
 
-// TestGuidelineGarbagePerfectClearSendsTen: the same single, but the row was
-// all there was on the board — a perfect clear, which the Guideline table
-// rewards with ten rows on top of the clear's own (none for a single), and
-// scores 800 on top of the single's 100.
+// A perfect clear sends ten rows, and scores 800 on top of the single.
 func TestGuidelineGarbagePerfectClearSendsTen(t *testing.T) {
 	gameID := "guideline-perfect"
 	js, engines := setupCompetitiveGameWith(t, gameID, 2,
@@ -593,8 +495,6 @@ func TestGuidelineGarbagePerfectClearSendsTen(t *testing.T) {
 	}
 }
 
-// TestGuidelineGarbageDoubleSendsOne: under the same rule a double owes
-// exactly one row (two lines cleared, one row sent).
 func TestGuidelineGarbageDoubleSendsOne(t *testing.T) {
 	gameID := "guideline-double"
 	js, engines := setupCompetitiveGameWith(t, gameID, 2,
@@ -602,8 +502,7 @@ func TestGuidelineGarbageDoubleSendsOne(t *testing.T) {
 	a, b := engines[0], engines[1]
 	bottom := config.TotalRows - 1
 
-	// Bottom two rows full except column 5 — the seed-5 I's column once
-	// rotated vertical (as in TestMultiLineClearSendsAllGarbage).
+	// Column 5 is the I's, once turned.
 	for _, r := range []int{bottom - 1, bottom} {
 		for c := 0; c < config.StandardWidth; c++ {
 			if c == 5 {
@@ -636,4 +535,42 @@ func TestGuidelineGarbageDoubleSendsOne(t *testing.T) {
 	if reg.Total != 1 || reg.By != 0 {
 		t.Fatalf("b's garbage register = %+v, want total 1 by 0", reg)
 	}
+}
+
+// deadConnJS answers board snapshots with a closed connection while dead is set.
+type deadConnJS struct {
+	jetstream.JetStream
+	dead *nats.Conn
+}
+
+func (d *deadConnJS) Conn() *nats.Conn {
+	if d.dead != nil {
+		return d.dead
+	}
+	return d.JetStream.Conn()
+}
+
+// An opponent's board whose snapshot could not be had is followed from the start of
+// the stream, not left blank for the game.
+func TestOpponentBoardFollowedWithoutItsSnapshot(t *testing.T) {
+	ctx := t.Context()
+	gameID := "no-snapshot-game"
+	js := newGame(t, gameID, config.GameMeta{Mode: config.ModeCompetitive, PlayerCount: 2, Seed: 5})
+	cell := game.Cell{Occupied: true, PieceType: game.PieceT, PlayerIdx: 1}
+	data, _ := cell.Marshal()
+	if _, err := js.Publish(ctx, config.CompetitiveCellSubject(gameID, "rival", 20, 3), data); err != nil {
+		t.Fatal(err)
+	}
+	dead, err := nats.Connect(js.Conn().ConnectedUrl())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead.Close()
+
+	d := &deadConnJS{JetStream: js, dead: dead}
+	e := New(d, gameID, "me", "", config.ModeCompetitive, ModePlayer, 0, 0, 0)
+	e.startOpponentConsumer(ctx, "rival")
+	waitUntil(t, 5*time.Second, func() bool {
+		return e.OpponentSnapshots()["rival"].Rows[20].Cells[3] == cell
+	}, "the rival's cell on their board")
 }

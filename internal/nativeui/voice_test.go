@@ -13,10 +13,7 @@ import (
 	"jetris/internal/voice"
 )
 
-// The lobby's session comes and goes with the lobby screen: started muted
-// when the lobby is up, listed in the lobby room, stopped on the archive
-// screen, started afresh — muted again — on the way back; and a screen with
-// no lobby starts nothing.
+// The lobby's session stops on a screen with no room and starts afresh after it.
 func TestLobbyVoiceFollowsTheScreen(t *testing.T) {
 	a := newTestApp()
 	dev := &voice.FakeDevice{}
@@ -42,16 +39,16 @@ func TestLobbyVoiceFollowsTheScreen(t *testing.T) {
 	if !dev.Capturing() {
 		t.Fatal("unmuting in the lobby did not open the microphone")
 	}
-	// Someone in the lobby room is heard, and the screen lays out with the
-	// mark — players beside the panel, then put away (the strip).
+	// A speaker's mark lays out in the players' column, and in the strip with
+	// that put away.
 	a.lobbyPlayersShown = true
 	s.Receive(config.VoiceSubject(config.LobbyVoiceRoom, "bob"), voicePacket(0, voice.FlagStart), time.Now())
 	renderOnce(t, a)
 	a.lobbyPlayersShown = false
 	renderOnce(t, a)
 
-	// A replay leaves the room; the way back rejoins it — muted, since the
-	// unmute above was the session's, not the mic button's (micOn).
+	// It comes back muted: the unmute above was the session's, not the mic
+	// button's (micOn).
 	a.mu.Lock()
 	a.screen = screenArchive
 	a.mu.Unlock()
@@ -68,12 +65,8 @@ func TestLobbyVoiceFollowsTheScreen(t *testing.T) {
 	t.Cleanup(a.stopVoice)
 }
 
-// The microphone follows the player from room to room: opened by the mic
-// button in the lobby, it is open on the game screen joined next and in the
-// lobby come back to; muted in the game, it is muted in the lobby after. One
-// session at a time: the lobby's is stopped before the game's opens, so a
-// room is never heard from the other. A fresh connection to a lobby starts
-// muted (initLobby resets micOn).
+// The microphone stays as the player left it from room to room, and only one
+// room's session is up at a time.
 func TestMicFollowsThePlayerBetweenRooms(t *testing.T) {
 	g := newLobbyRig(t, image.Pt(1280, 820), deviceDesktop)
 	a := g.a
@@ -93,10 +86,7 @@ func TestMicFollowsThePlayerBetweenRooms(t *testing.T) {
 	}
 	t.Cleanup(a.stopVoice)
 
-	// A game joined: the game's own session, the microphone open on it, the
-	// lobby's session stopped and its device closed before the game's opened
-	// its own (the same fake here, so the game's open is the one that
-	// counts).
+	// Joining a game. The device is the same fake: open, it is the game's.
 	eng := engine.New(nil, "mic-rooms", "tester", "bob", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
 	a.mu.Lock()
 	a.eng, a.screen = eng, screenGame
@@ -116,7 +106,7 @@ func TestMicFollowsThePlayerBetweenRooms(t *testing.T) {
 		t.Fatal("a lobby packet showed up as a speaker on the game screen")
 	}
 
-	// Muted in the game, then back to the lobby: its new session muted.
+	// Muted in the game, muted back in the lobby.
 	a.toggleMic()
 	if !gameSess.Muted() || dev.Capturing() {
 		t.Fatal("the game's mic button did not mute")
@@ -128,7 +118,7 @@ func TestMicFollowsThePlayerBetweenRooms(t *testing.T) {
 		t.Fatal("the lobby came back with a microphone the game had muted")
 	}
 
-	// Opened in the lobby again, a spectated game has it open too.
+	// Opened there, open in a spectated game.
 	a.toggleMic()
 	if a.getVoice().Muted() {
 		t.Fatal("the lobby's second unmute failed")
@@ -144,8 +134,7 @@ func TestMicFollowsThePlayerBetweenRooms(t *testing.T) {
 	a.returnToLobby()
 }
 
-// holdDevice is a fake whose Open can be held — the speakers taking their
-// time — and which counts the devices open at once.
+// holdDevice is a fake whose Open can be held, and which counts the devices open.
 type holdDevice struct {
 	voice.FakeDevice
 	live   *atomic.Int32
@@ -174,11 +163,8 @@ func (d *holdDevice) Close() {
 	d.FakeDevice.Close()
 }
 
-// Back to Lobby pressed while a game's speakers are still opening: the
-// lobby's session takes the slot, and the game's, once open, is stopped
-// rather than written over it — which would have left the lobby's playing
-// the lobby room with nobody to stop it, and the lobby heard twice from
-// the next visit on.
+// Back to Lobby while a game's speakers are opening: the lobby's session takes the
+// slot, and the game's is stopped rather than installed over it.
 func TestVoiceStartOutrunByBack(t *testing.T) {
 	g := newLobbyRig(t, image.Pt(1280, 820), deviceDesktop)
 	a := g.a
@@ -194,7 +180,6 @@ func TestVoiceStartOutrunByBack(t *testing.T) {
 	}
 	a.stopVoice() // the rig's first frame started one on the default fake
 
-	// Joining: the game's speakers held open.
 	eng := engine.New(nil, "outrun", "tester", "bob", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -205,7 +190,6 @@ func TestVoiceStartOutrunByBack(t *testing.T) {
 	}()
 	<-opened
 
-	// Back to the lobby meanwhile: its own session comes up.
 	a.returnToLobby()
 	g.frame()
 	waitFor(t, "the lobby session to start", func() bool { return a.getVoice() != nil })

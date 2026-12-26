@@ -2,12 +2,6 @@
 
 package main
 
-import (
-	"context"
+import "jetris/internal/nativeui"
 
-	"jetris/internal/nativeui"
-)
-
-// watchSignals: a wasm module gets no POSIX signals; closing the tab is the
-// only way out and needs no cleanup on our side.
-func watchSignals(ctx context.Context, a *nativeui.App) {}
+func watchSignals(*nativeui.App) {}

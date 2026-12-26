@@ -43,7 +43,7 @@ shared board, `golang-mk2` agents on one team **coordinate through a blackboard*
   earlier claim says it needs, out of that claim's drop shaft, then plans again among
   the placements it can walk to right now. A piece is no longer locked where it
   happens to stand because its plan was out of reach.
-- **Claims for the pieces to come** (`planner.go` `principalVariation`). Each claim
+- **Claims for the pieces to come** (`planner.go` `lookahead`). Each claim
   carries the lookahead's line for the next two pieces of the writer's own NEXT well
   (`next`); teammates take them as a nudge — never a wall — and a seat's fresh piece is
   expected where its last claim said it would go, before it has claimed it.

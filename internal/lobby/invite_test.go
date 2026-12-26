@@ -4,117 +4,81 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	"jetris/internal/config"
 )
 
-// waitInvites polls until the player's pending-invite count reaches want,
-// returning the invitations (oldest first).
-func waitInvites(t *testing.T, lb *Lobby, want int) []Invitation {
+func sendInvite(t *testing.T, from, to *Lobby, gameID string, team int) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		invs := lb.MyInvites()
-		if len(invs) == want {
-			return invs
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("MyInvites() = %d invitations, want %d: %+v", len(invs), want, invs)
-		}
-		time.Sleep(20 * time.Millisecond)
+	if err := from.Invite(context.Background(), to.PlayerID(), gameID, team); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// waitSent polls the INVITER's view of the invitations to one game until pred
-// is satisfied.
-func waitSent(t *testing.T, lb *Lobby, gameID string, desc string, pred func([]Invitation) bool) []Invitation {
+// waitInvites polls until the player holds n pending invitations.
+func waitInvites(t *testing.T, lb *Lobby, n int) []Invitation {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		invs := lb.SentInvites(gameID)
-		if pred(invs) {
-			return invs
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("SentInvites(%s): waiting for %s, have %+v", gameID, desc, invs)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	var invs []Invitation
+	waitFor(t, "the pending invitations", func() bool {
+		invs = lb.MyInvites()
+		return len(invs) == n
+	})
+	return invs
 }
 
-// The invitation lifecycle: invite-only games reject the uninvited (humans
-// AND agents), admit the creator, deliver invitations through the KV watcher,
-// admit invitees (an invited agent bypasses the agent-seat policy), and
-// consume the invitation on join.
+// waitSent polls the inviter's view of the invitations to a game.
+func waitSent(t *testing.T, lb *Lobby, gameID, what string, pred func([]Invitation) bool) []Invitation {
+	t.Helper()
+	var invs []Invitation
+	waitFor(t, what, func() bool {
+		invs = lb.SentInvites(gameID)
+		return pred(invs)
+	})
+	return invs
+}
+
+// An invite-only game rejects the uninvited, admits the creator and the
+// invited — an agent even against the agent policy — and joining consumes the
+// invitation.
 func TestInviteFlow(t *testing.T) {
 	lbs := setupLobbies(t, 3)
 	a, b, c := lbs[0], lbs[1], lbs[2]
 	c.SetAgent(true)
 	ctx := context.Background()
 
-	// Invite-only game with agents disallowed by policy (maxAgents 0): the
-	// invitation itself must be what admits the invited agent.
-	gameID, err := a.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 3, Rules: config.GameRules{Ghost: true}, InviteOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
+	gameID := createGame(t, a, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 3, InviteOnly: true})
 
-	// Uninvited: both humans and agents bounce.
-	if _, err := b.JoinGame(ctx, gameID, 0); !errors.Is(err, ErrNotInvited) {
-		t.Fatalf("uninvited human join: err = %v, want ErrNotInvited", err)
+	for _, lb := range []*Lobby{b, c} {
+		if _, err := lb.JoinGame(ctx, gameID, 0); !errors.Is(err, ErrNotInvited) {
+			t.Fatalf("uninvited %s joining: err = %v, want ErrNotInvited", lb.name, err)
+		}
 	}
-	if _, err := c.JoinGame(ctx, gameID, 0); !errors.Is(err, ErrNotInvited) {
-		t.Fatalf("uninvited agent join: err = %v, want ErrNotInvited", err)
-	}
+	joinGame(t, a, gameID, 0)
 
-	// The creator always may.
-	if _, err := a.JoinGame(ctx, gameID, 0); err != nil {
-		t.Fatalf("creator join: %v", err)
-	}
-
-	// Invite B: the invitation reaches B via the KV watcher with the right
-	// provenance, and B may then join; joining consumes the invitation — on
-	// B's side AND in A's sent-invites view.
-	if err := a.Invite(ctx, b.PlayerID(), gameID, 0); err != nil {
-		t.Fatal(err)
-	}
+	sendInvite(t, a, b, gameID, 0)
 	inv := waitInvites(t, b, 1)[0]
 	if inv.GameID != gameID || inv.FromID != a.PlayerID() || inv.Mode != config.ModeCompetitive {
 		t.Fatalf("invitation = %+v", inv)
 	}
 	waitSent(t, a, gameID, "the pending invite", func(invs []Invitation) bool { return len(invs) == 1 })
-	if _, err := b.JoinGame(ctx, gameID, 0); err != nil {
-		t.Fatalf("invited join: %v", err)
-	}
+	joinGame(t, b, gameID, 0)
 	waitInvites(t, b, 0)
 	waitSent(t, a, gameID, "invite consumed by join", func(invs []Invitation) bool { return len(invs) == 0 })
 
-	// Invite the agent: admitted despite maxAgents == 0.
-	if err := a.Invite(ctx, c.PlayerID(), gameID, 0); err != nil {
-		t.Fatal(err)
-	}
+	sendInvite(t, a, c, gameID, 0)
 	waitInvites(t, c, 1)
-	if _, err := c.JoinGame(ctx, gameID, 0); err != nil {
-		t.Fatalf("invited agent join: %v", err)
-	}
+	joinGame(t, c, gameID, 0)
 }
 
-// Declining keeps the invitation visible to the INVITER (marked declined) but
-// removes it from the invitee's pending set and does not grant access; the
-// inviter then dismisses the declined marker via Uninvite.
+// Declining keeps the invitation visible to the inviter, marked declined,
+// until they dismiss it, and grants no access.
 func TestInviteDecline(t *testing.T) {
 	lbs := setupLobbies(t, 2)
 	a, b := lbs[0], lbs[1]
 	ctx := context.Background()
 
-	gameID, err := a.CreateGame(ctx, config.GameSpec{Mode: config.ModeTeams, PlayerCount: 2, TeamCount: 2, TeamSize: 1, Rules: config.GameRules{Ghost: true}, InviteOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := a.Invite(ctx, b.PlayerID(), gameID, 1); err != nil {
-		t.Fatal(err)
-	}
+	gameID := createGame(t, a, config.GameSpec{Mode: config.ModeTeams, PlayerCount: 2, TeamCount: 2, TeamSize: 1, InviteOnly: true})
+	sendInvite(t, a, b, gameID, 1)
 	inv := waitInvites(t, b, 1)[0]
 	if inv.Team != 1 || inv.Mode != config.ModeTeams {
 		t.Fatalf("invitation = %+v, want teams/team 1", inv)
@@ -127,78 +91,51 @@ func TestInviteDecline(t *testing.T) {
 	if _, err := b.JoinGame(ctx, gameID, 1); !errors.Is(err, ErrNotInvited) {
 		t.Fatalf("join after decline: err = %v, want ErrNotInvited", err)
 	}
-
-	// The inviter sees the refusal…
 	invs := waitSent(t, a, gameID, "the declined marker", func(invs []Invitation) bool {
 		return len(invs) == 1 && invs[0].Declined
 	})
 	if invs[0].InviteeID != b.PlayerID() {
 		t.Fatalf("declined invitee = %q, want %q", invs[0].InviteeID, b.PlayerID())
 	}
-	// …and dismisses it.
 	if err := a.Uninvite(ctx, b.PlayerID(), gameID); err != nil {
 		t.Fatal(err)
 	}
 	waitSent(t, a, gameID, "the marker dismissed", func(invs []Invitation) bool { return len(invs) == 0 })
 }
 
-// A player can hold invitations to several games at once — one key per game —
-// and answering one leaves the others pending.
+// Invitations to several games are held at once, and answering one leaves the
+// others pending.
 func TestInviteMultiple(t *testing.T) {
 	lbs := setupLobbies(t, 3)
 	a, b, c := lbs[0], lbs[1], lbs[2]
-	ctx := context.Background()
 
-	g1, err := a.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, Rules: config.GameRules{Ghost: true}, InviteOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	g2, err := b.CreateGame(ctx, config.GameSpec{Mode: config.ModeCooperative, PlayerCount: 2, Rules: config.GameRules{Ghost: true}, InviteOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := a.Invite(ctx, c.PlayerID(), g1, 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.Invite(ctx, c.PlayerID(), g2, 0); err != nil {
-		t.Fatal(err)
-	}
-	invs := waitInvites(t, c, 2)
-	// Oldest first: g1 was sent before g2.
-	if invs[0].GameID != g1 || invs[1].GameID != g2 {
-		t.Fatalf("invitations out of order: %+v", invs)
+	g1 := createGame(t, a, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, InviteOnly: true})
+	g2 := createGame(t, b, config.GameSpec{Mode: config.ModeCooperative, PlayerCount: 2, InviteOnly: true})
+	sendInvite(t, a, c, g1, 0)
+	sendInvite(t, b, c, g2, 0)
+	if invs := waitInvites(t, c, 2); invs[0].GameID != g1 || invs[1].GameID != g2 {
+		t.Fatalf("invitations not oldest first: %+v", invs)
 	}
 	if c.InviteTo(g1) == nil || c.InviteTo(g2) == nil {
 		t.Fatal("InviteTo should find both pending invitations")
 	}
 
-	// Declining g1 leaves g2 pending.
-	if err := c.DeclineInvite(ctx, g1); err != nil {
+	if err := c.DeclineInvite(context.Background(), g1); err != nil {
 		t.Fatal(err)
 	}
-	invs = waitInvites(t, c, 1)
-	if invs[0].GameID != g2 {
+	if invs := waitInvites(t, c, 1); invs[0].GameID != g2 {
 		t.Fatalf("remaining invitation = %+v, want game %s", invs[0], g2)
 	}
 }
 
-// Retracting a pending invitation (Uninvite) removes it from the invitee's
-// pending set — their pop-up disappears.
 func TestInviteRetract(t *testing.T) {
 	lbs := setupLobbies(t, 2)
 	a, b := lbs[0], lbs[1]
 	ctx := context.Background()
 
-	gameID, err := a.CreateGame(ctx, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, Rules: config.GameRules{Ghost: true}, InviteOnly: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := a.Invite(ctx, b.PlayerID(), gameID, 0); err != nil {
-		t.Fatal(err)
-	}
+	gameID := createGame(t, a, config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, InviteOnly: true})
+	sendInvite(t, a, b, gameID, 0)
 	waitInvites(t, b, 1)
-
 	if err := a.Uninvite(ctx, b.PlayerID(), gameID); err != nil {
 		t.Fatal(err)
 	}

@@ -2,7 +2,7 @@ package nativeui
 
 import (
 	"image"
-	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -14,14 +14,11 @@ import (
 
 	"jetris/internal/config"
 	"jetris/internal/engine"
-	"jetris/internal/lobby"
 )
 
-// gestureRig drives a boardGesture with synthetic touch events — a 300 px
-// wide playfield of 30 px cells at 1 px/dp — and collects what it emits. The
-// frame clock is base + the event's time, as a frame draining the event
-// would see it; step(after) is a later frame. room starts high enough never
-// to bind; the buffer tests set it.
+// gestureRig drives a boardGesture with synthetic touches on a 300 px wide
+// playfield of 30 px cells, at 1 px/dp and with room to spare, and collects its
+// moves. An event is drained in a frame at base plus its own time.
 type gestureRig struct {
 	g     boardGesture
 	m     unit.Metric
@@ -50,17 +47,14 @@ func (r *gestureRig) feedFrom(src pointer.Source, kind pointer.Kind, id pointer.
 	r.room = r.g.feed(ev, r.m, r.base.Add(at), r.room, r.emit)
 }
 
-// step is a frame at base+after with no events of its own.
+// step is a frame at base+after with no events.
 func (r *gestureRig) step(after time.Duration, room int) {
 	r.room = r.g.step(r.m, r.base.Add(after), room, r.emit)
 }
 
 func (r *gestureRig) want(t *testing.T, want ...engine.MoveType) {
 	t.Helper()
-	if len(want) == 0 {
-		want = nil
-	}
-	if !reflect.DeepEqual(r.moves, want) {
+	if !slices.Equal(r.moves, want) {
 		t.Fatalf("moves = %v, want %v", r.moves, want)
 	}
 }
@@ -86,14 +80,14 @@ func TestGestureTapRotates(t *testing.T) {
 	r.feed(pointer.Release, 1, 80, 300, 90*ms)
 	r.want(t, engine.RotateCCW)
 
-	// A thumb wobbles: a few px of drift inside the slop is still a tap.
+	// A few px of drift is still a tap.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 220, 300, 0)
 	r.feed(pointer.Drag, 1, 226, 305, 50*ms)
 	r.feed(pointer.Release, 1, 225, 306, 120*ms)
 	r.want(t, engine.RotateCW)
 
-	// At 2 px/dp the slop is 24 px: a 20 px wobble is still a tap.
+	// At 2 px/dp the slop is 24 px.
 	r = newGestureRig()
 	r.m.PxPerDp = 2
 	r.feed(pointer.Press, 1, 220, 300, 0)
@@ -113,12 +107,12 @@ func TestGestureLongPressDoesNothing(t *testing.T) {
 func TestGestureSwipeShifts(t *testing.T) {
 	r := newGestureRig()
 	r.feed(pointer.Press, 1, 100, 300, 0)
-	r.feed(pointer.Drag, 1, 116, 300, 20*ms) // past the slop, half a cell: one column
+	r.feed(pointer.Drag, 1, 116, 300, 20*ms) // past the slop, half a cell
 	r.want(t, engine.MoveRight)
 	r.feed(pointer.Drag, 1, 150, 300, 40*ms)
 	r.feed(pointer.Drag, 1, 190, 300, 60*ms)
 	r.want(t, engine.MoveRight, engine.MoveRight, engine.MoveRight)
-	// Back to where it started within the same swipe: the columns come back.
+	// Back to where it started: the columns come back.
 	r.feed(pointer.Drag, 1, 100, 300, 120*ms)
 	r.feed(pointer.Release, 1, 100, 300, 140*ms)
 	r.want(t, engine.MoveRight, engine.MoveRight, engine.MoveRight, engine.MoveLeft, engine.MoveLeft, engine.MoveLeft)
@@ -127,10 +121,10 @@ func TestGestureSwipeShifts(t *testing.T) {
 func TestGestureDragSoftDrops(t *testing.T) {
 	r := newGestureRig()
 	r.feed(pointer.Press, 1, 150, 100, 0)
-	r.feed(pointer.Drag, 1, 150, 130, 300*ms) // a slow finger: 0.1 dp/ms
+	r.feed(pointer.Drag, 1, 150, 130, 300*ms) // a slow finger
 	r.feed(pointer.Drag, 1, 150, 160, 600*ms)
 	r.want(t, engine.MoveDown, engine.MoveDown)
-	// Rising does nothing; coming back down resumes past the depth reached.
+	// Rising does nothing; coming down again resumes past the depth reached.
 	r.feed(pointer.Drag, 1, 150, 120, 900*ms)
 	r.feed(pointer.Drag, 1, 150, 165, 1200*ms)
 	r.want(t, engine.MoveDown, engine.MoveDown)
@@ -147,12 +141,12 @@ func TestGestureAxisDrift(t *testing.T) {
 	r.feed(pointer.Release, 1, 160, 127, 80*ms)
 	r.want(t, engine.MoveRight, engine.MoveRight)
 
-	// A soft drop wobbling most of a cell sideways does not shift…
+	// A soft drop wobbling most of a cell does not shift.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 150, 100, 0)
 	r.feed(pointer.Drag, 1, 177, 190, 300*ms)
 	r.want(t, engine.MoveDown, engine.MoveDown, engine.MoveDown)
-	// …but a deliberate whole cell sideways does.
+	// A whole cell does.
 	r.feed(pointer.Drag, 1, 186, 190, 400*ms)
 	r.feed(pointer.Release, 1, 186, 190, 450*ms)
 	r.want(t, engine.MoveDown, engine.MoveDown, engine.MoveDown, engine.MoveRight)
@@ -168,7 +162,7 @@ func TestGestureFlickHardDrops(t *testing.T) {
 	r.feed(pointer.Release, 1, 152, 240, 45*ms)
 	r.want(t, engine.MoveHardDrop)
 
-	// Fast, then a stop before lifting: no flick — the rows are owed.
+	// A stop before lifting is no flick: the rows are owed.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 150, 100, 0)
 	r.feed(pointer.Drag, 1, 150, 200, 20*ms)
@@ -176,7 +170,7 @@ func TestGestureFlickHardDrops(t *testing.T) {
 	r.feed(pointer.Release, 1, 150, 200, 300*ms)
 	r.want(t, engine.MoveDown, engine.MoveDown, engine.MoveDown)
 
-	// Fast but short of flickMinTravel: a soft drop of its one row, no hard drop.
+	// Short of flickMinTravel.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 150, 100, 0)
 	r.feed(pointer.Drag, 1, 150, 130, 10*ms)
@@ -184,33 +178,31 @@ func TestGestureFlickHardDrops(t *testing.T) {
 	r.want(t, engine.MoveDown)
 }
 
-// TestGestureFastFingerThatStopsResumes: a finger that moves fast and then
-// holds still sends nothing more, so its last speed would keep it a flick in
-// progress forever; after gestureStill of silence the frames step the rows
-// it covered, without waiting for the release.
+// A still finger sends nothing, so after gestureStill of silence its rows step
+// without waiting for the release.
 func TestGestureFastFingerThatStopsResumes(t *testing.T) {
 	r := newGestureRig()
 	r.feed(pointer.Press, 1, 150, 100, 0)
 	r.feed(pointer.Drag, 1, 150, 200, 20*ms)
 	r.want(t)
-	r.step(50*ms, 100) // 30 ms of silence: still a flick in progress
+	r.step(50*ms, 100) // 30 ms of silence: maybe still a flick
 	r.want(t)
 	if !r.g.pending() {
 		t.Fatal("rows owed, pending() = false")
 	}
-	r.step(200*ms, 100) // 180 ms of silence: stopped
+	r.step(200*ms, 100) // stopped
 	r.want(t, engine.MoveDown, engine.MoveDown, engine.MoveDown)
 	if r.g.pending() {
 		t.Fatal("caught up, pending() = true")
 	}
-	r.feed(pointer.Release, 1, 150, 200, 300*ms) // no flick, nothing left to flush
+	r.feed(pointer.Release, 1, 150, 200, 300*ms)
 	r.want(t, engine.MoveDown, engine.MoveDown, engine.MoveDown)
 }
 
 func TestGestureSwipeUpHolds(t *testing.T) {
 	r := newGestureRig()
 	r.feed(pointer.Press, 1, 150, 300, 0)
-	r.feed(pointer.Drag, 1, 150, 280, 20*ms) // heading up, short of holdSwipe
+	r.feed(pointer.Drag, 1, 150, 280, 20*ms) // short of holdSwipe
 	r.want(t)
 	r.feed(pointer.Drag, 1, 150, 235, 40*ms)
 	r.want(t, engine.MoveHold)
@@ -225,27 +217,24 @@ func TestGestureSwipeUpHolds(t *testing.T) {
 	r.want(t)
 }
 
-// TestGestureUpTurnsIntoDrag: a finger that starts upward but turns sideways
-// or comes back down is a drag after all, not a dead gesture.
+// A finger that starts upward but turns is a drag after all.
 func TestGestureUpTurnsIntoDrag(t *testing.T) {
 	r := newGestureRig()
 	r.feed(pointer.Press, 1, 150, 300, 0)
 	r.feed(pointer.Drag, 1, 150, 280, 20*ms) // up
-	r.feed(pointer.Drag, 1, 190, 290, 40*ms) // now mostly sideways: a column
+	r.feed(pointer.Drag, 1, 190, 290, 40*ms) // mostly sideways: a column
 	r.feed(pointer.Release, 1, 190, 290, 60*ms)
 	r.want(t, engine.MoveRight)
 
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 150, 300, 0)
 	r.feed(pointer.Drag, 1, 150, 280, 20*ms)  // up
-	r.feed(pointer.Drag, 1, 150, 340, 300*ms) // back down past the press: a row
+	r.feed(pointer.Drag, 1, 150, 340, 300*ms) // past the press: a row
 	r.feed(pointer.Release, 1, 150, 340, 320*ms)
 	r.want(t, engine.MoveDown)
 }
 
-// TestGestureFingersAreIndependent: a mouse never gestures; each finger is
-// its own gesture — a resting finger blocks nothing, a second finger's tap
-// lands while the first is down; a cancel ends them all.
+// A mouse never gestures, and fingers do not block one another.
 func TestGestureFingersAreIndependent(t *testing.T) {
 	r := newGestureRig()
 	r.feedFrom(pointer.Mouse, pointer.Press, 1, 220, 300, 0)
@@ -254,9 +243,7 @@ func TestGestureFingersAreIndependent(t *testing.T) {
 	r.want(t)
 	r.wantFingers(t, 0)
 
-	// Two taps, the second finger down and up while the first is down —
-	// pressed further apart than chordWindow, so two taps and not the
-	// two-finger one (TestGestureTwoFingerTapTurnsHalf).
+	// Pressed further apart than chordWindow: two taps.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 220, 300, 0)
 	r.feed(pointer.Press, 2, 80, 300, 150*ms)
@@ -267,8 +254,7 @@ func TestGestureFingersAreIndependent(t *testing.T) {
 	r.want(t, engine.RotateCCW, engine.RotateCW)
 	r.wantFingers(t, 0)
 
-	// A thumb resting on the board's edge (down for seconds, never moving)
-	// does not block another finger's swipe.
+	// A thumb resting on the edge does not block a swipe.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 5, 300, 0)
 	r.feed(pointer.Press, 2, 100, 200, 500*ms)
@@ -278,7 +264,6 @@ func TestGestureFingersAreIndependent(t *testing.T) {
 	r.feed(pointer.Release, 1, 5, 300, 3000*ms) // a long press: nothing
 	r.want(t, engine.MoveRight, engine.MoveRight)
 
-	// A drag with one finger and a rotate tap with another both land.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 150, 100, 0)
 	r.feed(pointer.Drag, 1, 150, 130, 300*ms)
@@ -288,8 +273,8 @@ func TestGestureFingersAreIndependent(t *testing.T) {
 	r.feed(pointer.Release, 1, 150, 160, 700*ms)
 	r.want(t, engine.MoveDown, engine.RotateCW, engine.MoveDown)
 
-	// A cancel — whoever's, even the router's synthetic mouse-sourced one
-	// naming no pointer — ends every gesture; the fingers' releases are moot.
+	// A cancel ends every gesture, even the router's own, which is
+	// mouse-sourced and names no pointer.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 100, 300, 0)
 	r.feed(pointer.Drag, 1, 150, 300, 20*ms)
@@ -299,8 +284,8 @@ func TestGestureFingersAreIndependent(t *testing.T) {
 	r.feed(pointer.Release, 1, 200, 300, 60*ms)
 	r.want(t, engine.MoveRight, engine.MoveRight)
 
-	// A finger pressing again under its old id (its release was lost)
-	// starts over; and past maxFingers the oldest is forgotten.
+	// Pressing again under an old id starts over, and past maxFingers the
+	// oldest is forgotten.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 100, 300, 0)
 	r.feed(pointer.Drag, 1, 150, 300, 20*ms)
@@ -316,12 +301,7 @@ func TestGestureFingersAreIndependent(t *testing.T) {
 	}
 }
 
-// TestGestureTwoFingerTapTurnsHalf: two fingers tapping together are one
-// half turn, from the first of them to lift — wherever they land, the other's
-// release moot, and so is whatever it does before lifting — and three
-// fingers are no more; fingers pressed further apart than chordWindow, or a
-// finger that has already begun a drag, are the taps and drags they always
-// were.
+// Fingers tapping together are one half turn, fired by the first to lift.
 func TestGestureTwoFingerTapTurnsHalf(t *testing.T) {
 	r := newGestureRig()
 	r.feed(pointer.Press, 1, 220, 300, 0)
@@ -332,7 +312,6 @@ func TestGestureTwoFingerTapTurnsHalf(t *testing.T) {
 	r.want(t, engine.Rotate180)
 	r.wantFingers(t, 0)
 
-	// The second finger lifting first, on the other half of the board.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 220, 300, 0)
 	r.feed(pointer.Press, 2, 80, 300, 30*ms)
@@ -342,8 +321,8 @@ func TestGestureTwoFingerTapTurnsHalf(t *testing.T) {
 	r.want(t, engine.Rotate180)
 	r.wantFingers(t, 0)
 
-	// A wobble inside the slop is still the pair's; and a partner that
-	// goes on to move once the turn has fired does nothing more.
+	// A wobble inside the slop is still a tap, and the partner does nothing
+	// more once the turn has fired.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 220, 300, 0)
 	r.feed(pointer.Press, 2, 250, 300, 20*ms)
@@ -356,7 +335,7 @@ func TestGestureTwoFingerTapTurnsHalf(t *testing.T) {
 	r.want(t, engine.Rotate180)
 	r.wantFingers(t, 0)
 
-	// Three fingers: one half turn, nothing more.
+	// Three fingers.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 100, 300, 0)
 	r.feed(pointer.Press, 2, 150, 300, 20*ms)
@@ -367,7 +346,7 @@ func TestGestureTwoFingerTapTurnsHalf(t *testing.T) {
 	r.want(t, engine.Rotate180)
 	r.wantFingers(t, 0)
 
-	// Pressed further apart than chordWindow: two taps, two rotates.
+	// Pressed further apart than chordWindow.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 220, 300, 0)
 	r.feed(pointer.Press, 2, 80, 300, 150*ms)
@@ -377,8 +356,7 @@ func TestGestureTwoFingerTapTurnsHalf(t *testing.T) {
 	r.want(t, engine.RotateCW, engine.RotateCCW)
 	r.wantFingers(t, 0)
 
-	// A finger already dragging when the other lands is no partner: the
-	// other's tap is its own rotate, and the drag goes on.
+	// A finger already dragging is no partner.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 100, 300, 0)
 	r.feed(pointer.Drag, 1, 140, 300, 15*ms)
@@ -392,14 +370,10 @@ func TestGestureTwoFingerTapTurnsHalf(t *testing.T) {
 	r.wantFingers(t, 0)
 }
 
-// TestGestureTwoFingerSwipeDoesNothing: the tap is a two-finger press's only
-// move. The moment either finger moves past the slop the chord is over — no
-// hard drop (two fingers flicking down were two of them), no shift, no hold,
-// and no rotate from the finger that stayed still — and so is a chord held
-// past tapMaxDur. Nothing lingers: the next finger gestures as ever, and a
-// thumb resting since before chordWindow is no chord.
+// A chord whose finger leaves the slop, or that is held too long, does nothing
+// at all, and leaves nothing behind.
 func TestGestureTwoFingerSwipeDoesNothing(t *testing.T) {
-	// Two fingers flicking down together.
+	// Both flick down.
 	r := newGestureRig()
 	r.feed(pointer.Press, 1, 120, 100, 0)
 	r.feed(pointer.Press, 2, 180, 100, 10*ms)
@@ -415,8 +389,7 @@ func TestGestureTwoFingerSwipeDoesNothing(t *testing.T) {
 	r.want(t)
 	r.wantFingers(t, 0)
 
-	// One finger of the pair swipes, the other lifts where it was: nothing
-	// — not the still finger's rotate either.
+	// One swipes, the other lifts where it was.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 100, 300, 0)
 	r.feed(pointer.Press, 2, 250, 300, 20*ms)
@@ -427,7 +400,7 @@ func TestGestureTwoFingerSwipeDoesNothing(t *testing.T) {
 	r.want(t)
 	r.wantFingers(t, 0)
 
-	// Two fingers swiping up: no hold.
+	// Both swipe up.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 120, 300, 0)
 	r.feed(pointer.Press, 2, 180, 300, 10*ms)
@@ -438,7 +411,7 @@ func TestGestureTwoFingerSwipeDoesNothing(t *testing.T) {
 	r.want(t)
 	r.wantFingers(t, 0)
 
-	// Held past tapMaxDur and lifted: no tap from either finger.
+	// Held past tapMaxDur.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 120, 300, 0)
 	r.feed(pointer.Press, 2, 180, 300, 10*ms)
@@ -447,7 +420,6 @@ func TestGestureTwoFingerSwipeDoesNothing(t *testing.T) {
 	r.want(t)
 	r.wantFingers(t, 0)
 
-	// A chord that died leaves nothing behind: the next finger's flick drops.
 	r = newGestureRig()
 	r.feed(pointer.Press, 1, 120, 100, 0)
 	r.feed(pointer.Press, 2, 180, 100, 10*ms)
@@ -516,28 +488,25 @@ func TestGestureFieldChangeResets(t *testing.T) {
 	r.wantFingers(t, 1)
 }
 
-// TestMoveForDispatches checks the move → engine-method table against a
-// transport-less engine: dispatched moves queue in its buffer in order.
 func TestMoveForDispatches(t *testing.T) {
-	eng := engine.New(nil, "g1", "alice", "bob", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
+	eng := queuedEngine()
 	all := []engine.MoveType{engine.MoveLeft, engine.MoveRight, engine.MoveDown, engine.RotateCW, engine.RotateCCW, engine.Rotate180, engine.MoveHardDrop, engine.MoveHold}
 	for _, m := range all {
-		moveFor(m)(eng)
+		moveFor[m](eng)
 	}
-	if got := eng.BufferedMoves(); !reflect.DeepEqual(got, all) {
+	if got := eng.BufferedMoves(); !slices.Equal(got, all) {
 		t.Fatalf("buffered = %v, want %v", got, all)
 	}
 }
 
-// touch queues one touch event of finger id at window position (x, y),
-// stamped at. Moves are queued as pointer.Move, as the backends send them:
-// the router rewrites a pressed pointer's Move into a Drag.
+// touch queues a touch event at window position (x, y). A move goes in as
+// pointer.Move, as the backends send it: the router makes it a Drag.
 func touch(r *input.Router, kind pointer.Kind, id pointer.ID, x, y float32, at time.Duration) {
 	r.Queue(pointer.Event{Kind: kind, Source: pointer.Touch, PointerID: id, Position: f32.Pt(x, y), Time: at})
 }
 
-// semanticBounds is the window-px rectangle of the widget carrying the
-// semantic label in the router's tree of the last frame.
+// semanticBounds is the rectangle of the widget with the semantic label in the
+// last frame.
 func semanticBounds(r *input.Router, label string) (image.Rectangle, bool) {
 	var find func([]input.SemanticNode) (image.Rectangle, bool)
 	find = func(nodes []input.SemanticNode) (image.Rectangle, bool) {
@@ -554,8 +523,8 @@ func semanticBounds(r *input.Router, label string) (image.Rectangle, bool) {
 	return find(r.AppendSemantics(nil))
 }
 
-// nearestButton is the window-px rectangle of the semantic button (every
-// pad button is one: a material Clickable) whose center is nearest pt.
+// nearestButton is the rectangle of the semantic button whose center is nearest
+// pt.
 func nearestButton(r *input.Router, pt image.Point) (image.Rectangle, bool) {
 	var best image.Rectangle
 	found, bestD := false, 0
@@ -575,13 +544,8 @@ func nearestButton(r *input.Router, pt image.Point) (image.Rectangle, bool) {
 	return best, found
 }
 
-// TestPlayfieldGesturesDriveThePiece drives the real game screen through a
-// Gio router: touch gestures on the playfield — found on screen by its
-// semantic label — queue the engine moves the recognizer resolves them to
-// (the transport-less engine never drains its buffer, so BufferedMoves is
-// the exact list); a mouse press on it queues nothing; a touch tap on a pad
-// button queues that button's one move and nothing else; nothing queues
-// before the start.
+// Touches on the real game screen queue the moves they resolve to. (The engine
+// has no transport, so BufferedMoves is the exact list.)
 func TestPlayfieldGesturesDriveThePiece(t *testing.T) {
 	type game struct {
 		a     *App
@@ -592,14 +556,9 @@ func TestPlayfieldGesturesDriveThePiece(t *testing.T) {
 	newGame := func(t *testing.T, status config.GameStatus) game {
 		t.Helper()
 		a := newTestApp()
-		// Thumb-sized from the first frame, as the browser build on a
-		// tablet is (the media query); otherwise the first touch press
-		// would re-plan the board under the finger.
+		// Or the first touch would re-plan the board under the finger.
 		a.touchUI = true
-		a.eng = engine.New(nil, "g1", "alice", "bob", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
-		a.gamePlayers = []lobby.PlayerSummary{{PlayerID: "alice", Name: "alice", Ready: true}}
-		a.readyPlayers = a.gamePlayers
-		a.screen = screenGame
+		enterGame(a, queuedEngine(), seatAlice)
 		a.gameStatus = string(status)
 		r := new(input.Router)
 		gameFrame(a, r)
@@ -617,10 +576,7 @@ func TestPlayfieldGesturesDriveThePiece(t *testing.T) {
 	}
 	want := func(t *testing.T, g game, want ...engine.MoveType) {
 		t.Helper()
-		if len(want) == 0 {
-			want = nil
-		}
-		if got := g.a.eng.BufferedMoves(); !reflect.DeepEqual(got, want) {
+		if got := g.a.eng.BufferedMoves(); !slices.Equal(got, want) {
 			t.Fatalf("buffered = %v, want %v", got, want)
 		}
 	}
@@ -729,11 +685,8 @@ func TestPlayfieldGesturesDriveThePiece(t *testing.T) {
 			t.Fatal("the press did not leave the keys with the board")
 		}
 	})
-	// A pad button sits OVER the gesture surface, which runs the width of the
-	// board column (gestureSurface): the button is laid out after it, so the
-	// press is the button's alone — one move, not the button's move and a
-	// rotate from the tap underneath it. That is the whole reason the two are
-	// allowed to overlap, so it is checked on a button that really does.
+	// A pad button overlaps the gesture surface and must win its presses: one
+	// move, not a rotate as well.
 	t.Run("pad button fires once", func(t *testing.T) {
 		g := newGame(t, config.GameStatusInProgress)
 		btn, ok := nearestButton(g.r, image.Pt(g.field.Min.X, g.field.Min.Y+g.field.Dy()/2))
@@ -765,25 +718,24 @@ func TestPlayfieldGesturesDriveThePiece(t *testing.T) {
 	})
 }
 
-// TestGestureFastLongDragSteps: a finger that keeps moving fast and downward
-// past flickWindow is a drag, not a flick in progress — it steps like any
-// other drag while it moves, and its release is no hard drop.
+// Past flickWindow a fast finger is a drag: it steps while it moves, and its
+// release is no hard drop.
 func TestGestureFastLongDragSteps(t *testing.T) {
 	r := newGestureRig()
 	r.feed(pointer.Press, 1, 150, 100, 0)
-	// 1.2 px/ms downward, every 50 ms: a flick candidate for the window…
+	// Fast: maybe a flick.
 	r.feed(pointer.Drag, 1, 150, 160, 50*ms)
 	r.feed(pointer.Drag, 1, 150, 220, 100*ms)
 	r.feed(pointer.Drag, 1, 150, 280, 150*ms)
-	r.want(t) // …held back so far
-	// …and a fast drag past it: the rows come, at once, and keep coming.
+	r.want(t)
+	// Past flickWindow: the rows come at once.
 	r.feed(pointer.Drag, 1, 150, 340, 250*ms)
 	r.want(t, engine.MoveDown, engine.MoveDown, engine.MoveDown, engine.MoveDown, engine.MoveDown, engine.MoveDown, engine.MoveDown, engine.MoveDown)
 	r.feed(pointer.Drag, 1, 150, 400, 300*ms)
 	if n := len(r.moves); n != 10 {
 		t.Fatalf("after 300 px of drag: %d moves, want 10 rows", n)
 	}
-	r.feed(pointer.Release, 1, 150, 430, 320*ms) // lifted while still fast
+	r.feed(pointer.Release, 1, 150, 430, 320*ms) // still fast
 	if n := len(r.moves); n != 11 || r.moves[10] != engine.MoveDown {
 		t.Fatalf("release of a long fast drag: %v, want a last soft-drop row and no hard drop", r.moves[8:])
 	}

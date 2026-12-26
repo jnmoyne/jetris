@@ -2,9 +2,7 @@ package config
 
 import "testing"
 
-// GameName cuts what a creator types down to something that can be all three
-// of the things a game ID is at once: a NATS stream name, a subject token and
-// a lobby KV key.
+// A name must work as a stream name, a subject token and a KV key.
 func TestGameName(t *testing.T) {
 	cases := []struct {
 		in   string
@@ -19,17 +17,16 @@ func TestGameName(t *testing.T) {
 		{"--lead and trail--", "lead-and-trail"},
 		{"under_score", "under_score"},
 		{"7 pm", "7-pm"},
-		// A subject, a stream name and a KV key take none of these.
 		{"a.b", "a-b"},
 		{"a>b", "a-b"},
 		{"a*b", "a-b"},
 		{"a/b", "a-b"},
 		{"a\\b", "a-b"},
 		{"a\tb", "a-b"},
-		// Nothing usable: the game keeps a generated ID rather than failing.
+		// Nothing usable: the game gets a generated ID.
 		{"!!!", ""},
 		{"パーティ", ""},
-		// The cut never leaves a name trailing off in a dash.
+		// The cut never leaves a dash at the end.
 		{"123456789012345678901234567890", "123456789012345678901234"},
 		{"12345678901234567890123 four", "12345678901234567890123"},
 		{"1234567890123456789012 four", "1234567890123456789012-f"},
@@ -44,8 +41,6 @@ func TestGameName(t *testing.T) {
 	}
 }
 
-// A name is normalized where every other setting is: the spec the create
-// paths hand the lobby (GameSpec.Normalized).
 func TestGameSpecNormalizesName(t *testing.T) {
 	spec := GameSpec{Name: " Friday night! ", Mode: ModeCooperative, PlayerCount: 2}.Normalized()
 	if spec.Name != "Friday-night" {
@@ -53,8 +48,7 @@ func TestGameSpecNormalizesName(t *testing.T) {
 	}
 }
 
-// "lobby" is the game ID the chat stream and the voice rooms give the lobby's
-// own channels, whatever case it is typed in.
+// "lobby" is the ID of the lobby's own chat and voice.
 func TestGameNameReserved(t *testing.T) {
 	for _, name := range []string{"lobby", "Lobby", "LOBBY"} {
 		if !GameNameReserved(name) {
@@ -68,8 +62,6 @@ func TestGameNameReserved(t *testing.T) {
 	}
 }
 
-// IsGameName tells a name from the ID an unnamed game is dealt — the
-// question every screen that puts a game in front of a player asks.
 func TestIsGameName(t *testing.T) {
 	generated := []string{
 		"550e8400-e29b-41d4-a716-446655440000",
@@ -88,16 +80,5 @@ func TestIsGameName(t *testing.T) {
 	}
 	if IsGameName("") {
 		t.Error(`IsGameName("") = true, want false`)
-	}
-}
-
-// A named game's meta says what the game is called; a generated ID is no
-// name and reads as none.
-func TestGameMetaName(t *testing.T) {
-	if got := (GameMeta{GameID: "tournament"}).Name(); got != "tournament" {
-		t.Errorf("Name() = %q, want tournament", got)
-	}
-	if got := (GameMeta{GameID: "550e8400-e29b-41d4-a716-446655440000"}).Name(); got != "" {
-		t.Errorf("Name() = %q, want empty", got)
 	}
 }

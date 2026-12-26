@@ -2,10 +2,8 @@ package main
 
 import "testing"
 
-// TestCompletedRowsGarbageHoles pins the garbage-row rule on both boards the
-// agent keeps — the planner's grid and the live settled map: a solid garbage
-// row never completes, a garbage row whose holes the stack filled clears
-// like any other, and a row a foreign falling piece crosses never does.
+// Solid garbage never completes, a garbage row whose holes the stack filled
+// does, a row a foreign falling piece crosses never does.
 func TestCompletedRowsGarbageHoles(t *testing.T) {
 	gr := newGrid(4, 5)
 	for c := 0; c < 5; c++ {
@@ -22,7 +20,7 @@ func TestCompletedRowsGarbageHoles(t *testing.T) {
 
 	g := &Game{w: 5, mode: modeCompetitive, locked: map[cell]wireCell{}}
 	h := g.height()
-	gp := garbagePayload(1)
+	gp := wireCell{O: true, T: 1, G: true, Pi: 1}
 	for c := 0; c < 5; c++ {
 		g.locked[cell{h - 1, c}] = gp
 		g.locked[cell{h - 2, c}] = gp
@@ -35,8 +33,7 @@ func TestCompletedRowsGarbageHoles(t *testing.T) {
 	}
 }
 
-// TestGarbageHoleColumns: the raise's hole draw honours the game's count,
-// stays in range, and never empties a whole row.
+// The draw honours the game's count and never empties a whole row.
 func TestGarbageHoleColumns(t *testing.T) {
 	g := &Game{w: 10, holes: 3}
 	for i := 0; i < 100; i++ {
@@ -44,7 +41,7 @@ func TestGarbageHoleColumns(t *testing.T) {
 		if len(holes) != 3 {
 			t.Fatalf("draw %d: %d holes, want 3", i, len(holes))
 		}
-		for c := range holes {
+		for _, c := range holes {
 			if c < 0 || c >= g.w {
 				t.Fatalf("draw %d: column %d out of range", i, c)
 			}
@@ -60,23 +57,17 @@ func TestGarbageHoleColumns(t *testing.T) {
 	}
 }
 
-// TestRandomHolesDrawPerRow: a random-holes game draws each garbage row's
-// columns independently; by default the rows of one raise share one draw.
+// With random holes each garbage row draws its own; by default a raise's rows
+// share one draw.
 func TestRandomHolesDrawPerRow(t *testing.T) {
 	raise := func(g *Game, n int) [][]int {
 		var rows [][]int
-		var holes map[int]bool
-		for r := 0; r < n; r++ {
+		var holes []int
+		for range n {
 			if holes == nil || g.randomHoles {
 				holes = g.garbageHoleColumns()
 			}
-			var cols []int
-			for c := 0; c < g.w; c++ {
-				if holes[c] {
-					cols = append(cols, c)
-				}
-			}
-			rows = append(rows, cols)
+			rows = append(rows, holes)
 		}
 		return rows
 	}
@@ -98,17 +89,14 @@ func TestRandomHolesDrawPerRow(t *testing.T) {
 	}
 }
 
-// TestAttackRows: one row per line by default; the Guideline table
-// (0/1/2/4) in a guideline_garbage game.
+// One row per line by default; the Guideline table with guideline_garbage.
 func TestAttackRows(t *testing.T) {
-	plain, guideline := &Game{}, &Game{guideline: true}
-	want := map[int]int{0: 0, 1: 0, 2: 1, 3: 2, 4: 4}
-	for lines := 0; lines <= 4; lines++ {
-		if got := plain.attackRows(lines); got != lines {
+	for lines, want := range []int{0, 0, 1, 2, 4} {
+		if got := (clearInfo{lines: lines}).attackRows(false); got != lines {
 			t.Errorf("plain attackRows(%d) = %d, want %d", lines, got, lines)
 		}
-		if got := guideline.attackRows(lines); got != want[lines] {
-			t.Errorf("guideline attackRows(%d) = %d, want %d", lines, got, want[lines])
+		if got := (clearInfo{lines: lines}).attackRows(true); got != want {
+			t.Errorf("guideline attackRows(%d) = %d, want %d", lines, got, want)
 		}
 	}
 }

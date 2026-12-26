@@ -7,10 +7,7 @@ import (
 	"jetris/internal/config"
 )
 
-// A shared board whose seats are scored on their own: another player's
-// line_clear folds the crew's LINES — the shared level and gravity — but
-// never their points into the shown score, which stays this player's alone.
-// Every sender's total is still tracked for the ranking.
+// Scored per seat, a crewmate's clear adds its lines to ours but not its points.
 func TestIndividualScoringKeepsOwnScore(t *testing.T) {
 	e := New(nil, "g", "me", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	e.individual = true
@@ -37,10 +34,7 @@ func TestIndividualScoringKeepsOwnScore(t *testing.T) {
 	}
 }
 
-// The top-out on a shared board scored per seat ends the game for everyone
-// and crowns the top scorer(s) — decided from the totals the ordered event
-// stream carried, our own echo included, on every engine alike; a tie crowns
-// everyone tied. The beaten see their loss, the winners their win.
+// The top-out ends the game for everyone and the top scorer wins, all of them on a tie.
 func TestIndividualScoringTopOutRanks(t *testing.T) {
 	ctx := context.Background()
 	run := func(mine, theirs int) *Engine {
@@ -48,7 +42,6 @@ func TestIndividualScoringTopOutRanks(t *testing.T) {
 		e.individual = true
 		e.handleGameEvent(ctx, GameEvent{Kind: EventLineClear, PlayerID: "me", Score: mine, TotalScore: mine})
 		e.handleGameEvent(ctx, GameEvent{Kind: EventLineClear, PlayerID: "other", Score: theirs, TotalScore: theirs})
-		// The other player tops out: their game_over carries their final total.
 		e.handleGameEvent(ctx, GameEvent{Kind: EventGameOver, PlayerID: "other", Score: theirs, TotalScore: theirs})
 		return e
 	}
@@ -80,7 +73,7 @@ func TestIndividualScoringTopOutRanks(t *testing.T) {
 		t.Fatalf("a tie crowns everyone tied, got %v", winners)
 	}
 
-	// A second decision is a no-op: the first verdict stands.
+	// The first verdict stands.
 	if tie.decideOutcome(map[string]bool{"nobody": true}, 3, false) {
 		t.Fatal("decideOutcome decided twice")
 	}
@@ -89,9 +82,7 @@ func TestIndividualScoringTopOutRanks(t *testing.T) {
 	}
 }
 
-// The ranking follows the roster once the lobby pushed one: a seated player
-// who never scored is ranked (at zero), and a departed player's stale total
-// is not.
+// A seated player who never scored ranks at zero; one who left does not rank.
 func TestTopScorersFollowTheRoster(t *testing.T) {
 	e := New(nil, "g", "me", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
 	e.individual = true

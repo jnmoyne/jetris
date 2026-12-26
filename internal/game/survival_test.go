@@ -9,9 +9,7 @@ import (
 	"jetris/internal/config"
 )
 
-// The rising floor's pace: every tier's interval is a straight line from
-// its level-1 start to its level-15 end, in whole nanoseconds, clamped to the
-// level range — the numbers the agents' port has to match bit for bit.
+// The agents' ports must match these numbers exactly.
 func TestSurvivalInterval(t *testing.T) {
 	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
 	for _, tc := range []struct {
@@ -32,7 +30,7 @@ func TestSurvivalInterval(t *testing.T) {
 			t.Errorf("SurvivalInterval(%q, %d) = %v, want %v", tc.tier, tc.level, got, tc.want)
 		}
 	}
-	// Monotonic: the floor never slows down as the level rises.
+	// The floor never slows down as the level rises.
 	for _, tier := range config.SurvivalTiers() {
 		for l := MinLevel; l < MaxLevel; l++ {
 			if SurvivalInterval(tier, l+1) > SurvivalInterval(tier, l) {
@@ -42,8 +40,7 @@ func TestSurvivalInterval(t *testing.T) {
 	}
 }
 
-// The tiers below Easy extrapolate it: one row a raise, like Easy, each
-// rising half as often as the tier above it — start and end twice as long.
+// Each tier below Easy rises half as often as the one above it.
 func TestSurvivalEasierTiers(t *testing.T) {
 	tiers := config.SurvivalTiers()
 	easy := slices.Index(tiers, config.SurvivalEasy)
@@ -58,9 +55,7 @@ func TestSurvivalEasierTiers(t *testing.T) {
 	}
 }
 
-// Rows per raise: Easy and the tiers below it one, Hard four, Normal a
-// seeded draw of one to four that every peer repeats and that does vary
-// from raise to raise.
+// Only Normal draws: one to four rows, the same for every peer.
 func TestSurvivalRaiseRows(t *testing.T) {
 	for raise := 1; raise <= 50; raise++ {
 		for _, tier := range []config.Survival{config.SurvivalTooEasy, config.SurvivalSuperEasy, config.SurvivalVeryEasy, config.SurvivalEasy} {
@@ -96,10 +91,8 @@ func TestSurvivalRaiseRows(t *testing.T) {
 	}
 }
 
-// The holes: a well that moves every four rows — rows 0-3 share a draw, row
-// 4 starts another — however the rows are chunked into raises; random holes
-// give every row its own; the count is floored at one and capped below the
-// width; and the same seed and ordinals always draw the same columns.
+// By default the well moves every four rows, however they are chunked into
+// raises.
 func TestSurvivalHoles(t *testing.T) {
 	const width = 10
 	whole := SurvivalHoles(width, 1, 0, 12, false, 7)
@@ -112,7 +105,7 @@ func TestSurvivalHoles(t *testing.T) {
 			t.Errorf("rows %d and %d: same well %v, want %v (%v / %v)", n-1, n, got, same, whole[n-1], whole[n])
 		}
 	}
-	// Chunked as the raises would come (3 + 1 + 4 + 4 rows): the same draws.
+	// Chunked as raises would come: the same draws.
 	var chunked [][]int
 	for _, r := range [][2]int{{0, 3}, {3, 1}, {4, 4}, {8, 4}} {
 		chunked = append(chunked, SurvivalHoles(width, 1, r[0], r[1], false, 7)...)
@@ -120,8 +113,8 @@ func TestSurvivalHoles(t *testing.T) {
 	if !reflect.DeepEqual(chunked, whole) {
 		t.Errorf("chunked raises drew %v, one raise %v", chunked, whole)
 	}
-	// Some seed moves the well from row 3 to row 4 (they are independent
-	// draws, so any seed where they differ proves the boundary).
+	// The draws are independent: any seed where rows 3 and 4 differ
+	// proves the boundary.
 	moved := false
 	for seed := uint64(1); seed < 20; seed++ {
 		h := SurvivalHoles(width, 1, 0, 5, false, seed)
@@ -135,7 +128,7 @@ func TestSurvivalHoles(t *testing.T) {
 	if !moved {
 		t.Error("the well never moves at row 4")
 	}
-	// Random holes: every row its own draw.
+	// Random holes: every row has its own draw.
 	messy := SurvivalHoles(width, 1, 0, 8, true, 7)
 	distinct := 0
 	for n := 1; n < 8; n++ {
@@ -146,7 +139,7 @@ func TestSurvivalHoles(t *testing.T) {
 	if distinct < 4 {
 		t.Errorf("random holes drew only %d changes over 8 rows: %v", distinct, messy)
 	}
-	// The count: floored at one, capped at MaxGarbageHoles and below the width.
+	// At least one, at most MaxGarbageHoles, never the whole width.
 	if got := SurvivalHoles(width, 0, 0, 1, false, 7); len(got) != 1 || len(got[0]) != config.MinSurvivalHoles {
 		t.Errorf("zero holes drew %v", got)
 	}
@@ -164,7 +157,7 @@ func TestSurvivalHoles(t *testing.T) {
 	if SurvivalHoles(width, 1, 0, 0, false, 7) != nil {
 		t.Error("no rows, but holes")
 	}
-	// The raise lands them: the bottom rows of a shrink carry exactly the holes.
+	// The bottom rows of a raise carry exactly the holes.
 	pf := NewPlayfieldWithHeight(width, 24)
 	holes := SurvivalHoles(width, 1, 0, 2, false, 7)
 	rows, topped, full := pf.ProjectShrinkCascade(2, 0, holes)

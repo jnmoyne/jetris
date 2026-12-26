@@ -6,8 +6,7 @@ import (
 	"jetris/internal/config"
 )
 
-// The SRS kick tables as the Guideline publishes them: (x, y) with +y UP.
-// rotation.go stores (dRow, dCol) = (-y, x); this test re-derives every entry.
+// The kicks as the Guideline publishes them: (x, y), +y up.
 var guidelineKicksJLSTZ = map[[2]int][][2]int{
 	{0, 1}: {{0, 0}, {-1, 0}, {-1, 1}, {0, -2}, {-1, -2}},
 	{1, 0}: {{0, 0}, {1, 0}, {1, -1}, {0, 2}, {1, 2}},
@@ -54,18 +53,16 @@ func TestSRSKickTables(t *testing.T) {
 	check("I", kicksI, guidelineKicksI)
 }
 
-// A T-spin triple: the T lies flat under an overhang, one column off a
-// three-deep slot, and turning it clockwise drops it into the slot — only the
-// 5th kick, (-1, -2) = left one and down two, fits.
+// Only the 5th kick, left one and down two, drops the T into the slot.
 func TestTSpinTripleKick(t *testing.T) {
 	pf := NewPlayfield(config.StandardWidth)
 	lock := func(r, c int) { pf.Rows[r].Cells[c] = Cell{Occupied: true, PieceType: PieceL} }
-	slotTop := pf.Height - 6 // the three-deep slot, clear of the floor
+	slotTop := pf.Height - 6 // clear of the floor
 	lock(slotTop-2, 3)       // the overhang, above the T's left cell
 	for r := slotTop; r <= slotTop+2; r++ {
 		for c := 0; c < pf.Width; c++ {
 			if c == 3 || (r == slotTop+1 && c == 4) {
-				continue // the slot (col 3) and the notch its nub fills
+				continue // the slot, and the notch the T's nub fills
 			}
 			lock(r, c)
 		}
@@ -74,26 +71,25 @@ func TestTSpinTripleKick(t *testing.T) {
 	if !CanPlace(p, pf) {
 		t.Fatal("setup: the T must fit above the slot")
 	}
-	got, ok := Rotate(p, TurnCW, pf)
+	got, _, ok := RotateKick(p, TurnCW, pf)
 	want := Piece{Type: PieceT, Orientation: 1, Row: slotTop, Col: 2}
 	if !ok || got != want {
-		t.Fatalf("T-spin triple: Rotate = %+v, %v; want %+v, true", got, ok, want)
+		t.Fatalf("T-spin triple: RotateKick = %+v, %v; want %+v, true", got, ok, want)
 	}
 }
 
-// An I lying flat on the floor stands up: the 5th kick, (+1, +2) = right one
-// and up two, is the only one that lifts it clear of the bottom edge.
+// Only the 5th kick, right one and up two, lifts the I clear of the floor.
 func TestIFloorKick(t *testing.T) {
 	pf := NewPlayfield(config.StandardWidth)
 	bottom := pf.Height - 1
-	p := Piece{Type: PieceI, Orientation: 0, Row: bottom - 1, Col: 3} // cells on the floor row
+	p := Piece{Type: PieceI, Orientation: 0, Row: bottom - 1, Col: 3} // on the floor row
 	if !CanPlace(p, pf) {
 		t.Fatal("setup: the I must lie on the floor")
 	}
-	got, ok := Rotate(p, TurnCW, pf)
+	got, _, ok := RotateKick(p, TurnCW, pf)
 	want := Piece{Type: PieceI, Orientation: 1, Row: bottom - 3, Col: 4}
 	if !ok || got != want {
-		t.Fatalf("I floor kick: Rotate = %+v, %v; want %+v, true", got, ok, want)
+		t.Fatalf("I floor kick: RotateKick = %+v, %v; want %+v, true", got, ok, want)
 	}
 	for _, c := range got.Cells() {
 		if c[0] > bottom {
@@ -102,10 +98,8 @@ func TestIFloorKick(t *testing.T) {
 	}
 }
 
-// The half turn's SRS-X kicks in the Guideline's (x, y) form, +y UP, the
-// in-place try not listed. rotation.go stores {0, 0} and then
-// (dRow, dCol) = (-y, x), as for the SRS tables; this test re-derives every
-// entry.
+// The SRS-X kicks as published, (x, y) with +y up, without the in-place try
+// that comes first.
 var srsx180JLSTZ = map[[2]int][][2]int{
 	{0, 2}: {{1, 0}, {2, 0}, {1, -1}, {2, -1}, {-1, 0}, {-2, 0}, {-1, -1}, {-2, -1}, {0, 1}, {3, 0}, {-3, 0}},
 	{1, 3}: {{0, -1}, {0, -2}, {-1, -1}, {-1, -2}, {0, 1}, {0, 2}, {-1, 1}, {-1, 2}, {1, 0}, {0, -3}, {0, 3}},
@@ -144,11 +138,8 @@ func Test180KickTables(t *testing.T) {
 	check("I", kicks180I, srsx180I)
 }
 
-// A half turn in the open turns in place and a second one turns back; the O
-// never turns; a T lying on the floor turns by the kick that lifts it a row
-// ({-1, 0}, index 9 of its table); and a flat I with no row free under it
-// cannot turn at all — 0→2 lays the bar a row lower and no kick of that row
-// goes up — while a row free under it turns it in place.
+// The T on the floor turns by kick 9, up a row. A flat I on the floor cannot
+// turn: 0→2 lays it a row lower and no kick goes up.
 func Test180Turns(t *testing.T) {
 	pf := NewPlayfield(config.StandardWidth)
 	p := Piece{Type: PieceT, Orientation: 0, Row: 10, Col: 4}
@@ -168,7 +159,7 @@ func Test180Turns(t *testing.T) {
 	if want := (Piece{Type: PieceT, Orientation: 2, Row: bottom - 2, Col: 4}); !ok || kick != 9 || got != want {
 		t.Fatalf("T on the floor: RotateKick = %+v, %d, %v; want %+v, 9, true", got, kick, ok, want)
 	}
-	floorI := Piece{Type: PieceI, Orientation: 0, Row: bottom - 1, Col: 3} // cells on the floor row
+	floorI := Piece{Type: PieceI, Orientation: 0, Row: bottom - 1, Col: 3} // on the floor row
 	if !CanPlace(floorI, pf) {
 		t.Fatal("setup: the I must lie on the floor")
 	}
@@ -183,9 +174,8 @@ func Test180Turns(t *testing.T) {
 	}
 }
 
-// twistBoard is a board drawn as the wiki draws a twist: 'G' the stack, '.'
-// empty, and any other letter the falling piece — which is not put on the
-// board; Test180Twists checks its case's piece against the letters.
+// twistBoard draws a board: 'G' is locked, any other letter is where the
+// falling piece goes, left empty.
 func twistBoard(t *testing.T, rows ...string) *Playfield {
 	t.Helper()
 	pf := NewPlayfieldWithHeight(len(rows[0]), len(rows))
@@ -199,11 +189,8 @@ func twistBoard(t *testing.T, rows ...string) *Playfield {
 	return pf
 }
 
-// The wiki's 180° twists (harddrop.com/wiki/List_of_twists, "180° Twists"),
-// each the board as the wiki draws it before the turn — the letters the
-// piece — with the piece's placement after the half turn and the kick that
-// found it. All of them are SRS-X twists: the table is what makes them, and
-// every one lands as a 180 spin (DetectSpin).
+// The wiki's 180° twists (harddrop.com/wiki/List_of_twists), each drawn as it
+// is before the turn. All land as 180 spins.
 func Test180Twists(t *testing.T) {
 	at := func(typ PieceType, o, row, col int) Piece {
 		return Piece{Type: typ, Orientation: o, Row: row, Col: col}
@@ -378,8 +365,6 @@ func Test180Twists(t *testing.T) {
 			t.Errorf("%s: RotateKick(180) = %+v, kick %d, %v; want %+v, kick %d, true", c.name, got, kick, ok, c.want, c.kick)
 			continue
 		}
-		// Every one of them is a 180 spin where it lands — and a plain
-		// twist for the scoring, were it a T that got there by a quarter turn.
 		if spin := DetectSpin(got, pf, SpinState{Rotated: true, Kick: kick, Half: true}); spin != TSpin180 {
 			t.Errorf("%s: DetectSpin = %v, want a 180 spin", c.name, spin)
 		}

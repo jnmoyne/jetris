@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -23,7 +22,6 @@ import (
 	natspkg "jetris/internal/nats"
 )
 
-// A build tree with the four files in it.
 func fakeBuild() fstest.MapFS {
 	return fstest.MapFS{
 		"index.html":   {Data: []byte("<title>landing</title>")},
@@ -33,6 +31,8 @@ func fakeBuild() fstest.MapFS {
 	}
 }
 
+func addr(s *Server) string { return fmt.Sprintf("127.0.0.1:%d", s.Port()) }
+
 func get(t *testing.T, h http.Handler, path string) *http.Response {
 	t.Helper()
 	rec := httptest.NewRecorder()
@@ -40,9 +40,8 @@ func get(t *testing.T, h http.Handler, path string) *http.Response {
 	return rec.Result()
 }
 
-// A bare GET / goes to the join link; with a query string it is the game page;
-// /index.html is the landing page itself, never bounced; the module is served
-// as wasm.
+// A bare GET / goes to the join link, with a query string it is the game page, and
+// /index.html is never bounced.
 func TestHandler(t *testing.T) {
 	h := Handler(fakeBuild(), func() string { return "http://192.168.1.20:8080/join.html?server=ws%3A%2F%2F192.168.1.20%3A4223" })
 
@@ -69,7 +68,6 @@ func TestHandler(t *testing.T) {
 		t.Fatalf("GET /nothing.here = %d, want 404", res.StatusCode)
 	}
 
-	// No join link to send to: / is the landing page.
 	h = Handler(fakeBuild(), nil)
 	res = get(t, h, "/")
 	if body, _ := io.ReadAll(res.Body); res.StatusCode != http.StatusOK || !strings.Contains(string(body), "landing") {
@@ -77,7 +75,6 @@ func TestHandler(t *testing.T) {
 	}
 }
 
-// A binary built without the browser build says so on every path.
 func TestHandlerMissingBuild(t *testing.T) {
 	empty := fstest.MapFS{".gitkeep": {}}
 	if ready(empty) {
@@ -101,8 +98,6 @@ func TestHandlerMissingBuild(t *testing.T) {
 	}
 }
 
-// Serve really listens: a free port is picked at 0, the port is reported, and
-// the handler answers there until Close.
 func TestServe(t *testing.T) {
 	s, err := Serve(0, func() string { return "http://x/join.html" }, Options{})
 	if err != nil {
@@ -113,23 +108,20 @@ func TestServe(t *testing.T) {
 		t.Fatal("no port reported")
 	}
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	res, err := client.Get("http://127.0.0.1:" + itoa(s.Port()) + "/")
+	res, err := client.Get("http://" + addr(s) + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
 	res.Body.Close()
-	// With the build embedded / redirects to the join link; without it the
-	// explanation page is served. Either way the server answers.
+	// A redirect to the join link, or the explanation of a missing build.
 	if Ready() && res.StatusCode != http.StatusFound || !Ready() && res.StatusCode != http.StatusOK {
 		t.Fatalf("GET / = %d (build embedded: %v)", res.StatusCode, Ready())
 	}
 	s.Close()
-	if _, err := client.Get("http://127.0.0.1:" + itoa(s.Port()) + "/"); err == nil {
+	if _, err := client.Get("http://" + addr(s) + "/"); err == nil {
 		t.Fatal("the server still answers after Close")
 	}
 }
-
-func itoa(n int) string { return strconv.Itoa(n) }
 
 func TestJoinLink(t *testing.T) {
 	link, err := JoinLink("http://192.168.1.20:8080/", "ws://192.168.1.20:4223", "LAN party")
@@ -139,8 +131,6 @@ func TestJoinLink(t *testing.T) {
 	if want := "http://192.168.1.20:8080/join.html?name=LAN+party&server=ws%3A%2F%2F192.168.1.20%3A4223"; link != want {
 		t.Fatalf("link = %q, want %q", link, want)
 	}
-	// A bare origin without its slash, a page URL naming index.html, and a
-	// directory without its slash.
 	for page, want := range map[string]string{
 		"https://jetris.net":            "https://jetris.net/join.html?server=wss%3A%2F%2Fdemo.nats.io%3A8443",
 		"https://jetris.net/index.html": "https://jetris.net/join.html?server=wss%3A%2F%2Fdemo.nats.io%3A8443",
@@ -164,8 +154,6 @@ func TestJoinLink(t *testing.T) {
 	}
 }
 
-// A replay's share link is the join link with the game named, under the
-// same rules: a WebSocket server, a full page URL — and a game ID.
 func TestReplayLink(t *testing.T) {
 	link, err := ReplayLink(DefaultPage, "wss://eu-central.jetris.net:4223", "Jetris EU central", "1a2b-3c4d")
 	if err != nil {
@@ -182,9 +170,6 @@ func TestReplayLink(t *testing.T) {
 	}
 }
 
-// A game's share link is the join link with the game named under &game=,
-// under the same rules — the join page then asks for a name and the game
-// takes a seat in that game on landing.
 func TestGameLink(t *testing.T) {
 	link, err := GameLink(DefaultPage, "wss://eu-central.jetris.net:4223", "Jetris EU central", "1a2b-3c4d")
 	if err != nil {
@@ -201,7 +186,7 @@ func TestGameLink(t *testing.T) {
 	}
 }
 
-// tlsClient trusts nothing — the page's certificate is its own.
+// tlsClient takes the page's own certificate.
 func tlsClient() *http.Client {
 	return &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -209,9 +194,7 @@ func tlsClient() *http.Client {
 	}
 }
 
-// With a certificate directory the page is https on its port; a plain
-// http request on the same port is redirected to the https page; Scheme
-// says so; and the certificate lands in the directory.
+// https and http on the one port, http redirected.
 func TestServeTLS(t *testing.T) {
 	dir := t.TempDir()
 	s, err := Serve(0, nil, Options{CertDir: dir, Hosts: []string{"127.0.0.1"}})
@@ -225,7 +208,7 @@ func TestServeTLS(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, certFile)); err != nil {
 		t.Fatalf("no certificate written: %v", err)
 	}
-	addr := "127.0.0.1:" + itoa(s.Port())
+	addr := addr(s)
 	client := tlsClient()
 	res, err := client.Get("https://" + addr + "/index.html")
 	if err != nil {
@@ -245,9 +228,7 @@ func TestServeTLS(t *testing.T) {
 	}
 }
 
-// A WebSocket upgrade on the https port — on any path — is proxied to the
-// backend, whose 101 comes back and whose bytes then flow both ways: a
-// hand-made handshake against an echoing backend.
+// An upgrade on any path reaches the backend, and bytes then flow both ways.
 func TestServeProxiesWebSocket(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isWebSocketUpgrade(r) {
@@ -270,7 +251,7 @@ func TestServeProxiesWebSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	addr := "127.0.0.1:" + itoa(s.Port())
+	addr := addr(s)
 	conn, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true})
 	if err != nil {
 		t.Fatal(err)
@@ -308,9 +289,7 @@ func TestServeProxiesWebSocket(t *testing.T) {
 	}
 }
 
-// The browser build's whole path: nats.go, which speaks wss:// natively,
-// through the page's proxy to an embedded nats-server's plain WebSocket
-// listener — publish, and receive.
+// The browser build's whole path, through the proxy to a real nats-server.
 func TestServeProxiesNATS(t *testing.T) {
 	srv, err := natspkg.StartEmbeddedServer(t.TempDir(), -1, -1)
 	if err != nil {
@@ -326,7 +305,7 @@ func TestServeProxiesNATS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	nc, err := nats.Connect("wss://127.0.0.1:"+itoa(s.Port()), nats.Secure(&tls.Config{InsecureSkipVerify: true}))
+	nc, err := nats.Connect("wss://"+addr(s), nats.Secure(&tls.Config{InsecureSkipVerify: true}))
 	if err != nil {
 		t.Fatalf("wss through the page: %v", err)
 	}

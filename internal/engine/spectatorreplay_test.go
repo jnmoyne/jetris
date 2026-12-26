@@ -11,18 +11,14 @@ import (
 	"jetris/internal/game"
 )
 
-// TestSpectatorReplaysFullHistory pins the spectator join path that
-// full-history retention enables: a spectator starting mid-game consumes every
-// board from the BEGINNING of the stream (no snapshot fetch), so it replays
-// the whole game — including cells that were later overwritten — and converges
-// on the live board.
+// A spectator who joins mid-game replays the whole stream, overwritten cells included, and ends on
+// the live board.
 func TestSpectatorReplaysFullHistory(t *testing.T) {
 	const gameID = "spectator-replay"
 	player, js := setupCompetitiveEngine(t, gameID)
 	ctx := context.Background()
 
-	// The stream must retain full history for the replay (and so ordered
-	// consumers can never miss an overwritten write): no per-subject cap.
+	// The replay needs the full history: no per-subject cap.
 	stream, err := js.Stream(ctx, config.GameStream(gameID))
 	if err != nil {
 		t.Fatal(err)
@@ -31,38 +27,30 @@ func TestSpectatorReplaysFullHistory(t *testing.T) {
 		t.Fatalf("game stream MaxMsgsPerSubject = %d, want unlimited", got)
 	}
 
-	// A roster entry is what the spectator's roster consumer discovers p1 by.
+	// How the spectator discovers p1.
 	if _, err := js.Publish(ctx, config.RosterSubject(gameID, "p1"), []byte(`{"player_id":"p1"}`)); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := player.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer player.Stop()
+	start(t, player)
 	waitUntil(t, 3*time.Second, func() bool {
 		return player.Playfield().ActivePieceForPlayer(0) != nil
 	}, "first piece to spawn")
 
-	// Walk the piece around so cell subjects are written and then overwritten
-	// (vacated) — history that a last-per-subject snapshot would not contain.
+	// Cells written, then vacated: a snapshot would not have them.
 	player.MoveDown()
 	player.MoveDown()
 	player.MoveLeft()
 	player.HardDrop()
 
-	// Wait for the drop to lock, then capture the locked cells the spectator
-	// must reproduce (locked cells never move; gravity may spawn and advance
-	// more pieces meanwhile, which only adds cells).
+	// Locked cells never move, so the spectator must have them all.
 	var locked map[game.CellPos]game.Cell
 	waitUntil(t, 3*time.Second, func() bool {
 		locked = lockedCells(player.Playfield())
 		return len(locked) > 0
 	}, "hard drop to lock")
 
-	// A mid-game spectator on the same game. Track everything its consumers
-	// deliver to prove the history REPLAYED: some cell subject must arrive
-	// more than once, which a last-per-subject snapshot could never produce.
+	// A subject delivered more than once proves a replay: a snapshot has one message each.
 	spec := New(js, gameID, "spec", "", config.ModeCompetitive, ModeSpectator, 0, 0, 0)
 	var mu sync.Mutex
 	perSubject := make(map[string]int)
@@ -75,10 +63,7 @@ func TestSpectatorReplaysFullHistory(t *testing.T) {
 		perSubject[subject]++
 		mu.Unlock()
 	}
-	if err := spec.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer spec.Stop()
+	start(t, spec)
 
 	waitUntil(t, 5*time.Second, func() bool {
 		mu.Lock()
@@ -93,7 +78,7 @@ func TestSpectatorReplaysFullHistory(t *testing.T) {
 		if !replayed {
 			return false
 		}
-		pf, ok := spec.OpponentPlayfields()["p1"]
+		pf, ok := spec.OpponentSnapshots()["p1"]
 		if !ok {
 			return false
 		}
@@ -107,7 +92,7 @@ func TestSpectatorReplaysFullHistory(t *testing.T) {
 	}, "spectator to replay history and converge on the locked cells")
 }
 
-// lockedCells returns the board's occupied non-active cells keyed by position.
+// lockedCells returns the board's settled cells.
 func lockedCells(pf *game.Playfield) map[game.CellPos]game.Cell {
 	out := make(map[game.CellPos]game.Cell)
 	for r := range pf.Rows {

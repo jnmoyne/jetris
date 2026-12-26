@@ -3,6 +3,7 @@ package nativeui
 import (
 	"encoding/json"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,21 +17,12 @@ import (
 	natspkg "jetris/internal/nats"
 )
 
-// A replay is loaded WHOLE before it plays. One ordered consumer reads the
-// game's slice of the replay stream end to end, and every message is decoded
-// once into a replayTimeline: the cell writes, each stamped with how long
-// after the game's start it was recorded; the countdown numbers; the line
-// clears, which the scrubber draws as its markers; and every seat's announced
-// totals, which the boards' scoreboard follows. Playback is then a pure
-// function of a single number — the playhead — so play, pause, scrub, skip
-// and speed are all just ways of moving it, and seeking BACKWARDS costs no
-// more than seeking forwards. Nothing waits on the network once the load is
-// done; nothing depends on the messages arriving at the pace they were
-// recorded at, which is what the old pacer had to reconstruct message by
-// message from the same timestamps this reads once.
+// A replay is loaded whole before it plays: every message of the recording is
+// decoded once into a replayTimeline, and playback is then a pure function of
+// the playhead. Playing, scrubbing and skipping only move it.
 
-// replayCell is one decoded cell write: where it lands, what the cell becomes,
-// and when it was recorded, relative to the timeline's origin.
+// replayCell is one decoded cell write. off, here and below, is the time since
+// the recording's clock started (replayBuilder.origin).
 type replayCell struct {
 	off      time.Duration
 	board    int32
@@ -38,53 +30,38 @@ type replayCell struct {
 	cell     game.Cell
 }
 
-// countMark is one pre-game countdown number (0 = GO!) at its recorded time.
+// countMark is one countdown number (0 = GO!).
 type countMark struct {
 	off time.Duration
 	n   int
 }
 
-// clearMark is one line clear: when it happened, how many lines went, and the
-// color index of the player who cleared them — the timeline's markers, drawn
-// in that player's board color above the scrub slider.
+// clearMark is one line clear, a marker over the scrub slider. color is a player
+// or team index.
 type clearMark struct {
 	off   time.Duration
 	color int
 	lines int
 }
 
-// replayMsg is one copied message as the recording holds it: when it was
-// recorded on the timeline's clock, its subject, its raw JSON payload and the
-// id of the atomic batch it committed in (config.ReplayBatchHeader; "" for a
-// plain single publish, or for every message of a recording copied before
-// the copy carried the id). The replay's NATS messages panel reads the
-// recording off these, transaction by transaction (replayTxn).
+// replayMsg is one message as recorded, for the NATS messages panel.
 type replayMsg struct {
 	off     time.Duration
 	subject string
 	payload string
-	batch   string
+	batch   string // its atomic batch's id, "" for a single publish (or an old copy: groupTxns)
 }
 
-// replayTxn is one transaction of the recording — the messages of one atomic
-// batch (a lock, a clear's collapse, a garbage raise), or a single publish
-// (a meta, an event, a countdown number) — at the time its first message was
-// recorded: tl.msgs[start:end]. batch is the batch's id, "" for a single
-// publish or a transaction read off the recorded pace alone (groupTxns);
-// idx its place in the recording's transactions, which picks its tint on
-// the panel so neighbouring transactions never share one.
+// replayTxn is one transaction of the recording, an atomic batch or a single
+// publish: msgs[start:end], at the time of its first message.
 type replayTxn struct {
 	off        time.Duration
 	start, end int
 	batch      string
-	idx        int
+	idx        int // its place among the transactions, which picks its tint
 }
 
-// scoreMark is one seat's cumulative totals as a line_clear (or its
-// game_over) announced them: when, whose, the board they were scored on, and
-// the sender's own score and line count so far. The scoreboard at the
-// playhead is, per seat, the last mark at or before it — what a spectator's
-// engine had folded at that moment (replayView.seek, boardSubs).
+// scoreMark is one seat's cumulative totals, as one of its events announced them.
 type scoreMark struct {
 	off          time.Duration
 	player       string
@@ -92,50 +69,30 @@ type scoreMark struct {
 	score, lines int
 }
 
-// replayTimeline is a whole recorded game in memory. cells, counts and scores
-// are sorted by off (stream order, which is timestamp order); startOff is
-// when the recorded game left its pre-game statuses, which is when the
-// countdown stops being drawn; dur is the length of the recording.
+// replayTimeline is a whole recorded game. Every slice is in off order.
 type replayTimeline struct {
 	cells    []replayCell
 	counts   []countMark
 	marks    []clearMark
 	scores   []scoreMark
-	startOff time.Duration
+	startOff time.Duration // when the game started: the countdown's end
 	dur      time.Duration
-	// msgs is every copied message of the recording, in stream order, and
-	// txns the transactions they group into (groupTxns) — what the NATS
-	// messages panel shows around the playhead (txnsAround). origin is the
-	// recorded time the timeline's clock starts at (zero for a recording
-	// with no recorded times), so a message's wall-clock time is origin +
-	// off.
-	msgs   []replayMsg
-	txns   []replayTxn
-	origin time.Time
-	// headroom is the recorded game's hidden-rows setting
-	// (config.GameMeta.ShowHeadroom, read off its meta as the copy holds
-	// it): the replay's boards then draw their headroom behind smoked glass
-	// as the players saw it.
-	headroom bool
-	// guideline is the recorded game's attack rule
-	// (config.GameMeta.GuidelineGarbage, off the same meta): what the
-	// tally values a clear's attack by.
+	msgs     []replayMsg
+	txns     []replayTxn // msgs, grouped (groupTxns)
+	// Off the game's meta: GameMeta.ShowHeadroom, and the attack rule the tally
+	// values a clear by (GameMeta.GuidelineGarbage).
+	headroom  bool
 	guideline bool
-	// stats is every seat's tally folded back off the recording's events
-	// (engine.TallyEvent, the fold every engine ran live), for the ending of
-	// a replay whose record predates the tally (replayResults); a seat that
-	// announced nothing has no entry. outOff is when each seat's game_over
-	// was recorded — where the time it played ends (finish).
+	// Every seat's tally, folded from its events as a live engine does, for a
+	// record with none of its own (replayResults); and when it topped out.
 	stats  map[string]*config.PlayerStats
 	outOff map[string]time.Duration
 }
 
-// countdownAt returns the countdown number to show at the playhead — the last
-// number recorded at or before it, while the recorded game had still not
-// started. ok is false once the game starts, so a replay scrubbed into the
-// game itself never wears a stale GO!.
+// countdownAt is the countdown number at the playhead; ok is false before the
+// first one and once the game has started.
 func (t *replayTimeline) countdownAt(head time.Duration) (n int, ok bool) {
-	if len(t.counts) == 0 || head >= t.startOff {
+	if head >= t.startOff {
 		return -1, false
 	}
 	i := sort.Search(len(t.counts), func(i int) bool { return t.counts[i].off > head })
@@ -145,33 +102,19 @@ func (t *replayTimeline) countdownAt(head time.Duration) (n int, ok bool) {
 	return t.counts[i-1].n, true
 }
 
-// txnsAround is the recording's transactions nearest the playhead: the last n
-// recorded at or before it — the ones the boards at the playhead have applied,
-// the most recent last — and the first n recorded after it, the next the tape
-// will play. Either side is shorter where the recording runs out.
+// txnsAround is the last n transactions at or before the playhead, and the first
+// n after it.
 func (t *replayTimeline) txnsAround(head time.Duration, n int) (before, after []replayTxn) {
 	i := sort.Search(len(t.txns), func(i int) bool { return t.txns[i].off > head })
 	return t.txns[max(i-n, 0):i], t.txns[i:min(i+n, len(t.txns))]
 }
 
-// groupTxns cuts a recording's messages into transactions. A recording whose
-// copy carried the batch ids (config.ReplayBatchHeader) is cut on them:
-// consecutive messages of one id are one transaction, a message with none a
-// transaction of its own. A recording copied before the ids were carried is
-// cut on the recorded pace instead, the way detectClears tells one published
-// batch from the next: consecutive CELL writes within replayBatchGap of each
-// other are one transaction (a batch's messages are stored microseconds
-// apart, the batches themselves further), and anything that is not a cell
-// write — a meta, an event, a countdown number — stands alone, since those
-// are never batched.
+// groupTxns cuts a recording's messages into transactions: by batch id, or, in a
+// copy made before it carried them, by pace. Cell writes within replayBatchGap
+// of each other are then one transaction, and everything else, which is never
+// batched, stands alone.
 func groupTxns(msgs []replayMsg) []replayTxn {
-	batched := false
-	for _, m := range msgs {
-		if m.batch != "" {
-			batched = true
-			break
-		}
-	}
+	batched := slices.ContainsFunc(msgs, func(m replayMsg) bool { return m.batch != "" })
 	isCell := func(m replayMsg) bool {
 		row, _ := natspkg.ParseCellFromSubject(m.subject)
 		return row >= 0 && !config.IsGarbageSubject(m.subject) && !config.IsTxnSubject(m.subject)
@@ -196,10 +139,8 @@ func groupTxns(msgs []replayMsg) []replayTxn {
 	return out
 }
 
-// replayMsgTime parses a copied message's ORIGINAL timestamp header
-// (nanoseconds since the Unix epoch — the replay stream itself stamps
-// copy-time timestamps, so the recorded pace lives in the header); zero when
-// absent or malformed.
+// replayMsgTime is when a copied message was first published, from its header (the
+// replay stream's own timestamps are the copy's); zero when absent or malformed.
 func replayMsgTime(msg jetstream.Msg) time.Time {
 	ns, err := strconv.ParseInt(msg.Headers().Get(config.ReplayTsHeader), 10, 64)
 	if err != nil || ns <= 0 {
@@ -208,55 +149,39 @@ func replayMsgTime(msg jetstream.Msg) time.Time {
 	return time.Unix(0, ns)
 }
 
-// replayBuilder decodes one game's replay messages into a replayTimeline as
-// they are delivered. It carries the board geometry (the same set the screen
-// draws) so a cell subject can be resolved to a board slot once, at load, and
-// never again while the replay plays.
+// replayBuilder decodes a game's replay messages into a replayTimeline.
 type replayBuilder struct {
 	rec      config.ArchiveRecord
 	boards   []*replayBoard // geometry only — never written
 	byPlayer map[string]int
 	tl       replayTimeline
-	origin   time.Time // recorded time the timeline's clock starts at
+	origin   time.Time // when the timeline's clock starts
 	started  bool      // an in_progress (or later) meta has been seen
 	n        int       // messages taken in
-	// cellMsg is, for each of tl.cells, the index in tl.msgs of the message
-	// it was decoded from: finish gives the cells of one transaction one
-	// time (snapCells).
+	// cellMsg is, for each of tl.cells, the index in tl.msgs of its message
+	// (snapCells).
 	cellMsg []int
-	// lastTotals is each seat's cumulative totals as its last event carried
-	// them — the fold's delta rule (engine.foldTotals): an event that moves
-	// nothing is one already tallied.
+	// lastTotals is each seat's last {score, lines}: an event that moves
+	// nothing has been tallied already.
 	lastTotals map[string][2]int
 }
 
-// newReplayBuilder starts a builder for one game's recording; height is the
-// boards' total rows, measured off the replay stream by the loader (the
-// builder's geometry and the view's must agree, or a cell would land on the
-// wrong board or off it).
+// newReplayBuilder takes the boards' total rows, as the view has them.
 func newReplayBuilder(rec config.ArchiveRecord, height int) *replayBuilder {
 	boards, byPlayer := newReplayBoards(rec, height)
 	return &replayBuilder{rec: rec, boards: boards, byPlayer: byPlayer, lastTotals: map[string][2]int{},
 		tl: replayTimeline{startOff: -1, stats: map[string]*config.PlayerStats{}, outOff: map[string]time.Duration{}}}
 }
 
-// add takes one copied message. ts is its ORIGINAL recorded time; the message
-// that starts the game — the countdown's first number, or failing that the
-// first cell write — sets the timeline's clock, so the lobby wait before it
-// (the game's creation, the roster joins, the readying up) is simply prelude
-// that never reaches the timeline, and anything recorded during it that DOES
-// matter (a board written before the count) sits at zero, where a replay
-// opens. batch is the id of the atomic batch the message committed in, as
-// the copy carries it (config.ReplayBatchHeader), or "". Every message is
-// kept as the NATS messages panel shows it, whatever it decodes to.
+// add takes one message, at its original time. The clock starts at the first
+// countdown number, or failing that the first cell write; what came before it
+// sits at zero.
 func (b *replayBuilder) add(subject string, data []byte, ts time.Time, batch string) {
 	b.n++
 	b.decode(subject, data, ts)
 	b.tl.msgs = append(b.tl.msgs, replayMsg{off: b.offset(ts), subject: subject, payload: string(data), batch: batch})
 }
 
-// decode folds one message into the timeline's cells, counts, marks, scores
-// and tally — everything but the message itself.
 func (b *replayBuilder) decode(subject string, data []byte, ts time.Time) {
 	gameID := b.rec.GameID
 	switch subject {
@@ -268,10 +193,8 @@ func (b *replayBuilder) decode(subject string, data []byte, ts time.Time) {
 			return
 		}
 		if len(b.tl.counts) == 0 && !ts.IsZero() {
-			// The countdown IS the game starting, so it takes the clock even
-			// from cells recorded before it: a board written during the lobby
-			// (a rejoin's catch-up, a seeded board) is the board the game
-			// opens on, and it belongs at zero, not at a negative time.
+			// It takes the clock even from cells recorded before it: they are
+			// the board the game opens on.
 			b.origin = ts
 			for i := range b.tl.cells {
 				b.tl.cells[i].off = 0
@@ -287,14 +210,11 @@ func (b *replayBuilder) decode(subject string, data []byte, ts time.Time) {
 		if err := json.Unmarshal(data, &meta); err != nil {
 			return
 		}
-		b.tl.headroom = meta.ShowHeadroom // the settings ride every meta of the game
+		b.tl.headroom = meta.ShowHeadroom
 		b.tl.guideline = meta.GuidelineGarbage
 		if preStartStatus(string(meta.Status)) || b.started {
 			return
 		}
-		// The status that ends the countdown, at the moment it was recorded:
-		// the same rule the live screen uses (countdownVisible), read off the
-		// recording instead of off a running game.
 		b.started = true
 		b.tl.startOff = b.offset(ts)
 		return
@@ -316,15 +236,12 @@ func (b *replayBuilder) decode(subject string, data []byte, ts time.Time) {
 		}
 		c.off = b.offset(ts)
 		b.tl.cells = append(b.tl.cells, c)
-		b.cellMsg = append(b.cellMsg, len(b.tl.msgs)) // add appends the message right after
+		b.cellMsg = append(b.cellMsg, len(b.tl.msgs)) // add appends it next
 	}
 }
 
-// tally folds one event into its sender's stats, the way every engine
-// folded it live (engine.TallyEvent behind foldTotals' delta rule): a
-// line_clear that moves the sender's totals is a lock to count, one that
-// moves nothing is a replay of one counted, and a game_over counts only
-// the sender's pieces and marks where their time ends.
+// tally folds one event into its sender's stats, as every engine did live
+// (engine.TallyEvent behind foldTotals' delta rule).
 func (b *replayBuilder) tally(ev engine.GameEvent, off time.Duration) {
 	last := b.lastTotals[ev.PlayerID]
 	ds, dl := ev.TotalScore-last[0], ev.TotalLines-last[1]
@@ -346,8 +263,7 @@ func (b *replayBuilder) tally(ev engine.GameEvent, off time.Duration) {
 	}
 }
 
-// offset places a recorded time on the timeline's clock. A message recorded
-// before the origin — or with no recorded time at all — sits at zero.
+// offset is a recorded time on the timeline's clock, never negative.
 func (b *replayBuilder) offset(ts time.Time) time.Duration {
 	if ts.IsZero() || b.origin.IsZero() || ts.Before(b.origin) {
 		return 0
@@ -355,10 +271,6 @@ func (b *replayBuilder) offset(ts time.Time) time.Duration {
 	return ts.Sub(b.origin)
 }
 
-// finish closes the timeline: its length, the clears a competitive recording
-// from before its boards announced them has to be read off the boards
-// themselves, and the countdown's end for a recording that never carried the
-// meta that started it.
 func (b *replayBuilder) finish() *replayTimeline {
 	t := &b.tl
 	t.txns = groupTxns(t.msgs)
@@ -366,22 +278,18 @@ func (b *replayBuilder) finish() *replayTimeline {
 	if n := len(t.cells); n > 0 {
 		t.dur = t.cells[n-1].off
 	}
-	if n := len(t.counts); n > 0 && t.counts[n-1].off > t.dur {
-		t.dur = t.counts[n-1].off
+	if n := len(t.counts); n > 0 {
+		t.dur = max(t.dur, t.counts[n-1].off)
 	}
-	if n := len(t.scores); n > 0 && t.scores[n-1].off > t.dur {
-		t.dur = t.scores[n-1].off // the last totals — a game_over's — count at the end
+	if n := len(t.scores); n > 0 {
+		t.dur = max(t.dur, t.scores[n-1].off)
 	}
-	if t.startOff < 0 {
-		// No recorded in_progress meta: the countdown ends where the game's
-		// first cell write begins.
+	if t.startOff < 0 { // no meta recorded the start: the first cell write is it
 		t.startOff = t.dur
 		if len(t.cells) > 0 {
 			t.startOff = t.cells[0].off
 		}
 	}
-	// How long each seat played: from the start to its recorded game_over,
-	// or to the end of the recording for a seat that never announced one.
 	for id, st := range t.stats {
 		end := t.dur
 		if off, ok := t.outOff[id]; ok {
@@ -390,47 +298,30 @@ func (b *replayBuilder) finish() *replayTimeline {
 		st.PlayedMs = max(end-t.startOff, 0).Milliseconds()
 	}
 	if b.rec.Mode == config.ModeCompetitive {
-		// Competitive boards announce their clears like every other board
-		// now; a recording from before they did has only its boards to read
-		// them off. Board by board: the events' word where there is any,
-		// the board's own account where there is none.
 		t.marks = mergeClearMarks(t.marks, detectClears(t.cells, b.boards), len(b.boards))
 	}
 	sort.SliceStable(t.marks, func(i, j int) bool { return t.marks[i].off < t.marks[j].off })
 	sort.SliceStable(t.scores, func(i, j int) bool { return t.scores[i].off < t.scores[j].off })
-	t.origin = b.origin
 	return t
 }
 
-// snapCells gives every cell of one transaction — an atomic batch: a lock,
-// a clear's collapse, a garbage raise — the time of the transaction's first
-// message. The batch's messages were recorded microseconds apart, and seek
-// paints every cell at or before the playhead: left at their own times, a
-// frame whose playhead fell inside a batch painted it half applied — the
-// stack above a clear already dropped onto rows still standing full. With
-// one time a batch, a frame shows a board from before it or after it, as
-// every reader of the stream saw it. The cells stay sorted: a batch's
-// messages are consecutive, and none moves earlier than the batch's first.
+// snapCells gives every cell of a transaction the time of its first message, so
+// that no playhead shows a batch half applied. The cells stay sorted: a batch's
+// messages are consecutive.
 func (b *replayBuilder) snapCells() {
 	t := &b.tl
 	x := 0
 	for i := range t.cells {
-		m := b.cellMsg[i]
-		for x < len(t.txns) && t.txns[x].end <= m {
+		for t.txns[x].end <= b.cellMsg[i] { // the transactions cover every message
 			x++
 		}
-		if x < len(t.txns) && t.txns[x].start <= m {
-			t.cells[i].off = t.txns[x].off
-		}
+		t.cells[i].off = t.txns[x].off
 	}
 }
 
-// mergeClearMarks is a competitive recording's markers: a board that
-// announced its clears (line_clear events, every recording since competitive
-// boards publish them) keeps those, a board that did not keeps what
-// detectClears read off it — so an older recording plays back exactly as it
-// did, and a newer one takes the events' word, which knows a clear from a
-// batch that merely looks like one.
+// mergeClearMarks is a competitive recording's markers: the announced ones, and
+// for a board that announced none (competitive boards once did not) those
+// detected on it.
 func mergeClearMarks(events, detected []clearMark, boards int) []clearMark {
 	announced := make([]bool, boards)
 	for _, m := range events {
@@ -438,7 +329,7 @@ func mergeClearMarks(events, detected []clearMark, boards int) []clearMark {
 			announced[m.color] = true
 		}
 	}
-	out := append([]clearMark(nil), events...)
+	out := slices.Clone(events)
 	for _, m := range detected {
 		if m.color < 0 || m.color >= boards || !announced[m.color] {
 			out = append(out, m)
@@ -447,16 +338,12 @@ func mergeClearMarks(events, detected []clearMark, boards int) []clearMark {
 	return out
 }
 
-// decodeCell resolves one copied cell subject to a board slot and unmarshals
-// its payload. The copied subjects keep the game-stream tail under the replay
-// prefix:
+// decodeCell decodes a cell write, false for any other message. The subjects are
+// the game stream's under the replay prefix:
 //
 //	jetris.replay.<id>.playfield.cell.<r>.<c>              (cooperative)
 //	jetris.replay.<id>.player.<pid>.playfield.cell.<r>.<c> (competitive)
 //	jetris.replay.<id>.team.<t>.playfield.cell.<r>.<c>     (teams)
-//
-// Everything else — the roster, the events, the garbage and txn registers —
-// is not a cell and never reaches a board.
 func (b *replayBuilder) decodeCell(subject string, data []byte) (replayCell, bool) {
 	if config.IsGarbageSubject(subject) || config.IsTxnSubject(subject) {
 		return replayCell{}, false
@@ -480,7 +367,7 @@ func (b *replayBuilder) decodeCell(subject string, data []byte) (replayCell, boo
 			boardIdx = i
 		}
 	case "team":
-		if t, err := strconv.Atoi(tokens[4]); err == nil && t >= 0 && t < len(b.boards) {
+		if t, err := strconv.Atoi(tokens[4]); err == nil {
 			boardIdx = t
 		}
 	}
@@ -498,13 +385,8 @@ func (b *replayBuilder) decodeCell(subject string, data []byte) (replayCell, boo
 	return replayCell{board: int32(boardIdx), row: int32(row), col: int32(col), cell: cell}, true
 }
 
-// decodeEvent reads a game event off its copied subject —
-// jetris.replay.<id>.events.<kind>.<player> — when it is one of the two the
-// timeline is built from: a line_clear, which every mode publishes for every
-// lock that scored (its cleared rows make the scrubber's markers, the
-// sender's cumulative totals the scoreboard), and a game_over, which carries
-// the sender's last totals. The kind is the subject's, and so is the sender
-// where the payload names none.
+// decodeEvent decodes a line_clear or a game_over, false for any other message.
+// Their subject is jetris.replay.<id>.events.<kind>.<player>.
 func (b *replayBuilder) decodeEvent(subject string, data []byte) (engine.GameEvent, bool) {
 	tokens := strings.Split(subject, ".")
 	if len(tokens) < 6 || tokens[3] != "events" {
@@ -525,10 +407,8 @@ func (b *replayBuilder) decodeEvent(subject string, data []byte) (engine.GameEve
 	return ev, true
 }
 
-// eventBoard is the board an event's sender scored on: their own in
-// competitive (byPlayer, the boards standing in sorted-name order), their
-// team's in teams, the one shared board otherwise; -1 for a sender the
-// record does not seat.
+// eventBoard is the board an event's sender scored on, -1 for one the record does
+// not seat.
 func (b *replayBuilder) eventBoard(ev engine.GameEvent) int {
 	switch b.rec.Mode {
 	case config.ModeCompetitive:
@@ -545,10 +425,8 @@ func (b *replayBuilder) eventBoard(ev engine.GameEvent) int {
 	return 0
 }
 
-// eventColor is the color index a clear's marker wears: the board's own on
-// a competitive or team board (the sender's, their team's), and on the crew's
-// shared board the clearing player's — the one the cells they lock wear
-// (the event's seat index, where the recording carries it).
+// eventColor is the color of a clear's marker: the board's, or on a crew's shared
+// board the player's.
 func (b *replayBuilder) eventColor(ev engine.GameEvent) int {
 	if b.rec.Mode == config.ModeCooperative {
 		return ev.PlayerIdx
@@ -556,38 +434,21 @@ func (b *replayBuilder) eventColor(ev engine.GameEvent) int {
 	return b.eventBoard(ev)
 }
 
-// replayBatchGap separates one PUBLISHED BATCH from the next when clears are
-// read off the boards. A batch — a lock, a clear's collapse, a garbage raise —
-// is written to the stream in one go, its messages microseconds apart, while
-// consecutive batches are the better part of a millisecond apart or more. This
-// sits an order of magnitude above the first and below the second.
+// replayBatchGap tells one published batch from the next by the recorded pace: a
+// batch's messages are stored microseconds apart, the batches at least most of a
+// millisecond.
 const replayBatchGap = 300 * time.Microsecond
 
-// replayLockCells is the most cells one lock can add, and so the most a batch
-// that carries BOTH a lock and the clear it triggered can hide from the
-// measurement below.
+// replayLockCells is the most cells one lock adds.
 const replayLockCells = 4
 
-// detectClears finds the line clears of a competitive recording from before
-// competitive boards announced them — the boards are the only record of
-// them (mergeClearMarks keeps its word for exactly those boards).
-//
-// It replays the cells onto scratch boards and watches ONE number per board,
-// batch by batch: how many cells the board holds. A falling piece never moves
-// that number (its cells are Active and hold nothing); locking a piece adds
-// four; a garbage raise adds whole rows at the bottom and can only push as
-// many cells off the top as it added, so it can never end a batch DOWN. Only a
-// clear takes cells away, and it takes exactly one row's worth per line — the
-// four a lock in the same batch had just added included, which is why the
-// measurement runs from the batch's peak to where it settles, and why the
-// distance is a row's width per line whatever the piece was or wherever it
-// landed. A batch that ends up holding more adversarial cells than it started
-// with is a raise, and is left alone: on a board stacked to the ceiling a
-// raise does lose cells off the top, and those are not a clear.
+// detectClears finds the line clears of boards that announced none, by counting
+// how many cells each board holds, batch by batch. A falling piece does not
+// change that (its cells are active, not occupied), a lock adds four, a garbage
+// raise adds rows, and only a clear takes cells away: a row's width per line,
+// from the batch's peak, since the same batch may hold the lock. A batch that
+// gained adversarial cells is a raise, whatever it pushed off the top.
 func detectClears(cells []replayCell, boards []*replayBoard) []clearMark {
-	if len(boards) == 0 {
-		return nil
-	}
 	scratch := make([]*replayBoard, len(boards))
 	for i, b := range boards {
 		scratch[i] = newReplayBoard(b.label, b.idx, b.width, b.height, b.visibleStart)
@@ -596,9 +457,9 @@ func detectClears(cells []replayCell, boards []*replayBoard) []clearMark {
 		open    bool
 		startAt time.Duration
 		lastAt  time.Duration
-		dropAt  time.Duration // the last write that took a cell away: when the row went
-		peak    int           // the most cells the board held during the batch
-		adv0    int           // adversarial cells it started with
+		dropAt  time.Duration // the last write that took a cell away
+		peak    int           // the most cells the board held
+		adv0    int           // adversarial cells at the start
 	}
 	batches := make([]batch, len(boards))
 	held := make([]int, len(boards))
@@ -612,24 +473,18 @@ func detectClears(cells []replayCell, boards []*replayBoard) []clearMark {
 		}
 		b.open = false
 		if adv[i] > b.adv0 {
-			return // a raise: what it took off the top it had just added at the bottom
+			return
 		}
 		w := boards[i].width
 		drop := b.peak - held[i]
-		if drop < w/2 {
-			return
-		}
 		lines := int(math.Round(float64(drop) / float64(w)))
 		if lines < 1 || lines > 4 || abs(drop-lines*w) > replayLockCells {
-			return // neither a clear nor a clear plus its lock: leave it alone
+			return
 		}
 		out = append(out, clearMark{off: max(b.dropAt, b.startAt), color: boards[i].idx, lines: lines})
 	}
 	for _, c := range cells {
 		i := int(c.board)
-		if i < 0 || i >= len(scratch) {
-			continue
-		}
 		if batches[i].open && c.off-batches[i].lastAt > replayBatchGap {
 			endBatch(i)
 		}
@@ -644,7 +499,7 @@ func detectClears(cells []replayCell, boards []*replayBoard) []clearMark {
 			held[i]++
 		case old.Occupied && !c.cell.Occupied:
 			held[i]--
-			batches[i].dropAt = c.off // the collapse: where the marker goes
+			batches[i].dropAt = c.off
 		}
 		if old.Occupied && old.Adversarial {
 			adv[i]--

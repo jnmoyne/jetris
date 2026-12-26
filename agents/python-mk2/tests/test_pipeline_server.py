@@ -1,4 +1,4 @@
-"""The batch pipeline against a live JetStream server."""
+"""The batch pipeline, on a live server."""
 
 import pytest
 from conftest import needs_server
@@ -7,28 +7,26 @@ from server_helpers import ServerEnv, assert_converged
 from python_mk2 import jsx
 from python_mk2.consts import MODE_COOPERATIVE, PUB_OPTIMISTIC
 from python_mk2.path import Active
-from python_mk2.wire import CellUpd
+from python_mk2.wire import CellUpd, active_cell
 
 pytestmark = needs_server
 
 
 @pytest.mark.parametrize("board", ["competitive", "shared"])
 async def test_pipelined_moves(board):
-    """A run of piece moves through the optimistic pipeline without awaiting
-    the individual acks, on a competitive board (no expectation on in-flight
-    cells) and a shared one (predicted expectations), settled: the stream
-    holds exactly the final position with the write-through sequences
-    reconciled to the actual ones."""
+    """Moves that never await their acks, on a board of our own (no expectations) and a
+    shared one (predicted ones), settle on exactly the final position and the actual
+    sequences."""
     async with ServerEnv() as env:
         g = await env.pipeline_test_game(PUB_OPTIMISTIC)
         if board == "shared":
             g.mode = MODE_COOPERATIVE
         async with g.mu:
             p = Active(2, 0, 2, g.spawn_c)
-            await g.publish_batch([CellUpd(c, g.active_payload(p)) for c in p.cells()], True)
+            await g.publish_batch([CellUpd(c, active_cell(p, g.idx)) for c in p.cells()], True)
             g.piece = p
 
-            # A whole walk, pipelined: rotate, three shifts, two gravity rows.
+            # Rotate, three shifts, two gravity rows.
             steps = [
                 Active(p.pt, 1, p.row, p.col),
                 Active(p.pt, 1, p.row, p.col + 1),
@@ -46,27 +44,21 @@ async def test_pipelined_moves(board):
 
 
 async def test_pipeline_repair():
-    """A pipelined batch lost on purpose (a cell the next move's CAS covers
-    is rewritten behind the agent's back) with more batches pipelined behind
-    the loss: the settle repairs the board back to one consistent piece,
-    stream truth adopted, every stray vacated, sequences exact."""
+    """A batch lost with more pipelined behind it: the settle brings the board back to
+    one consistent piece, the stream's."""
     async with ServerEnv() as env:
         g = await env.pipeline_test_game(PUB_OPTIMISTIC)
         async with g.mu:
-            p = Active(1, 0, 2, g.spawn_c)  # O piece: 2x2, easy geometry
-            await g.publish_batch([CellUpd(c, g.active_payload(p)) for c in p.cells()], True)
+            p = Active(1, 0, 2, g.spawn_c)  # an O
+            await g.publish_batch([CellUpd(c, active_cell(p, g.idx)) for c in p.cells()], True)
             g.piece = p
 
-            # Sabotage: the cell the first down-move writes into gets a value
-            # the agent has never seen, so the move's expectation (0) loses
-            # its CAS.
-            sab = (p.row + 2, p.col)  # O occupies rows p.row..p.row+1
+            # Rewrite the cell the first down-move goes to: its expectation (0) loses its CAS.
+            sab = (p.row + 2, p.col)  # the O is on rows p.row and p.row+1
             await jsx.js_publish(env.nc, g.cell_subject(sab), b'{"o":true,"t":3}')
 
-            # Three pipelined down-moves: the first is lost, the two behind
-            # it are poisoned (computed assuming it committed). A move may
-            # already observe the break: its False return means the
-            # settle+repair ran inside it.
+            # The first is lost, and the two behind it with it. A move that returns False has
+            # seen the break and run the settle and repair itself.
             repaired = False
             for i in range(1, 4):
                 if not await g.publish_piece_move(Active(p.pt, p.orient, p.row + i, p.col)):

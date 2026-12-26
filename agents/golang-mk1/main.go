@@ -1,8 +1,7 @@
-// Command golang-mk1 is a self-contained Jetris agent: a Go program that plays
-// competitive Jetris by speaking the wire protocol in ../../jetris-agent-guide.md
-// directly against NATS/JetStream, depending on NOTHING in the jetris repo. It
-// is a Go sibling of the example-python agent, but with the repo agent's strong
-// Dellacherie planner (see planner.go) and its easy/medium/hard difficulties.
+// Command golang-mk1 is a self-contained Jetris agent: it speaks the wire
+// protocol of ../../jetris-agent-guide.md directly against NATS/JetStream and
+// depends on nothing in the jetris repo. A Dellacherie planner (planner.go)
+// with easy/medium/hard difficulties.
 //
 // Usage:
 //
@@ -28,6 +27,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -76,19 +76,20 @@ func main() {
 		return
 	}
 
+	usage := func(format string, args ...any) {
+		fmt.Fprintf(os.Stderr, format+"\n", args...)
+		os.Exit(2)
+	}
 	diff, err := validDifficulty(*difficulty)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
+		usage("%v", err)
 	}
 	pub, err := parsePublishMode(*publish)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
+		usage("%v", err)
 	}
 	if *join != "" && *create {
-		fmt.Fprintln(os.Stderr, "--join and --create are mutually exclusive")
-		os.Exit(2)
+		usage("--join and --create are mutually exclusive")
 	}
 	var host *hosting
 	if *create {
@@ -100,36 +101,28 @@ func main() {
 		case "teams":
 			mode = modeTeams
 		default:
-			fmt.Fprintf(os.Stderr, "unknown mode %q (want cooperative, competitive or teams)\n", *modeStr)
-			os.Exit(2)
+			usage("unknown mode %q (want cooperative, competitive or teams)", *modeStr)
 		}
 		if normalizeBag(*bag) != *bag {
-			fmt.Fprintf(os.Stderr, "--bag %q is not a bag kind: use double, none, or leave it unset for the 7-bag\n", *bag)
-			os.Exit(2)
+			usage("--bag %q is not a bag kind: use double, none, or leave it unset for the 7-bag", *bag)
 		}
 		if normalizeSurvival(*survival) != *survival {
-			fmt.Fprintf(os.Stderr, "--survival %q is not a tier: use too_easy, super_easy, very_easy, easy, normal or hard, or leave it unset\n", *survival)
-			os.Exit(2)
+			usage("--survival %q is not a tier: use too_easy, super_easy, very_easy, easy, normal or hard, or leave it unset", *survival)
 		}
 		if *survival != "" && mode != modeCooperative {
-			fmt.Fprintln(os.Stderr, "--survival is a single playfield's game: use it with --mode cooperative")
-			os.Exit(2)
+			usage("--survival is a single playfield's game: use it with --mode cooperative")
 		}
-		// A name is the game's ID, so it has to be one: something a stream
-		// name, a subject and a KV key all take (gameName), and not "lobby",
-		// which the chat stream and the voice rooms keep for the lobby's own
-		// channels.
-		if gn := gameName(*gameNameFlag); *gameNameFlag != "" && gn == "" {
-			fmt.Fprintf(os.Stderr, "--game-name %q has nothing a game ID can be made of: use letters, digits, - or _\n", *gameNameFlag)
-			os.Exit(2)
-		} else if strings.EqualFold(gn, "lobby") {
-			fmt.Fprintln(os.Stderr, "--game-name lobby is reserved: it is what the lobby's own chat and voice channels go by")
-			os.Exit(2)
+		// "lobby" is taken: the lobby's own chat and voice channels go by it.
+		id := gameName(*gameNameFlag)
+		if *gameNameFlag != "" && id == "" {
+			usage("--game-name %q has nothing a game ID can be made of: use letters, digits, - or _", *gameNameFlag)
+		} else if strings.EqualFold(id, "lobby") {
+			usage("--game-name lobby is reserved: it is what the lobby's own chat and voice channels go by")
 		}
-		host = &hosting{gameName: gameName(*gameNameFlag), mode: mode, players: *players, teams: *teams, extraCols: *extraCols, maxAgents: *maxAgents, next: *next, holes: *holes, random: *randomHoles, guideline: *guideline, hold: *hold, split: *splitPieces, bag: *bag,
+		host = &hosting{gameName: id, mode: mode, players: *players, teams: *teams, extraCols: *extraCols, maxAgents: *maxAgents, next: *next, holes: *holes, random: *randomHoles, guideline: *guideline, hold: *hold, split: *splitPieces, bag: *bag,
 			extraRows: *extraRows, lineGoal: *lineGoal, single: *individual, survival: *survival, pauseAlone: *pauseAlone}
 		if *preset {
-			// The same rules the GUI's "Modern" radio picks (config.ModernRules).
+			// The GUI's "Modern" radio (config.ModernRules).
 			host.next, host.holes, host.random, host.guideline, host.hold, host.bag = maxNextCount, 1, false, true, true, bagSingle
 		}
 	}
@@ -159,24 +152,10 @@ func main() {
 	}
 }
 
-// runSelftest exercises the pieces of the agent that need no server: RNG parity
-// with the game's sequence, and a sanity check that the planner clears a line
-// it is handed.
+// runSelftest checks, without a server, the RNG against the game's own
+// sequences and that the planner clears a line it is handed.
 func runSelftest() {
-	fixtures := map[uint64][]int{
-		42:    {2, 3, 4, 1, 0, 5, 6, 6, 0, 5, 4, 2, 3, 1, 2, 1, 4, 3, 6, 5, 0},
-		12345: {6, 3, 2, 1, 0, 4, 5, 0, 1, 5, 3, 2, 6, 4, 3, 6, 4, 2, 5, 1, 0},
-	}
-	for seed, seq := range fixtures {
-		for i, want := range seq {
-			if got := pieceAt(seed, i); got != want {
-				log.Fatalf("RNG mismatch seed %d index %d: %d != %d", seed, i, got, want)
-			}
-		}
-	}
-	// The teams-mode piece split (meta split_pieces): the same fixtures the
-	// repo's internal/rng produces, plus the rule the deal must always keep —
-	// all seven types dealt out, nobody empty-handed.
+	// The piece split (meta split_pieces), against internal/rng's fixtures.
 	splitFixtures := map[uint64]map[int][][]int{
 		42:    {2: {{0, 1, 4}, {2, 3, 5, 6}}, 3: {{0, 4, 5}, {2, 3}, {1, 6}}},
 		12345: {2: {{0, 1, 2, 5}, {3, 4, 6}}, 3: {{1, 2}, {0, 5, 6}, {3, 4}}},
@@ -185,20 +164,18 @@ func runSelftest() {
 		for seats, want := range bySeats {
 			got := pieceSets(seed, seats)
 			for slot := range want {
-				if len(got[slot]) != len(want[slot]) {
+				if !slices.Equal(got[slot], want[slot]) {
 					log.Fatalf("split mismatch seed %d seats %d slot %d: %v != %v", seed, seats, slot, got[slot], want[slot])
-				}
-				for i := range want[slot] {
-					if got[slot][i] != want[slot][i] {
-						log.Fatalf("split mismatch seed %d seats %d slot %d: %v != %v", seed, seats, slot, got[slot], want[slot])
-					}
 				}
 			}
 		}
 	}
-	// The bag rule (meta bag): the double bag and no bag against the fixtures
-	// internal/rng's TestBagFixtures pins — the same seeds, dealt two more ways.
+	// The bag rule (meta bag), against internal/rng's TestBagFixtures.
 	bagFixtures := map[string]map[uint64][]int{
+		bagSingle: {
+			42:    {2, 3, 4, 1, 0, 5, 6, 6, 0, 5, 4, 2, 3, 1, 2, 1, 4, 3, 6, 5, 0},
+			12345: {6, 3, 2, 1, 0, 4, 5, 0, 1, 5, 3, 2, 6, 4, 3, 6, 4, 2, 5, 1, 0},
+		},
 		bagDouble: {
 			42:    {6, 5, 2, 3, 0, 3, 2, 4, 1, 4, 0, 1, 6, 5, 4, 5, 4, 1, 3, 1, 3, 6, 0, 2, 5, 6, 0, 2},
 			12345: {3, 5, 4, 0, 3, 0, 6, 1, 6, 1, 5, 2, 2, 4, 4, 4, 1, 1, 0, 2, 0, 3, 5, 6, 6, 5, 3, 2},
@@ -233,8 +210,7 @@ func runSelftest() {
 			}
 		}
 	}
-	// A board one cell short of a full bottom row: dropping an I flat into the
-	// gap must clear it, which the planner should prefer.
+	// A bottom row four cells short: an I dropped flat must clear it.
 	g := newGrid(24, width)
 	for c := 0; c < width; c++ {
 		if c < 3 || c > 6 {

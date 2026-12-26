@@ -10,9 +10,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// sharedTestPeer is a second Game on g0's board — another seat, its own
-// Agent on the same connection — for tests of two agents on one stream and
-// one blackboard.
+// sharedTestPeer is another seat on g0's board, with its own Agent.
 func sharedTestPeer(t *testing.T, ctx context.Context, g0 *Game, seat int) *Game {
 	t.Helper()
 	a := &Agent{nc: g0.a.nc, js: g0.a.js, name: fmt.Sprintf("peer%d", seat), pub: pubPessimistic,
@@ -26,12 +24,11 @@ func sharedTestPeer(t *testing.T, ctx context.Context, g0 *Game, seat int) *Game
 	}
 	g.w, g.h = g0.w, g0.h
 	g.spawnC = g.spawnColumn(nil)
-	g.pub = pubPessimistic
 	return g
 }
 
-// withBlackboard gives the games a private blackboard bucket and their
-// coordinators, and starts their claim watches (they end with ctx).
+// withBlackboard gives the games a private blackboard bucket and starts their
+// claim watches.
 func withBlackboard(t *testing.T, ctx context.Context, games ...*Game) string {
 	t.Helper()
 	bucket := "JETRIS_BLACKBOARD_TEST_" + randID(6)
@@ -41,9 +38,9 @@ func withBlackboard(t *testing.T, ctx context.Context, games ...*Game) string {
 		if err != nil {
 			t.Fatal(err)
 		}
-		g.a.setBlackboard(kv)
+		g.a.bb = kv
 		b := boardName(g.mode, g.team, g.individual, g.seatsOnPF)
-		g.coord = &coordinator{board: b, key: claimKey(g.id, b, g.idx), watch: g.id + "." + b + ".*"}
+		g.coord = &coordinator{key: claimKey(g.id, b, g.idx), watch: g.id + "." + b + ".*"}
 		go g.claimWatch(ctx)
 	}
 	t.Cleanup(func() { _ = games[0].a.js.DeleteKeyValue(context.Background(), bucket) })
@@ -55,12 +52,12 @@ func testClaim(g *Game, col int) claim {
 	return g.claimFor(p, placement{orient: 0, col: col, dropRow: 21, dest: pieceCells(2, 0, 21, col)}, phasePlanned, 100*time.Millisecond)
 }
 
-// Two agents' claims reach both in the bucket's revision order, each
-// agent's own echo included; a claim's TTL takes it off both.
+// Two agents' claims reach both in revision order, each one's own echo
+// included; the TTL takes them off both.
 func TestClaimsAreSeenInRevisionOrder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	g := sharedTestGame(t, ctx, modeCooperative, 0, 2)
+	g := sharedTestGame(t, ctx, modeCooperative)
 	h := sharedTestPeer(t, ctx, g, 1)
 	bucket := withBlackboard(t, ctx, g, h)
 
@@ -86,7 +83,6 @@ func TestClaimsAreSeenInRevisionOrder(t *testing.T) {
 			t.Errorf("%s's claims: %+v / %+v", x.a.name, a, b)
 		}
 	}
-	// A claim with a short TTL vanishes from both within a few seconds.
 	short, _ := json.Marshal(testClaim(h, 9))
 	if _, err := h.a.js.Publish(ctx, "$KV."+bucket+"."+h.coord.key, short, jetstream.WithMsgTTL(time.Second)); err != nil {
 		t.Fatal(err)

@@ -5,11 +5,8 @@ import (
 	"time"
 )
 
-// TestPlayfieldLines mirrors the GUI's goal rule: the crew's board counts
-// every seat's lines (ours included), a team's board its members', a
-// competitive board its player's — and the crossing decides the verdict
-// once: the crew wins together, a team by membership, a competitive board
-// by ownership.
+// The crew's board counts every seat's lines, a team's its members', a
+// competitive board its player's; the first crossing decides, once.
 func TestPlayfieldLines(t *testing.T) {
 	crew := &Game{mode: modeCooperative, lineGoal: 3, lines: 1, senderTotals: map[string][2]int{"a": {10, 1}, "b": {20, 1}}, senderTeams: map[string]int{}, started: make(chan struct{}), ended: make(chan struct{})}
 	crew.a = &Agent{name: "me"}
@@ -52,9 +49,7 @@ func TestPlayfieldLines(t *testing.T) {
 		t.Fatal("winCheck ignores the goal's verdict")
 	}
 
-	// The record: only the board that reached the goal wins, though the
-	// rival is still standing; in teams, the team that reached it, though
-	// both are still standing.
+	// Only those who reached the goal win, though others still stand.
 	comp.results, comp.senderStats, comp.senderPieces = map[string]event{}, map[string]*playerStats{}, map[string]int{}
 	comp.outAt, comp.eliminated = map[string]time.Time{}, map[string]bool{}
 	comp.roster = []playerSummary{{PlayerID: "me"}, {PlayerID: "rival"}}

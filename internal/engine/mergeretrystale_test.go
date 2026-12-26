@@ -9,13 +9,11 @@ import (
 	"jetris/internal/game"
 )
 
-// The merge-retry against a transform in its round trip: a step of the piece
-// that lost its CAS is made again only on the board it was decided on, and
-// nothing the merge-retry publishes goes over the stack.
+// The merge-retry against a transform in its round trip: a step is made again only on the
+// board it was decided on, and nothing goes over the stack.
 
-// stepDownAfterATick waits for a gravity tick — the next one is a full
-// interval away — and returns the piece, the piece a row down, and the
-// step's batch with its intent, as attemptMoveCoop computes them.
+// stepDownAfterATick waits for a gravity tick, the next being a full interval away, and returns
+// the step a row down and its intent.
 func stepDownAfterATick(t *testing.T, a *Engine) (pre, target game.Piece, cells map[game.CellPos]game.Cell, in *pieceIntent) {
 	t.Helper()
 	first := *a.Playfield().ActivePieceForPlayer(0)
@@ -33,7 +31,7 @@ func stepDownAfterATick(t *testing.T, a *Engine) (pre, target game.Piece, cells 
 	return pre, target, cells, a.intentLocked(pre, target, cells, false)
 }
 
-// seatCellsNow is seat's active cells on the stream, by anchor.
+// seatCellsNow counts seat's active cells on the stream, by anchor.
 func seatCellsNow(t *testing.T, a *Engine, seat int) map[game.Piece]int {
 	t.Helper()
 	snap, _, _, _, err := a.fetchBoardSnapshot(context.Background())
@@ -51,11 +49,8 @@ func seatCellsNow(t *testing.T, a *Engine, seat int) map[game.Piece]int {
 	return out
 }
 
-// TestStepNotMergedOverTheStack: the stack came up into the cells a gravity
-// step was going to — a teammate's raise, in the step's round trip. The step
-// is not merged through it, with its intent (the piece's own step) or
-// without (any other write: a spawn, a repair); and a cell of the stack is
-// never vacated by a batch that meant to empty what was there before.
+// The stack rose into the step's cells: not merged through it, with an intent or without, and a
+// vacate never empties a cell of the stack.
 func TestStepNotMergedOverTheStack(t *testing.T) {
 	const gameID = "crew-step-risen-stack"
 	js, es := startCrewGame(t, gameID, 2, 1, 4)
@@ -77,7 +72,7 @@ func TestStepNotMergedOverTheStack(t *testing.T) {
 	}
 
 	keys := orderedCellKeys(cells)
-	_, _, mergedKeys, blocked, moved, ok := a.refetchAndMerge(ctx, keys, cells, nil, nil)
+	_, mergedKeys, blocked, moved, ok := a.refetchAndMerge(ctx, keys, cells, nil, nil)
 	if !ok || moved != nil || !blocked {
 		t.Errorf("a write with no intent: ok %v moved %v blocked %v, want it blocked by the stack", ok, moved, blocked)
 	}
@@ -87,7 +82,7 @@ func TestStepNotMergedOverTheStack(t *testing.T) {
 		}
 	}
 	vacate := map[game.CellPos]game.Cell{risen: {}}
-	merged, _, _, blocked, _, ok := a.refetchAndMerge(ctx, []game.CellPos{risen}, vacate, nil, nil)
+	merged, _, blocked, _, ok := a.refetchAndMerge(ctx, []game.CellPos{risen}, vacate, nil, nil)
 	if !ok || blocked || len(merged) != 0 {
 		t.Errorf("a vacate of a cell the stack holds now: ok %v blocked %v, %d message(s), want it skipped", ok, blocked, len(merged))
 	}
@@ -108,11 +103,8 @@ func TestStepNotMergedOverTheStack(t *testing.T) {
 	}
 }
 
-// TestStepNotMergedBesideAPieceATransformMoved: a crewmate's collapse carried
-// the piece down with the stack in a gravity step's round trip. The step,
-// computed from where the piece was, is not made again there: it would put
-// a second piece on the wire a row under the old one, beside the piece the
-// collapse moved.
+// A collapse carried the piece down in the step's round trip: made again, the step would put a
+// second piece on the board.
 func TestStepNotMergedBesideAPieceATransformMoved(t *testing.T) {
 	const gameID = "crew-step-piece-moved"
 	js, es := startCrewGame(t, gameID, 2, 1, 4)
@@ -120,7 +112,7 @@ func TestStepNotMergedBesideAPieceATransformMoved(t *testing.T) {
 	ctx := context.Background()
 	pre, _, cells, in := stepDownAfterATick(t, a)
 
-	// The collapse: the piece two rows down — where it goes, then what it leaves.
+	// The piece two rows down: the new cells, then the vacates.
 	carried := pre
 	carried.Row += 2
 	publishSeatCells(t, js, gameID, carried, 0)
@@ -145,14 +137,8 @@ func TestStepNotMergedBesideAPieceATransformMoved(t *testing.T) {
 	}
 }
 
-// TestStepExpectsTheBoardItWasComputedOn: the replica is let go between a
-// step's computation and its batch being built, and the consumer applied a
-// crewmate's write in that gap — the stack, risen into the cell the step is
-// going to. Built then, the batch read the cell's new sequence off the
-// replica: fresh, it matched, and the step committed through the stack. The
-// batch expects the sequences of the board the step was computed on, so the
-// step is turned away — a player's move dropped, a pipelined step's batch
-// carrying the sequence of then.
+// The stack rises into the step's cell between its computation and its batch being built: the
+// batch must expect the sequences of the board it was computed on.
 func TestStepExpectsTheBoardItWasComputedOn(t *testing.T) {
 	const gameID = "crew-step-decided-seqs"
 	js, es := startCrewGame(t, gameID, 2, 1, 4)
@@ -172,29 +158,26 @@ func TestStepExpectsTheBoardItWasComputedOn(t *testing.T) {
 	if seqs[risen] != in.seqs[risen] {
 		t.Fatalf("the cell %v was not taken at the sequence of the computation: %d, %d", risen, seqs[risen], in.seqs[risen])
 	}
-	seqs = in.seqs // the sequences of the hold the step was computed in
+	seqs = in.seqs // of the hold the step was computed in
 	settled := game.Cell{Occupied: true, PieceType: game.PieceL, PlayerIdx: 1}
 	data, _ := settled.Marshal()
 	if _, err := js.Publish(ctx, config.CoopCellSubject(gameID, risen.Row, risen.Col), data); err != nil {
 		t.Fatal(err)
 	}
-	// The replica has it: a batch built now reads the cell's new sequence.
+	// The replica has it: a batch built now would read the new sequence.
 	waitUntil(t, 2*time.Second, func() bool { return a.Playfield().Rows[risen.Row].Cells[risen.Col] == settled }, "the replica to take the risen cell in")
 
 	keys := orderedCellKeys(cells)
 	a.mu.Lock()
 	now := a.playfield.CellLastSeq(risen.Row, risen.Col)
-	ups, err := a.buildStepUpdates(keys, cells, seqs, false)
+	ups := a.buildStepUpdates(keys, cells, seqs, false)
 	a.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
 	for i, k := range keys {
 		if k == risen && (ups[i].ExpectLastSeq != seqs[risen] || ups[i].ExpectLastSeq == now) {
 			t.Errorf("a pipelined step expects %d for the cell the stack rose into, want the sequence it was computed on, %d (the replica is at %d)", ups[i].ExpectLastSeq, seqs[risen], now)
 		}
 	}
-	if a.publishProjectedCellsFlash(ctx, cells, seqs, nil, nil, false) {
+	if a.publishProjectedCells(ctx, cells, seqs, nil, nil, false) {
 		t.Error("a player's step committed on the board it was not computed on")
 	}
 	snap, _, _, _, err := a.fetchBoardSnapshot(ctx)

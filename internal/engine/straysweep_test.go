@@ -7,17 +7,10 @@ import (
 	"jetris/internal/game"
 )
 
-// TestOwnStrayCellsSweptOnNextWrite: cells of a's own, far from its piece —
-// a copy of the piece a stale collapse stranded — are no part of the piece
-// (the anchor the most of a's cells carry) and go with a's next write of
-// it, vacated in the same batch, so a's cells make one whole piece on the
-// stream again.
+// Cells of our own away from the piece go with its next write, in the same batch.
 func TestOwnStrayCellsSweptOnNextWrite(t *testing.T) {
 	a, js, gameID := setupEngineSeats(t, 2)
-	if err := a.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer a.Stop()
+	start(t, a)
 	waitUntil(t, 3*time.Second, func() bool { return a.HasActivePiece() }, "a's first piece")
 
 	stray := game.Piece{Type: game.PieceT, Row: 14, Col: 7}

@@ -1,12 +1,6 @@
-"""The server log (the JETRIS_LOG stream).
-
-The journal the game's clients append to as they connect and disconnect and
-as games are created and started, read back into the lobby's SERVER LOG tab.
-Agents are not journaled (they come and go by the dozen) with one exception:
-a game's start is the game's event, and the agent that ran its countdown (it
-readied up last) is the one peer placed to write it, in the format every
-other client writes. The stream is created the same way every client creates
-it, so whichever reaches a server first leaves it as the other expects.
+"""The server log (the JETRIS_LOG stream): the clients' journal, shown in the
+lobby's SERVER LOG tab. Agents are not journaled, but the agent that runs a
+game's countdown is the one peer placed to write the game's start.
 """
 
 from nats.js import api
@@ -23,8 +17,7 @@ LOG_GAME_STARTED = "game.started"
 
 
 async def create_or_update_stream(js, cfg):
-    """Converge a stream to the config: update it, or create it when it is
-    not there yet."""
+    """Update a stream to the config, or create it."""
     try:
         return await js.update_stream(cfg)
     except jsx.NotFoundError:
@@ -43,9 +36,8 @@ async def ensure_log_stream(a):
 
 
 async def journal(a, kind, game_id, mode, players):
-    """Append one game entry to the server log: the game, its mode and its
-    seat count. Fire-and-forget: a lost entry is a missing line in a tab,
-    nothing more."""
+    """Append one game entry to the server log. A lost entry only costs a line
+    in a tab."""
     e = {"kind": kind, "player_id": a.name, "name": a.name, "agent": True, "time": now_rfc(),
          "game_id": game_id, "mode": mode, "player_count": players}
     try:

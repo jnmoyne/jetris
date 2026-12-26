@@ -1,9 +1,11 @@
 package voice
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"sort"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,8 +15,7 @@ import (
 	"jetris/internal/config"
 )
 
-// Channel is the room a player's own frames go to: everyone on the game's
-// screen, or their team's (a teams game's TEAM / ALL switch).
+// Channel is the room a player talks to.
 type Channel int
 
 const (
@@ -22,58 +23,41 @@ const (
 	ChannelTeam
 )
 
-// Config is what a Session is started with. Team is the seat's team index
-// in a teams game and -1 otherwise (a co-op or competitive player, or a
-// spectator); Spectator hears every room. GateDb and Listen are the saved
-// preferences' way in (prefs.Voice); OnChange is the UI's wake-up, called
-// off the UI goroutine on edges only — the microphone opening or closing,
-// the gate opening or shutting, a player starting or stopping, an error —
-// and never per packet.
+// Config is what a Session is built with.
 type Config struct {
 	GameID, PlayerID string
-	Team             int
-	Spectator        bool
+	Team             int  // the seat's in a teams game, else -1
+	Spectator        bool // hears every room
 	GateDb           int
 	Listen           bool
-	OnChange         func()
+	OnChange         func() // on edges only, never per packet, and off the UI goroutine
 }
 
-// Speaker is a player heard within speakerHold: who, and in which room
-// (Team -1 is the "all" room).
+// Speaker is a player being heard. Team -1 is the "all" room.
 type Speaker struct {
 	ID   string
 	Team int
 }
 
-// Snapshot is the session as the UI draws it, taken under the session's own
-// lock — never the App's — so a frame costs the audio thread nothing.
+// Snapshot is the session as the UI draws it.
 type Snapshot struct {
-	// Muted is the player's answer; Opening that an unmute is waiting on the
-	// microphone (the platform's permission prompt); Capturing that the
-	// microphone is open; Talking that the gate is open and frames are going
-	// out. Listen is whether the others are played.
-	Muted, Opening, Capturing, Talking, Listen bool
-	// Channel is the room the player's own frames go to; HasTeam whether
-	// there is a team room to send to at all.
-	Channel Channel
-	HasTeam bool
-	// The meter: the last frame's level, the noise floor the gate tracks,
-	// and the level the gate opens at, all in dBFS (LevelDb is -100 while
-	// the microphone is closed).
+	Muted     bool // the player's answer
+	Opening   bool // an unmute is waiting for the microphone, or its prompt
+	Capturing bool // the microphone is open
+	Talking   bool // the gate is open too
+	Listen    bool // the others are played
+	Channel   Channel
+	HasTeam   bool // there is a team room to talk to
+
+	// The meter, in dBFS.
 	LevelDb, FloorDb, ThresholdDb float32
 	GateDb                        int
-	// Speakers is everyone heard within speakerHold, sorted by ID;
-	// NextExpiry the earliest moment one of them drops off it (zero when
-	// none), for the frame that repaints it.
-	Speakers   []Speaker
-	NextExpiry time.Time
-	// Err is the one line the VOICE section shows in red: why the
-	// microphone could not open, that voice is not in this build, or the
-	// browser's "tap anywhere to enable audio". "" when all is well.
-	Err string
+
+	Speakers   []Speaker // sorted by ID
+	NextExpiry time.Time // when the first of them drops off; zero without any
+	Err        string    // the VOICE section's red line
 }
 
-// Speaking reports whether id is among the speakers.
 func (s Snapshot) Speaking(id string) (Speaker, bool) {
 	for _, sp := range s.Speakers {
 		if sp.ID == id {
@@ -84,45 +68,26 @@ func (s Snapshot) Speaking(id string) (Speaker, bool) {
 }
 
 const (
-	// speakerHold is how long after a player's last packet they still count
-	// as speaking: the hangover on the sender's gate is 300 ms, so a silence
-	// this long means the spurt has ended rather than a packet gone missing.
-	speakerHold = 250 * time.Millisecond
-	// senderIdle is how long a silent sender's jitter buffer is kept.
-	senderIdle = 5 * time.Second
-	// zeroFramesErr is how many all-zero frames in a row (two seconds) mean
-	// the microphone is open but delivering nothing — what macOS does when
-	// its privacy setting denies an app, rather than failing the open.
+	speakerHold = 250 * time.Millisecond // a player still counts as speaking after their last packet
+	senderIdle  = 5 * time.Second        // a silent sender's jitter buffer is kept
+	// zeroFramesErr all-zero frames in a row, two seconds, mean a dead
+	// microphone: macOS denies an app that way, without failing the open.
 	zeroFramesErr = 100
-	// notifyMin is the least time between two OnChange calls; a change
-	// inside the window is delivered at its end rather than dropped.
-	notifyMin = 50 * time.Millisecond
-	// preRollFrames is how many of the frames just before the gate opened
-	// go out ahead of the one that opened it, so a word's onset is not
-	// clipped.
-	preRollFrames = 2
-	// refRing is the far end's ring for the echo canceller: a second.
-	refRing = 1 << 14
+	notifyMin     = 50 * time.Millisecond // between two OnChange calls
+	preRollFrames = 2                     // sent from before the gate opened: a word's onset
+	refRing       = 1 << 14               // the canceller's far end, a second
 	// refMargin is how far behind the speakers' newest samples a microphone
-	// frame is paired: a frame. The pairing is then never ahead of the echo
-	// in the frame (the speakers' own buffer holds back at least that much),
-	// and a render callback up to a frame late still finds its samples.
+	// frame is paired: never ahead of its echo, and a render callback a frame
+	// late still finds its samples.
 	refMargin = FrameSamples
 	// refMaxLead is how far the speakers may run ahead of the pairing before
-	// it is made afresh: ten frames more than it should, which only frames
-	// the microphone lost (a stalled encode loop) account for.
+	// it is made afresh: ten frames too many, which the microphone lost.
 	refMaxLead = FrameSamples + refMargin + 10*FrameSamples
 )
 
-// ErrNoSignal is the zero-signal detector's complaint.
 var ErrNoSignal = errors.New("no microphone signal — check the system's microphone privacy setting")
 
-// Session is one game screen's voice: the microphone's frames gated,
-// encoded and published, and every other player's frames received, buffered
-// and mixed into the speakers. Built by New, started by Start, stopped by
-// Stop when the screen is left. It starts muted, every time; the screen
-// that wants the microphone open from the start asks (SetMuted) once it is
-// up.
+// Session is one screen's voice. It starts muted.
 type Session struct {
 	cfg Config
 	dev Device
@@ -136,16 +101,14 @@ type Session struct {
 	once   sync.Once
 	stop   sync.Once
 
-	// The player's answers, read every frame by the encode loop and the
-	// render callback: no lock.
+	// The player's answers.
 	muted   atomic.Bool
 	listen  atomic.Bool
 	gateDb  atomic.Int32
 	channel atomic.Int32
 
-	// mu guards everything below, for microseconds at a time: the audio
-	// thread's Render, the subscription's Receive and the UI's Snapshot all
-	// take it and none of them holds it across anything slow.
+	// mu guards the fields down to zeroErr. The audio thread takes it, so
+	// nobody holds it across anything slow.
 	mu        sync.Mutex
 	senders   map[string]*Jitter
 	bufs      [][]int16
@@ -157,41 +120,35 @@ type Session struct {
 	floor     float32
 	thresh    float32
 	err       string // the last SetCapture failure, or ErrNoSignal
-	devErr    string // Open's failure: the build has no audio
-	notice    string // the device's status line (browser)
-	zeroRun   int
-	zeroErr   bool
+	devErr    string // Open's failure
+	notice    string // the device's status line
+	zeroRun   int    // all-zero frames in a row
+	zeroErr   bool   // err is ErrNoSignal
 
-	// The notify throttle's own lock, so OnChange is never called with mu
-	// held.
-	nmu           sync.Mutex
+	nmu           sync.Mutex // guards the notify throttle
 	lastNotify    time.Time
 	notifyPending bool
 
-	// The encode loop's own state; no lock, it is the only goroutine on it.
+	// The encode loop's own.
 	vad     VAD
 	enc     CodecState
 	seq     uint16
-	preRoll [preRollFrames]Packet
-	preN    int
+	preRoll []Packet
 	pubBuf  []byte
 
-	// The echo canceller (aec.go), nil on a device that cancels its own
-	// echo, and its pairing with the speakers: ref is the far end as the
-	// speakers were handed it, a ring Render writes (refW samples so far)
-	// and the encode loop reads a frame at a time from refR; refSync asks
-	// for the pairing to be made afresh. ref, refW, refR and refSync are
-	// under mu; aec, aecRef and aecOut are the encode loop's.
-	aec            *echoCanceller
-	ref            []int16
-	refW, refR     int64
-	refSync        bool
+	aec            *echoCanceller // nil on a device that cancels its own echo
 	aecRef, aecOut [FrameSamples]int16
-	// encoded counts the frames through the encode loop, for the tests.
-	encoded atomic.Uint64
+
+	// The canceller's far end, under mu: a ring of what the speakers were
+	// handed, and the samples written and read so far.
+	ref        []int16
+	refW, refR int64
+	refSync    bool // pair the microphone with it afresh
+
+	encoded atomic.Uint64 // frames through the encode loop, for the tests
 }
 
-// New builds a session on a device. Nothing opens until Start.
+// New builds a session. Nothing opens until Start.
 func New(cfg Config, dev Device) *Session {
 	s := &Session{
 		cfg:     cfg,
@@ -217,16 +174,11 @@ func New(cfg Config, dev Device) *Session {
 	return s
 }
 
-// Config is what the session was built with.
 func (s *Session) Config() Config { return s.cfg }
 
-// Start opens the speakers, subscribes to the rooms this player hears and
-// starts the encode loop. nc may be nil — an offline session (the UI's
-// tests, a preview): the microphone, the gate and the meter all work,
-// nothing is published and nothing arrives. A device that cannot open is
-// not an error here: the session runs without audio and says so in
-// Snapshot().Err, so the screen still shows who is talking. Cancelling ctx
-// stops the session as Stop does.
+// Start runs the session until Stop or the end of ctx. A nil nc is an offline
+// session. A device that does not open is no error but Snapshot().Err: the
+// session still shows who is talking.
 func (s *Session) Start(ctx context.Context, nc *nats.Conn) error {
 	var err error
 	s.once.Do(func() {
@@ -246,16 +198,13 @@ func (s *Session) Start(ctx context.Context, nc *nats.Conn) error {
 			err = s.subscribe(nc)
 		}
 		go s.encodeLoop()
-		go func() {
-			<-s.ctx.Done()
-			s.Stop()
-		}()
+		context.AfterFunc(s.ctx, s.Stop)
 	})
 	return err
 }
 
-// subscribe joins the rooms: everyone hears "all"; a seated player in a
-// teams game their team's room too; a spectator every room there is.
+// subscribe joins the rooms this player hears: "all" and their team's, or for a
+// spectator every one.
 func (s *Session) subscribe(nc *nats.Conn) error {
 	var filters []string
 	switch {
@@ -271,16 +220,14 @@ func (s *Session) subscribe(nc *nats.Conn) error {
 		if err != nil {
 			return err
 		}
-		// A stalled receiver drops audio rather than hoarding seconds of
-		// it: old speech is worth nothing.
+		// A stalled receiver drops audio: old speech is worth nothing.
 		_ = sub.SetPendingLimits(256, 256*PacketBytes)
 		s.subs = append(s.subs, sub)
 	}
 	return nil
 }
 
-// Stop ends the session: the loop, the subscriptions, the device. Safe to
-// call more than once, and after the context it was started under ended.
+// Stop ends the session. Idempotent.
 func (s *Session) Stop() {
 	s.stop.Do(func() {
 		if s.cancel == nil {
@@ -296,45 +243,34 @@ func (s *Session) Stop() {
 	})
 }
 
-// SetMuted is the bar's mic button. Unmuting opens the microphone — the
-// platform's permission prompt, where it has one, happens now, which is
-// why it is the caller's goroutine (the browser wants the click's own
-// moment); the outcome comes back through the device, and a refusal leaves
-// the player muted with the reason in Snapshot().Err. Muting closes the
-// microphone, so the platform's "in use" light goes out.
+// SetMuted opens or closes the microphone, on the caller's goroutine: the
+// browser wants its prompt asked within the click. A refusal mutes the player
+// again, with the reason in Snapshot().Err.
 func (s *Session) SetMuted(m bool) {
 	if s.ctx == nil || s.ctx.Err() != nil {
 		return
 	}
 	s.mu.Lock()
-	if m {
-		s.muted.Store(true)
-		s.opening = false
-		s.talking = false
-		s.mu.Unlock()
-		s.dev.SetCapture(false)
-	} else {
-		if s.devErr != "" {
-			s.mu.Unlock()
-			s.notify()
-			return
+	refused := !m && s.devErr != ""
+	if !refused {
+		s.muted.Store(m)
+		s.opening = !m
+		if m {
+			s.talking = false
+		} else {
+			s.err, s.zeroErr = "", false
 		}
-		s.muted.Store(false)
-		s.opening = true
-		s.err = ""
-		s.zeroErr = false
-		s.mu.Unlock()
-		s.dev.SetCapture(true)
+	}
+	s.mu.Unlock()
+	if !refused {
+		s.dev.SetCapture(!m)
 	}
 	s.notify()
 }
 
-// Muted reports the player's answer.
 func (s *Session) Muted() bool { return s.muted.Load() }
 
-// SetChannel picks the room the player's own frames go to. A team room only
-// exists for a seated player in a teams game; asked for otherwise, it is the
-// "all" room.
+// SetChannel picks the room to talk to, "all" for a player without a team.
 func (s *Session) SetChannel(c Channel) {
 	if c == ChannelTeam && s.cfg.Team < 0 {
 		c = ChannelAll
@@ -342,18 +278,13 @@ func (s *Session) SetChannel(c Channel) {
 	s.channel.Store(int32(c))
 }
 
-// SetGateDb is the menu's GATE slider: dB above the noise floor, 0 an open
-// microphone.
+// SetGateDb sets VAD.GateDb.
 func (s *Session) SetGateDb(db int) { s.gateDb.Store(int32(db)) }
 
-// SetListen is the menu's "Play voice": off, the others are still heard of
-// (the speaker marks) but not heard.
+// SetListen turns the others' sound on or off, not their speaker marks.
 func (s *Session) SetListen(on bool) { s.listen.Store(on) }
 
-// Receive is the subscription's callback, exported so a test can hand a
-// session a packet without a server: the sender and the room come off the
-// subject, the sender's own frames are dropped, anything that is not a
-// packet is dropped, and the rest goes to the sender's jitter buffer.
+// Receive is the subscriptions' callback, exported for tests without a server.
 func (s *Session) Receive(subject string, data []byte, now time.Time) {
 	pid, team, ok := config.ParseVoiceSubject(subject)
 	if !ok || pid == s.cfg.PlayerID {
@@ -378,8 +309,7 @@ func (s *Session) Receive(subject string, data []byte, now time.Time) {
 	}
 }
 
-// Render is the speakers' callback: one frame from every sender that has
-// one, mixed. Senders silent for senderIdle are forgotten here.
+// Render is the speakers' callback: the senders' next frames, mixed.
 func (s *Session) Render(out []int16) {
 	now := time.Now()
 	s.mu.Lock()
@@ -401,8 +331,6 @@ func (s *Session) Render(out []int16) {
 	} else {
 		clear(out)
 	}
-	// What the speakers play is what the microphone will hear back: the
-	// canceller's far end.
 	if s.ref != nil {
 		for _, v := range out {
 			s.ref[s.refW%refRing] = v
@@ -412,7 +340,6 @@ func (s *Session) Render(out []int16) {
 	s.mu.Unlock()
 }
 
-// Snapshot is the session for one frame of the UI.
 func (s *Session) Snapshot() Snapshot {
 	now := time.Now()
 	s.mu.Lock()
@@ -438,21 +365,13 @@ func (s *Session) Snapshot() Snapshot {
 			}
 		}
 	}
-	sort.Slice(snap.Speakers, func(i, k int) bool { return snap.Speakers[i].ID < snap.Speakers[k].ID })
-	switch {
-	case s.devErr != "":
-		snap.Err = s.devErr
-	case s.err != "":
-		snap.Err = s.err
-	default:
-		snap.Err = s.notice
-	}
+	slices.SortFunc(snap.Speakers, func(a, b Speaker) int { return strings.Compare(a.ID, b.ID) })
+	snap.Err = cmp.Or(s.devErr, s.err, s.notice)
 	return snap
 }
 
-// onCapture is the microphone's callback: a copy and a non-blocking hand-off
-// to the encode loop. A full channel means the loop is behind; the frame is
-// dropped rather than the audio thread held.
+// onCapture is the microphone's callback. It drops the frame rather than hold
+// the audio thread.
 func (s *Session) onCapture(pcm []int16) {
 	var f [FrameSamples]int16
 	copy(f[:], pcm)
@@ -462,17 +381,15 @@ func (s *Session) onCapture(pcm []int16) {
 	}
 }
 
-// onCaptureState is the device's answer to SetCapture. A refusal puts the
-// player back on mute with the reason; a microphone that opened after the
-// player muted again (the browser's prompt outlasting their patience) is
-// closed straight back.
+// onCaptureState is the device's answer to SetCapture. A microphone that opened
+// after the player had muted again is closed straight back.
 func (s *Session) onCaptureState(open bool, err error) {
 	s.mu.Lock()
 	s.opening = false
 	s.capturing = open
 	s.zeroRun, s.zeroErr = 0, false
 	if open {
-		s.refSync = true // a microphone opened afresh: its pairing with the speakers too
+		s.refSync = true
 	}
 	if err != nil {
 		s.err = err.Error()
@@ -490,7 +407,6 @@ func (s *Session) onCaptureState(open bool, err error) {
 	s.notify()
 }
 
-// onNotice is the device's status line.
 func (s *Session) onNotice(msg string) {
 	s.mu.Lock()
 	changed := s.notice != msg
@@ -501,9 +417,8 @@ func (s *Session) onNotice(msg string) {
 	}
 }
 
-// encodeLoop is the microphone's consumer: the gate, the codec and the
-// publish, one frame at a time, on its own goroutine so the audio thread
-// never waits on the network.
+// encodeLoop gates, encodes and publishes the microphone's frames, off the audio
+// thread.
 func (s *Session) encodeLoop() {
 	defer close(s.done)
 	for {
@@ -516,12 +431,10 @@ func (s *Session) encodeLoop() {
 	}
 }
 
-// refFrame copies into dst the far end's samples paired with the
-// microphone frame being encoded, and reports whether the pairing was made
-// afresh — the canceller then starts over. The pairing goes by sample
-// counts: the frame after a pairing gets the far end's next FrameSamples,
-// whatever the two devices' callbacks' timing, so it holds as long as
-// neither side loses samples. Under mu.
+// refFrame (under mu) copies into dst the far end paired with the microphone
+// frame being encoded, and reports whether it was paired afresh. The pairing
+// goes by sample counts, not callback timing: it holds until one side loses
+// samples.
 func (s *Session) refFrame(dst []int16) bool {
 	lead := s.refW - s.refR
 	fresh := s.refSync || lead < 0 || lead > refMaxLead
@@ -533,7 +446,7 @@ func (s *Session) refFrame(dst []int16) bool {
 		if p := s.refR + int64(i); p >= 0 && p < s.refW {
 			dst[i] = s.ref[p%refRing]
 		} else {
-			dst[i] = 0 // before the speakers started, or a render callback running late
+			dst[i] = 0 // the speakers have not started, or are late
 		}
 	}
 	s.refR += FrameSamples
@@ -541,8 +454,6 @@ func (s *Session) refFrame(dst []int16) bool {
 }
 
 func (s *Session) encodeFrame(raw []int16) {
-	// The echo of what the speakers play, cancelled first (aec.go): the
-	// gate, the meter and the encoder see what is left.
 	pcm := raw
 	if s.aec != nil {
 		s.mu.Lock()
@@ -557,54 +468,33 @@ func (s *Session) encodeFrame(raw []int16) {
 	s.vad.GateDb = float32(s.gateDb.Load())
 	level := LevelDb(pcm)
 	open, start := s.vad.Update(level)
-	muted := s.muted.Load()
-	if muted {
+	if s.muted.Load() {
 		open = false
-	}
-
-	if !muted {
+	} else {
 		var p Packet
 		p.Header = Header{VerCodec: VerCodec, Seq: s.seq, Predictor: s.enc.Predictor, StepIndex: s.enc.StepIndex}
 		s.seq++
 		EncodeFrame(&s.enc, pcm, p.Data[:])
-		if open {
-			if start {
-				// The onset: the frames the gate was still shut on go out
-				// first, the first of them opening the spurt on the far side.
-				first := true
-				for i := 0; i < s.preN; i++ {
-					q := s.preRoll[i]
-					if first {
-						q.Flags |= FlagStart
-						first = false
-					}
-					s.publish(&q)
-				}
-				if first {
-					p.Flags |= FlagStart
-				}
-				s.preN = 0
+		switch {
+		case !open:
+			if len(s.preRoll) == preRollFrames {
+				s.preRoll = slices.Delete(s.preRoll, 0, 1)
 			}
+			s.preRoll = append(s.preRoll, p)
+		case start:
+			spurt := append(s.preRoll, p)
+			spurt[0].Flags |= FlagStart
+			for i := range spurt {
+				s.publish(&spurt[i])
+			}
+			s.preRoll = spurt[:0]
+		default:
 			s.publish(&p)
-		} else {
-			// Shut: keep the last few frames for the next onset.
-			if s.preN == preRollFrames {
-				copy(s.preRoll[:], s.preRoll[1:])
-				s.preN--
-			}
-			s.preRoll[s.preN] = p
-			s.preN++
 		}
 	}
 
-	// The microphone's own frame: a canceller's cut is no dead microphone.
-	zero := true
-	for _, v := range raw {
-		if v != 0 {
-			zero = false
-			break
-		}
-	}
+	// raw, not pcm: a canceller's cut is no dead microphone.
+	zero := !slices.ContainsFunc(raw, func(v int16) bool { return v != 0 })
 	s.mu.Lock()
 	s.level, s.floor, s.thresh = level, s.vad.FloorDb(), s.vad.ThresholdDb()
 	changed := s.talking != open
@@ -629,9 +519,8 @@ func (s *Session) encodeFrame(raw []int16) {
 	s.encoded.Add(1)
 }
 
-// publish sends one packet to the room the switch is on — only while the
-// link is up: nats.go would otherwise buffer the frames and play seconds of
-// stale speech into the room on reconnect.
+// publish sends one packet, only while the link is up: nats.go would buffer the
+// frames and send seconds of stale speech on reconnect.
 func (s *Session) publish(p *Packet) {
 	if s.nc == nil || !s.nc.IsConnected() {
 		return
@@ -644,9 +533,8 @@ func (s *Session) publish(p *Packet) {
 	_ = s.nc.Publish(subject, s.pubBuf)
 }
 
-// notify wakes the UI: at once, or — inside notifyMin of the last wake-up —
-// at the end of that window, so a burst of edges costs one frame and the
-// last of them is never lost.
+// notify calls OnChange, never with mu held: at once, or at the end of
+// notifyMin since the last call, so that no edge is lost.
 func (s *Session) notify() {
 	if s.cfg.OnChange == nil {
 		return

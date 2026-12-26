@@ -1,7 +1,5 @@
-"""One game's account of the agent's traffic on its board: the collisions the
-blackboard is there to spare it, and what the coordination itself cost,
-printed once as the log's `stats:` line at the end of the game, which is what
-scripts/bench-mk2.sh reads to compare crews.
+"""One game's account of the agent's traffic and of what coordinating cost: the
+log's `stats:` line at the end of the game, which scripts/bench-mk2.sh reads.
 """
 
 import time
@@ -15,44 +13,37 @@ from .wire import log
 @dataclass
 class CoordStats:
     cas_losses: int = 0       # dropped writes, counted where they flash
-    walk_waits: int = 0       # episodes spent waiting on a teammate's falling piece
-    walk_wait_ms: int = 0     # their total length
-    deferred_spawns: int = 0  # spawns deferred by a foreign piece on our spawn box
+    walk_waits: int = 0       # waits on a teammate's falling piece
+    walk_wait_ms: int = 0
+    deferred_spawns: int = 0  # by a foreign piece on our spawn box
     deferred_ms: int = 0
     spawn_unblocks: int = 0   # stale spawn blockers vacated
     idle_vacates: int = 0     # idle or seatless foreign pieces vacated
-    lock_retries: int = 0     # CAS locks retried on a shared board
-    locks_dropped: int = 0    # CAS locks given up on (the piece re-planned)
-    claims_yielded: int = 0   # claims re-planned because an earlier claim overlapped them
+    lock_retries: int = 0     # on a shared board
+    locks_dropped: int = 0    # given up, the piece re-planned
+    claims_yielded: int = 0   # re-planned for an earlier overlapping claim
     dep_waits: int = 0        # drops held for an earlier claim to land
-    dep_wait_ms: int = 0      # their total length
-    echo_timeouts: int = 0    # claims played uncoordinated because their echo never came
-    reach_cols: int = 0       # columns between our spawn point and each landing, summed (stats_line prints the mean)
-    stand_locks: int = 0      # locks away from the planned column: the lock delay ran out on a walk that never got there
-    hurries: int = 0          # think pauses cut short because a teammate said it waits on our piece
-    intents_made: int = 0     # next-piece placements announced on the blackboard (Claim.next), first in line only
-    intents_kept: int = 0     # of those, the ones the piece was then played at
-    holes_made: int = 0       # covered empty cells our locks added to the board, as it stood at the lock
-    holes_planned: int = 0    # of those, what the plans expected to add on the board they were made on
-    replans: dict = field(default_factory=dict)  # re-plans by reason
-    started: float = 0.0      # when the game started for us (monotonic)
+    dep_wait_ms: int = 0
+    echo_timeouts: int = 0    # claims played uncoordinated: their echo never came
+    reach_cols: int = 0       # columns from our spawn point to each landing, summed
+    stand_locks: int = 0      # locked away from the planned column: the lock delay ran out
+    hurries: int = 0          # think pauses cut short by a teammate waiting on us
+    intents_made: int = 0     # next-piece placements announced, first in line only
+    intents_kept: int = 0     # of those, the ones the piece was played at
+    holes_made: int = 0       # covered cells our locks added, as the board stood at the lock
+    holes_planned: int = 0    # of those, the ones the plans expected
+    replans: dict = field(default_factory=dict)  # by reason
+    started: float = 0.0      # monotonic
 
     def note_replan(self, reason):
-        """Count a re-plan by its reason. Caller holds mu."""
+        """Caller holds mu."""
         self.replans[reason] = self.replans.get(reason, 0) + 1
 
 
 class StatsMixin:
     def stats_line(self):
-        """The game's account in one greppable line:
-
-            stats: game=<id> mode=<coop|competitive|teams> seat=N coordinate=<bool> pieces=N lines=N score=N
-            shared_score=N cas_losses=N walk_waits=N/<ms>ms deferred_spawns=N/<ms>ms spawn_unblocks=N
-            idle_vacates=N lock_retries=N locks_dropped=N replans=<reason:count,…|none> claims_yielded=N
-            dep_waits=N/<ms>ms echo_timeouts=N reach=<cols> quads=N stand_locks=N hurries=N
-            intents=<kept>/<made> holes=<made>/<planned> duration=<s>s
-
-        Caller holds mu."""
+        """The game's account in one line whose format scripts/bench-mk2.sh
+        parses. Caller holds mu."""
         mode = {MODE_COOPERATIVE: "coop", MODE_COMPETITIVE: "competitive", MODE_TEAMS: "teams"}.get(self.mode, "")
         shared = self.score
         if self.mode == MODE_COOPERATIVE:
@@ -63,8 +54,8 @@ class StatsMixin:
         replans = ",".join(f"{k}:{st.replans[k]}" for k in sorted(st.replans)) or "none"
         duration = time.monotonic() - st.started if st.started else 0.0
         reach = st.reach_cols / self.piece_idx if self.piece_idx > 0 else 0.0
-        quads = self.stats_for(self.a.name).quads if self.a is not None else 0
-        return (f"stats: game={self.id} mode={mode} seat={self.idx} coordinate={str(self.coordinating()).lower()} "
+        quads = self.stats_for(self.a.name).quads
+        return (f"stats: game={self.id} mode={mode} seat={self.idx} coordinate={str(self.coord is not None).lower()} "
                 f"pieces={self.piece_idx} lines={self.lines} score={self.score} shared_score={shared} "
                 f"cas_losses={st.cas_losses} walk_waits={st.walk_waits}/{st.walk_wait_ms}ms "
                 f"deferred_spawns={st.deferred_spawns}/{st.deferred_ms}ms spawn_unblocks={st.spawn_unblocks} "
@@ -75,10 +66,7 @@ class StatsMixin:
                 f"holes={st.holes_made}/{st.holes_planned} duration={duration:.1f}s")
 
     def trace(self, fmt, *args):
-        """Log one step of a piece's lifecycle when --trace is on: the tuning
-        aid behind every number in the stats line."""
-        a = self.a
-        if a is None or not a.trace:
-            return
-        stamp = datetime.now().strftime("%H:%M:%S.%f")
-        log.info("%s seat %d piece %d: " + fmt, stamp, self.idx, self.piece_idx, *args)
+        """Log one step of a piece's lifecycle when --trace is on."""
+        if self.a.trace:
+            stamp = datetime.now().strftime("%H:%M:%S.%f")
+            log.info("%s seat %d piece %d: " + fmt, stamp, self.idx, self.piece_idx, *args)

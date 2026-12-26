@@ -4,16 +4,13 @@ package webdist
 
 import (
 	"crypto/x509"
-	"net"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
 
-// A fresh directory gets a certificate naming the hosts asked for, localhost
-// and the loopbacks; a second load returns the very same one; a certificate
-// about to expire, or one that does not name a new host, is remade.
+// The certificate is made once, and remade only for a new host or near expiry.
 func TestLoadOrCreateCert(t *testing.T) {
 	dir := t.TempDir()
 	cert, err := LoadOrCreateCert(dir, []string{"192.168.1.20", "party.local"})
@@ -24,26 +21,9 @@ func TestLoadOrCreateCert(t *testing.T) {
 	if leaf == nil {
 		t.Fatal("no parsed leaf on the certificate")
 	}
-	for _, ip := range []string{"192.168.1.20", "127.0.0.1", "::1"} {
-		found := false
-		for _, s := range leaf.IPAddresses {
-			if s.Equal(net.ParseIP(ip)) {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatalf("certificate does not name %s: %v", ip, leaf.IPAddresses)
-		}
-	}
-	for _, name := range []string{"party.local", "localhost"} {
-		found := false
-		for _, n := range leaf.DNSNames {
-			if n == name {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatalf("certificate does not name %s: %v", name, leaf.DNSNames)
+	for _, host := range []string{"192.168.1.20", "127.0.0.1", "::1", "party.local", "localhost"} {
+		if err := leaf.VerifyHostname(host); err != nil {
+			t.Error(err)
 		}
 	}
 	if info, err := os.Stat(filepath.Join(dir, keyFile)); err != nil || info.Mode().Perm() != 0o600 {
@@ -58,7 +38,6 @@ func TestLoadOrCreateCert(t *testing.T) {
 		t.Fatal("a second load remade the certificate")
 	}
 
-	// A host the certificate does not name: remade, naming it too.
 	moved, err := LoadOrCreateCert(dir, []string{"10.0.0.7"})
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +49,6 @@ func TestLoadOrCreateCert(t *testing.T) {
 		t.Fatal("the remade certificate does not name the new host")
 	}
 
-	// Expiry: a leaf ending within the renewal window is not good enough.
 	stale := &x509.Certificate{NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(certRenewWithin / 2), DNSNames: []string{"localhost"}}
 	if certCovers(stale, []string{"localhost"}, time.Now()) {
 		t.Fatal("a certificate about to expire was accepted")

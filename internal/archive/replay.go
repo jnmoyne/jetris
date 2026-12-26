@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"slices"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -12,37 +13,26 @@ import (
 	natspkg "jetris/internal/nats"
 )
 
-// maybeArchiveReplay applies the replay retention policy for a game whose
-// archive record rec has JUST been published: the keep set is the union of
-// every bucket's top config.ReplayTopN (mode × with/without agents, ranked by
-// RankBefore), the config.ReplayRecentN most recent finishes overall, and
-// the PINNED games (config.ReplayKeepSet) — so a finishing game, always among
-// the most recent, always gets a replay, and only keeps it past the next
-// ReplayRecentN games by ranking or by a pin. Records are read straight off
-// the archive stream, and the pins straight off the lobby KV (kv; nil reads
-// as no pins), so the decision does not depend on any client's lobby state;
-// a record that hasn't landed yet (another archiver mid-publish) is simply
-// left alone.
+// maybeArchiveReplay purges the replays that rec's game, just finished,
+// pushes out of the keep set (config.ReplayKeepSet) and copies its own, best
+// effort. The caller has won the archive race and published rec.
 //
-// Order matters for the lobby, which tracks replays by their copy-complete
-// markers: the replays this game displaces are purged FIRST, then the game's
-// own stream is copied and its marker published LAST — so once a marker
-// arrives, a single listing reflects every change this archive made.
-// Runs on the archiver only (the caller already won the archive CAS race)
-// and MUST run before the game stream is deleted. Best-effort: a failed copy
-// is purged again (CopyGameToReplayStream) and the game simply has no replay.
+// The records and the pins (none with a nil kv) are read off the server, so
+// as not to depend on a client's lobby state. The lobby watches for the
+// marker that ends the copy, so everything else must be done by then.
 func maybeArchiveReplay(ctx context.Context, js jetstream.JetStream, kv jetstream.KeyValue, rec config.ArchiveRecord) {
-	prior, err := fetchArchiveRecords(ctx, js)
+	all, err := fetchArchiveRecords(ctx, js)
 	if err != nil {
 		log.Printf("replay %s: skipping, can't read archive records: %v", rec.GameID, err)
 		return
 	}
-	// The pins: a game someone pinned stays whatever its rank or age. A
-	// bucket that cannot be read keeps every listed replay rather than
-	// risk purging a pinned one — the purge is the irreversible step.
+	all = slices.DeleteFunc(all, func(r config.ArchiveRecord) bool { return r.GameID == rec.GameID })
+	all = append(all, rec)
+
 	var pinned map[string]bool
 	if kv != nil {
 		if pinned, err = natspkg.ListPinnedReplays(ctx, kv); err != nil {
+			// Any of them may be pinned, and a purge is for good.
 			log.Printf("replay %s: can't read the pinned replays, purging nothing: %v", rec.GameID, err)
 			if ids, err := natspkg.ListReplayGameIDs(ctx, js); err == nil {
 				pinned = make(map[string]bool, len(ids))
@@ -52,36 +42,24 @@ func maybeArchiveReplay(ctx context.Context, js jetstream.JetStream, kv jetstrea
 			}
 		}
 	}
-	all := make([]config.ArchiveRecord, 0, len(prior)+1)
-	known := make(map[string]bool, len(prior)+1)
-	for _, r := range prior {
-		if r.GameID != rec.GameID {
-			all = append(all, r)
-			known[r.GameID] = true
-		}
-	}
-	all = append(all, rec) // ours, as we know it — whether or not the stream drain caught it
-	known[rec.GameID] = true
-
 	keep := config.ReplayKeepSet(all, pinned)
 	if !keep[rec.GameID] {
-		// Can't happen while ReplayRecentN > 0 (a finishing game is the most
-		// recent of all), but the policy is the keep set, not this comment.
 		return
 	}
 
-	// Displacement: every listed replay whose game we can see and which the
-	// keep set no longer covers — aged out of the recent set without ranking
-	// in its bucket's top N — loses its replay. Done before our own copy so
-	// the marker published last closes the whole change.
-	if ids, err := natspkg.ListReplayGameIDs(ctx, js); err != nil {
+	// A replay whose record is not there yet is another archiver's business.
+	known := make(map[string]bool, len(all))
+	for _, r := range all {
+		known[r.GameID] = true
+	}
+	ids, err := natspkg.ListReplayGameIDs(ctx, js)
+	if err != nil {
 		log.Printf("replay %s: displacement check: %v", rec.GameID, err)
-	} else {
-		for _, id := range ids {
-			if known[id] && !keep[id] {
-				log.Printf("replay %s: no longer in the keep set (top %d per bucket, last %d games, or pinned), purging its replay", id, config.ReplayTopN, config.ReplayRecentN)
-				_ = natspkg.PurgeReplay(ctx, js, id)
-			}
+	}
+	for _, id := range ids {
+		if known[id] && !keep[id] {
+			log.Printf("replay %s: no longer in the keep set (top %d per bucket, last %d games, or pinned), purging its replay", id, config.ReplayTopN, config.ReplayRecentN)
+			_ = natspkg.PurgeReplay(ctx, js, id)
 		}
 	}
 
@@ -99,10 +77,8 @@ func maybeArchiveReplay(ctx context.Context, js jetstream.JetStream, kv jetstrea
 	log.Printf("replay %s: archived (%s, %s)", rec.GameID, rec.Mode, why)
 }
 
-// fetchArchiveRecords reads every record off the archive stream (latest per
-// game ID, though a game only ever publishes one). Completion is detected by
-// the stream's last sequence at the time of the call — the stream is
-// append-only, so once that sequence is delivered the drain is complete.
+// fetchArchiveRecords returns the records on the archive stream, or those it
+// could read in 10 s.
 func fetchArchiveRecords(ctx context.Context, js jetstream.JetStream) ([]config.ArchiveRecord, error) {
 	s, err := js.Stream(ctx, config.ArchiveStream)
 	if err != nil {
@@ -113,41 +89,25 @@ func fetchArchiveRecords(ctx context.Context, js jetstream.JetStream) ([]config.
 		return nil, nil
 	}
 
-	ch, cancel, err := natspkg.NewOrderedConsumer(ctx, js, natspkg.OrderedConsumerConfig{
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ch, _, err := natspkg.NewOrderedConsumer(ctx, js, natspkg.OrderedConsumerConfig{
 		Stream:        config.ArchiveStream,
 		FilterSubject: config.ArchiveSubject,
 	})
 	if err != nil {
 		return nil, err
 	}
-	defer cancel()
-
-	drainCtx, drainCancel := context.WithTimeout(ctx, 10*time.Second)
-	defer drainCancel()
-
-	seen := make(map[string]int)
 	var out []config.ArchiveRecord
-	for {
-		select {
-		case <-drainCtx.Done():
-			return out, nil // partial read beats no decision at all
-		case msg, ok := <-ch:
-			if !ok {
-				return out, nil
-			}
-			var rec config.ArchiveRecord
-			if json.Unmarshal(msg.Data(), &rec) == nil && rec.GameID != "" {
-				rec.Normalize()
-				if i, dup := seen[rec.GameID]; dup {
-					out[i] = rec
-				} else {
-					seen[rec.GameID] = len(out)
-					out = append(out, rec)
-				}
-			}
-			if md, err := msg.Metadata(); err == nil && md.Sequence.Stream >= lastSeq {
-				return out, nil
-			}
+	for msg := range ch {
+		var rec config.ArchiveRecord
+		if json.Unmarshal(msg.Data(), &rec) == nil && rec.GameID != "" {
+			rec.Normalize()
+			out = append(out, rec)
+		}
+		if md, err := msg.Metadata(); err == nil && md.Sequence.Stream >= lastSeq {
+			break
 		}
 	}
+	return out, nil
 }

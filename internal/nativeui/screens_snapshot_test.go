@@ -1,9 +1,7 @@
 package nativeui
 
-// Opt-in visual verification for the 8-bit look and feel: renders the login,
-// lobby, game (plain and with the NATS message strip up) and archive screens
-// plus a populated sample board via a headless GPU window and writes PNGs for
-// inspection. Skipped unless FW_SNAPSHOT_DIR is set (needs a GPU):
+// Renders the login, lobby, game, replay and archive screens and a sample board
+// to PNGs for inspection. Skipped unless FW_SNAPSHOT_DIR is set (needs a GPU):
 //
 //	FW_SNAPSHOT_DIR=/tmp go test ./internal/nativeui/ -run TestScreenSnapshots
 
@@ -29,23 +27,16 @@ import (
 	"jetris/internal/render"
 )
 
-// snapshotPNG renders one frame with the given layout func into the standard
-// 1200×820 window and writes it to dir/name.png.
+// snapshotPNG renders one frame into the standard 1200×820 window and writes it
+// to dir/name.png.
 func snapshotPNG(t *testing.T, w *headless.Window, dir, name string, frame func(gtx C)) {
 	t.Helper()
 	snapshotPNGSized(t, w, dir, name, image.Pt(1200, 820), frame)
 }
 
-// snapshotPNGSized is snapshotPNG for a window of the given size (the
-// headless window must have been created at that size).
-//
-// The frame is given a live (if eventless) input source. A zero Source has
-// been a DISABLED one since Gio v0.10 moved Enabled() onto it — `s.r != nil
-// && !s.disabled`, where v0.8's Context.Enabled() only asked about the
-// context's own flag — and every material widget paints its disabled look
-// when the context is disabled: without this the buttons in these
-// screenshots come out washed grey, which is not what anyone running the app
-// sees.
+// snapshotPNGSized is snapshotPNG for a window created at the given size. The
+// frame gets a live input source: a zero Source counts as disabled, and Gio
+// draws every widget of a disabled context washed grey.
 func snapshotPNGSized(t *testing.T, w *headless.Window, dir, name string, size image.Point, frame func(gtx C)) {
 	t.Helper()
 	var ops op.Ops
@@ -73,9 +64,8 @@ func snapshotPNGSized(t *testing.T, w *headless.Window, dir, name string, size i
 	}
 }
 
-// sampleBoard builds a small hand-authored snapshot exercising every cell
-// look: empty grid, locked stacks from several players, an active piece, and
-// an adversarial row.
+// sampleBoard shows every cell look: empty grid, locked stacks of several
+// players, an active piece and a garbage row.
 func sampleBoard() engine.BoardSnapshot {
 	const w, h = 10, 16
 	rows := make([]game.Row, h)
@@ -88,12 +78,10 @@ func sampleBoard() engine.BoardSnapshot {
 	active := func(r, c int, pt game.PieceType, pi int) {
 		rows[r].Cells[c] = game.Cell{Active: true, PieceType: pt, PlayerIdx: pi}
 	}
-	// A falling T piece (own, player 0).
 	active(3, 4, game.PieceT, 0)
 	active(4, 3, game.PieceT, 0)
 	active(4, 4, game.PieceT, 0)
 	active(4, 5, game.PieceT, 0)
-	// Locked stacks from a few players.
 	for c := 0; c < 4; c++ {
 		lock(13, c, game.PieceJ, 1)
 	}
@@ -105,16 +93,15 @@ func sampleBoard() engine.BoardSnapshot {
 	lock(13, 6, game.PieceI, 2)
 	lock(13, 8, game.PieceO, 0)
 	lock(14, 8, game.PieceO, 0)
-	// Adversarial garbage row at the bottom.
 	for c := 0; c < w; c++ {
 		rows[15].Cells[c] = game.Cell{Occupied: true, Adversarial: true, PlayerIdx: 3}
 	}
 	return engine.BoardSnapshot{Width: w, Height: h, VisibleStart: 0, Rows: rows}
 }
 
-// sampleStreamMsgs is a hand-authored message log for the "Show NATS messages"
-// strip: two multi-cell moves (each one atomic batch, so each is one tinted
-// transaction block) with an untinted single-message meta publish between them.
+// sampleStreamMsgs is a log for the NATS messages strip: two multi-cell moves
+// (one atomic batch each, so one tinted block each) around a single-message
+// meta publish.
 func sampleStreamMsgs() []streamMsg {
 	base := time.Date(2026, 1, 1, 20, 15, 4, 0, time.UTC)
 	at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
@@ -150,8 +137,7 @@ func TestScreenSnapshots(t *testing.T) {
 		a := newTestApp()
 		a.lobby = lobby.New(nil, nil, "tester", "tester")
 		a.screen = screenLobby
-		// A favorite's full label — long enough to need the header's
-		// single-line truncation at the default window.
+		// A label long enough to be cut in the default window's header.
 		a.connName, a.connURL = "Jetris (EU central)", "nats://172.105.76.148:4222"
 		a.chatLog = []lobby.ChatMessage{
 			{Name: "alice", Text: "ready when you are"},
@@ -160,9 +146,8 @@ func TestScreenSnapshots(t *testing.T) {
 		snapshotPNG(t, w, dir, "screen_lobby", func(gtx C) { a.layout(gtx) })
 	})
 
-	// An open game's Share (share.go): the game's link as a QR code over the
-	// lobby, with what opening it does — and the login screen a nameless
-	// game link lands on, saying which game Play joins.
+	// An open game's Share over the lobby, and the login screen a nameless game
+	// link lands on.
 	t.Run("lobby_share", func(t *testing.T) {
 		a := newTestApp()
 		a.lobby = lobby.New(nil, nil, "tester", "tester")
@@ -176,10 +161,7 @@ func TestScreenSnapshots(t *testing.T) {
 		snapshotPNG(t, w, dir, "screen_login_join", func(gtx C) { login.layout(gtx) })
 	})
 
-	// The games list with a NAMED game beside an unnamed one: a game its
-	// creator named heads its row with the name whole — the name IS its ID
-	// (config.GameName) — where a generated ID is cut to its first group
-	// (shortID).
+	// A named game beside an unnamed one, whose generated ID is cut (shortID).
 	t.Run("game_names", func(t *testing.T) {
 		a := newTestApp()
 		a.lobby = lobby.New(nil, nil, "tester", "tester")
@@ -204,10 +186,8 @@ func TestScreenSnapshots(t *testing.T) {
 		})
 	})
 
-	// The same login and lobby screens on a display larger than the default
-	// window (1920×1200): the card and the columns keep their dp size — the
-	// frame is never stretched (app.go, layout) — the card centred on the
-	// backdrop, the lobby's panel taking the width its columns leave.
+	// On a display larger than the default window, the card and the columns
+	// keep their dp size.
 	t.Run("large_display", func(t *testing.T) {
 		big, err := headless.NewWindow(1920, 1200)
 		if err != nil {
@@ -228,10 +208,8 @@ func TestScreenSnapshots(t *testing.T) {
 		snapshotPNGSized(t, big, dir, "screen_lobby_large", size, func(gtx C) { a.layout(gtx) })
 	})
 
-	// The lobby while hosting the embedded server (LAN mode): the header
-	// names the server, the menu column carries the page's URL over the NATS
-	// one and the Show QR code button — and, pressed, the QR modal over the
-	// lobby with the join link under the code.
+	// The lobby while hosting the LAN party: the page's URL and the NATS one in
+	// the menu, then the QR modal.
 	t.Run("lobby_lan", func(t *testing.T) {
 		a := newTestApp()
 		a.lobby = lobby.New(nil, nil, "tester", "tester")
@@ -251,10 +229,8 @@ func TestScreenSnapshots(t *testing.T) {
 		snapshotPNG(t, w, dir, "screen_lobby_lan_nobuild", func(gtx C) { a.layout(gtx) })
 	})
 
-	// The login screen on a phone, upright: the card at the screen's width —
-	// and with the keyboard up, when a third of the height is left: the
-	// column scrolls in it, the name field at the top, the card's frame
-	// whole around its rows instead of clamped to the window's foot.
+	// The login screen on an upright phone, and with the keyboard up, when the
+	// column scrolls in the third of the height left.
 	t.Run("login_phone", func(t *testing.T) {
 		for _, c := range []struct {
 			name string
@@ -272,7 +248,7 @@ func TestScreenSnapshots(t *testing.T) {
 		}
 	})
 
-	// The login screen's LAN party tab: the IP, the three ports, the two URLs.
+	// The LAN party tab.
 	t.Run("login_lan", func(t *testing.T) {
 		a := NewWithPicker(config.Config{}, []string{"alpha", "beta", "demo"}, "beta", prefs.DefaultFavorites())
 		a.th = newTestApp().th
@@ -295,9 +271,8 @@ func TestScreenSnapshots(t *testing.T) {
 	})
 
 	t.Run("game_award", func(t *testing.T) {
-		// A T-spin double, Back-to-Back, third clear of a combo: the award
-		// banner a third of a second in — popped in, not yet fading — over
-		// the crew's board, the shared score already counting it.
+		// The award banner a third of a second after a Back-to-Back T-spin
+		// double, over the crew's board.
 		now := time.Date(2026, 9, 3, 10, 0, 0, 0, time.Local)
 		a := newTestApp()
 		a.eng = engine.New(nil, "g1", "alice", "bob", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
@@ -321,10 +296,8 @@ func TestScreenSnapshots(t *testing.T) {
 
 	t.Run("game_focus", func(t *testing.T) {
 
-		// Mid-game keyboard focus, driven through a real input.Router the
-		// way the window loop does it: the playfield's frame lights up white
-		// while the keys drive the piece; after a click into the chat panel
-		// the white ring moves to the chat and the editor's hint flips.
+		// Keyboard focus in a game, through a real input.Router: the white
+		// frame is on the board, then on the chat after a click into it.
 		a := newTestApp()
 		a.eng = engine.New(nil, "g1", "alice", "bob", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
 		a.gamePlayers = []lobby.PlayerSummary{
@@ -341,7 +314,7 @@ func TestScreenSnapshots(t *testing.T) {
 			a.layout(gtx)
 			r.Frame(gtx.Ops)
 		}
-		gameFrame(a, &r) // the game is playable: the keys go to the board
+		gameFrame(a, &r) // the keys go to the board
 		snapshotPNG(t, w, dir, "screen_game_keys_board", frame)
 		press(&r, chatBtnPressX, chatBtnPressY)
 		gameFrame(a, &r)
@@ -390,9 +363,8 @@ func TestScreenSnapshots(t *testing.T) {
 		})
 	})
 
-	// The teams spectator's two wells side by side on the game's dark ground,
-	// each tinted and labeled in its team's color (boardFX.tint): Team A cyan,
-	// Team B magenta — the pieces keep their own palette.
+	// A teams spectator's two wells, each tinted and labelled in its team's
+	// color.
 	t.Run("board_team_tint", func(t *testing.T) {
 		a := newTestApp()
 		snap := sampleBoard()
@@ -419,10 +391,8 @@ func TestScreenSnapshots(t *testing.T) {
 		})
 	})
 
-	// The lobby's panel with something in it — the games on offer on one tab
-	// and the games played on the other. The panel is drawn on its own rather
-	// than through the lobby screen because a lobby with no NATS behind it
-	// has no games and no history to list.
+	// The lobby's panel with games on both tabs, drawn alone, as a lobby
+	// without NATS has none to list.
 	t.Run("lobby_panel", func(t *testing.T) {
 		a := newTestApp()
 		a.lobby = lobby.New(nil, nil, "tester", "tester")
@@ -439,10 +409,7 @@ func TestScreenSnapshots(t *testing.T) {
 		}
 	})
 
-	// The games list on a phone: every row's line packed and wrapped inside
-	// the column the panel leaves it, its actions on a line of their own
-	// under it. A Flex of the four info labels beside the buttons printed the
-	// settings string DOWN the screen, a letter per line.
+	// The games list on a phone.
 	t.Run("lobby_games_phone", func(t *testing.T) {
 		phone, err := headless.NewWindow(390, 620)
 		if err != nil {
@@ -463,8 +430,7 @@ func TestScreenSnapshots(t *testing.T) {
 		})
 	})
 
-	// A history row for a game with a replay archive: the Replay action next
-	// to View board.
+	// A history row with a replay.
 	t.Run("history_row_replay", func(t *testing.T) {
 		a := newTestApp()
 		rec := sampleReplayRecord()
@@ -478,10 +444,7 @@ func TestScreenSnapshots(t *testing.T) {
 		})
 	})
 
-	// The same row for a game in its bucket's top 10: gold edge bar and
-	// TOP 10 tag, over a plain (recent-only) row for contrast — on the
-	// lobby's dark ground, where the marker has to read as a mark and not as
-	// a selected row.
+	// A top 10 row over a plain one, on the lobby's dark ground.
 	t.Run("history_row_top10", func(t *testing.T) {
 		a := newTestApp()
 		rec := sampleReplayRecord()
@@ -499,9 +462,7 @@ func TestScreenSnapshots(t *testing.T) {
 		})
 	})
 
-	// The replay screen mid-playback: two competitive boards seeked to the
-	// playhead, the transport under them — the clear timeline with its
-	// player-colored markers, the scrub slider, the keys and the speeds.
+	// The replay screen mid-playback.
 	t.Run("replay", func(t *testing.T) {
 		a := newTestApp()
 		rv := loadedReplay(sampleReplayRecord())
@@ -509,21 +470,18 @@ func TestScreenSnapshots(t *testing.T) {
 		a.screen = screenReplay
 		snapshotPNG(t, w, dir, "screen_replay", func(gtx C) { a.layout(gtx) })
 
-		// The same replay paused: PAUSED status line, PLAY in place of PAUSE.
+		// Paused.
 		rv.playing = false
 		snapshotPNG(t, w, dir, "screen_replay_paused", func(gtx C) { a.layout(gtx) })
 
-		// And at 8×, cued near the end — the slider all but full.
+		// At 8×, near the end.
 		rv.playing, rv.speed = true, 8
 		rv.head = rv.tl.dur - 20*time.Second
 		snapshotPNG(t, w, dir, "screen_replay_fast", func(gtx C) { a.layout(gtx) })
 	})
 
-	// The replay's NATS messages: the transactions panel under the boards,
-	// the playhead's NOW across its middle, the transactions just applied
-	// over it and the next under it — at the default window and on a
-	// 2560×1440 one, where the boards take the room the window opens up
-	// (and, without the panel, all of it).
+	// The replay's NATS messages around the playhead, in the default window and
+	// at 2560×1440, where the boards take the extra room.
 	t.Run("replay_natsmsgs", func(t *testing.T) {
 		a := newTestApp()
 		rv := loadedReplay(sampleReplayRecord())
@@ -543,8 +501,7 @@ func TestScreenSnapshots(t *testing.T) {
 		snapshotPNGSized(t, big, dir, "screen_replay_big", image.Pt(2560, 1440), func(gtx C) { a.layout(gtx) })
 	})
 
-	// A spectator's NATS messages: the stream's last transactions over a
-	// NOW marker at the live edge.
+	// A spectator's NATS messages: the last transactions, over a NOW marker.
 	t.Run("game_spectator_natsmsgs", func(t *testing.T) {
 		a := newTestApp()
 		a.eng = engine.New(nil, "g1", "spec", "", config.ModeCooperative, engine.ModeSpectator, 0, 0, 0)
@@ -555,10 +512,8 @@ func TestScreenSnapshots(t *testing.T) {
 		snapshotPNG(t, w, dir, "screen_game_spectator_natsmsgs", func(gtx C) { a.layout(gtx) })
 	})
 
-	// The replay's Share: the link as a QR code over the dimmed deck, with
-	// Copy link; and the same modal for a server a browser cannot reach,
-	// which says why instead. (A pinned replay's history row — the PINNED
-	// tag — is the history_row_top10 snapshot's first row.)
+	// The replay's Share, and the same modal for a server a browser cannot
+	// reach.
 	t.Run("replay_share", func(t *testing.T) {
 		a := newTestApp()
 		rv := loadedReplay(sampleReplayRecord())
@@ -566,16 +521,15 @@ func TestScreenSnapshots(t *testing.T) {
 		a.screen = screenReplay
 		a.connName, a.connURL = "Jetris EU central", "nats://eu-central.jetris.net:4222"
 		a.favorites = prefs.DefaultFavorites()
-		a.openShare(rv)
+		a.openShareFor(rv.rec.GameID)
 		snapshotPNG(t, w, dir, "screen_replay_share", func(gtx C) { a.layout(gtx) })
 		a.connName, a.connURL = "nats://10.0.0.5:4222", ""
 		a.favorites = nil
-		a.openShare(rv)
+		a.openShareFor(rv.rec.GameID)
 		snapshotPNG(t, w, dir, "screen_replay_share_nolink", func(gtx C) { a.layout(gtx) })
 	})
 
-	// The replay still loading: the copy's own message count as a progress
-	// bar, and no transport until there is something to play.
+	// The replay still loading: a progress bar and no transport.
 	t.Run("replay_loading", func(t *testing.T) {
 		a := newTestApp()
 		rv := newReplayView(sampleReplayRecord())
@@ -585,9 +539,8 @@ func TestScreenSnapshots(t *testing.T) {
 		snapshotPNG(t, w, dir, "screen_replay_loading", func(gtx C) { a.layout(gtx) })
 	})
 
-	// The replay's opening: the recorded countdown popping over the boards
-	// before the first cell of the game lands — the number mid-pop (gold) and
-	// the final GO! (green), the status line counting down with them.
+	// The recorded countdown over the replay's boards: a number mid-pop, then
+	// GO!
 	t.Run("replay_countdown", func(t *testing.T) {
 		now := time.Date(2026, 7, 23, 14, 0, 0, 0, time.Local)
 		cases := []struct {
@@ -600,8 +553,8 @@ func TestScreenSnapshots(t *testing.T) {
 			rv.head = tc.head
 			a.replayView = rv
 			a.screen = screenReplay
-			// Two frames: the first notices the number and starts its pop,
-			// the second (200ms on) draws it mid-pop.
+			// The first frame notices the number and starts its pop, the second
+			// (200 ms on) draws it.
 			snapshotPNG(t, w, dir, "screen_replay_countdown_"+tc.name, func(gtx C) {
 				gtx.Now = now
 				a.layout(gtx)
@@ -611,19 +564,13 @@ func TestScreenSnapshots(t *testing.T) {
 		}
 	})
 
-	// The replay's ending, three seconds into the winner show: the WINNER
-	// banner floated up out of the winning well under the trophy and its
-	// rank caption, the winner's name gold in bold italic on the board and
-	// in the summary line (scores now shown), the verdict on the status line,
-	// the beaten board OUT behind a wash — with the trophy graded by the
-	// game's rank in its bucket: legendary (#1), epic (top 3, here a teams
-	// game), rare (top 10, a co-op run), and the plain bronze cup below that.
+	// A replay's ending three seconds into the winner show, with the trophy of
+	// each rank: legendary (#1), epic (top 3), rare (top 10) and bronze.
 	t.Run("spectate_done", func(t *testing.T) { snapshotSpectateDone(t, w, dir) })
 
 	t.Run("game_won", func(t *testing.T) {
-		// A winning player's screen a few seconds after the win: the crown
-		// settled over the board on top of the fireworks, under the
-		// scanlines, beside the game-over box.
+		// A winner's screen a few seconds after the win: the crown over the
+		// board, beside the game-over box.
 		now := time.Date(2026, 7, 23, 14, 6, 3, 300_000_000, time.Local)
 		cases := []struct {
 			name     string
@@ -647,9 +594,7 @@ func TestScreenSnapshots(t *testing.T) {
 				a.layout(gtx)
 			})
 		}
-		// The game-over box's Share over the winning screen: the modal and
-		// its QR code stand above the crown, which floats over the
-		// fireworks but never over a modal.
+		// The game-over box's Share stands above the crown.
 		a := newTestApp()
 		a.eng = engine.New(nil, "g1", "alice", "bob", config.ModeCompetitive, engine.ModePlayer, 0, 0, 0)
 		a.eng.SetOwnTotalsForTest(4200, 33)
@@ -694,13 +639,10 @@ func TestScreenSnapshots(t *testing.T) {
 	})
 }
 
-// The spectator's live ending, composed as the game screen lays it out —
-// the legend on the left, the boards strip center, the result box on the
-// right — three seconds into the show, for a competitive game whose winner
-// is the bucket's best (the legendary cup holding the I piece) and a teams
-// game ranked #2 (epic, the T piece). A spectator engine without a stream
-// has no opponent boards to show, so the strip is composed here from the
-// sample board with the same crown / knockout wraps spectatorBoards uses.
+// A spectator's live ending three seconds in, for a competitive game
+// (legendary) and a teams game ranked #2 (epic). An engine without a stream has
+// no boards to show, so the strip is composed here from the sample board,
+// wrapped as spectatorBoards does.
 func snapshotSpectateDone(t *testing.T, w *headless.Window, dir string) {
 	now := time.Date(2026, 7, 23, 14, 6, 3, 300_000_000, time.Local)
 	at := now.Add(-3300 * time.Millisecond)
@@ -729,8 +671,7 @@ func snapshotSpectateDone(t *testing.T, w *headless.Window, dir string) {
 			gtx.Now = now
 			view := a.snapshotGame(now)
 			view.outcome = tc.oc
-			// The scoreboard as the spectator's engine folded it: the same
-			// totals the outcome ranks by.
+			// The totals the outcome ranks by.
 			view.playerScores, view.perSeat = tc.oc.scores, perSeatScored(tc.gmode, false)
 			fillRect(gtx.Ops, image.Rectangle{Max: gtx.Constraints.Max}, colBg)
 			layout.UniformInset(unit.Dp(20)).Layout(gtx, func(gtx C) D {
@@ -788,11 +729,9 @@ func snapshotSpectateDone(t *testing.T, w *headless.Window, dir string) {
 	}
 }
 
-// loadedReplay is a replay view as it stands once its recording is loaded:
-// boards filled from the sample board, and a timeline that carries the
-// countdown, a scatter of clear markers and a length — but no cells, so the
-// boards keep the picture fillReplayBoards put there instead of being seeked
-// out from under it. The playhead sits two and a half minutes in.
+// loadedReplay is a replay two and a half minutes in: a timeline with a
+// countdown, clear markers and a length, but no cells, so the boards keep what
+// fillReplayBoards put there instead of being seeked.
 func loadedReplay(rec config.ArchiveRecord) *replayView {
 	rv := newReplayView(rec)
 	fillReplayBoards(rv)
@@ -800,8 +739,7 @@ func loadedReplay(rec config.ArchiveRecord) *replayView {
 	for i, n := range []int{5, 4, 3, 2, 1, 0} {
 		tl.counts = append(tl.counts, countMark{off: time.Duration(i) * time.Second, n: n})
 	}
-	// A clear every eleven seconds or so, sizes and players cycling, so the
-	// timeline reads as a game with a shape rather than a picket fence.
+	// A clear every eleven seconds or so, sizes and players cycling.
 	for i := 0; i < 30; i++ {
 		tl.marks = append(tl.marks, clearMark{
 			off:   tl.startOff + time.Duration(i*11+3)*time.Second,
@@ -809,8 +747,7 @@ func loadedReplay(rec config.ArchiveRecord) *replayView {
 			lines: []int{1, 1, 2, 1, 4, 1, 2, 3}[i%8],
 		})
 	}
-	// And every seat's totals climbing with the clears — the scoreboard the
-	// boards carry under their labels.
+	// Every seat's totals climb with the clears.
 	if n := len(rec.Players); n > 0 {
 		totals := make([]scoreMark, n)
 		for i, m := range tl.marks {
@@ -826,8 +763,8 @@ func loadedReplay(rec config.ArchiveRecord) *replayView {
 	return rv
 }
 
-// fillReplayBoards seeds a replay view's boards from the sample board: the
-// first board gets it whole, every other board its non-garbage cells.
+// fillReplayBoards gives the first board the sample whole, the others its
+// non-garbage cells.
 func fillReplayBoards(rv *replayView) {
 	src := sampleBoard()
 	for r, row := range src.Rows {
@@ -845,8 +782,7 @@ func fillReplayBoards(rv *replayView) {
 	}
 }
 
-// sampleTeamsReplayRecord is a finished teams game: Team B (carol, an agent,
-// and dave) beat Team A.
+// sampleTeamsReplayRecord is a teams game won by team B, one of them an agent.
 func sampleTeamsReplayRecord() config.ArchiveRecord {
 	return config.ArchiveRecord{
 		Version:     config.ArchiveRecordVersion,
@@ -872,7 +808,6 @@ func sampleTeamsReplayRecord() config.ArchiveRecord {
 	}
 }
 
-// sampleCoopReplayRecord is a finished two-seat cooperative run.
 func sampleCoopReplayRecord() config.ArchiveRecord {
 	return config.ArchiveRecord{
 		Version:     config.ArchiveRecordVersion,
@@ -893,7 +828,6 @@ func sampleCoopReplayRecord() config.ArchiveRecord {
 	}
 }
 
-// sampleReplayRecord is a finished competitive game with a replay archive.
 func sampleReplayRecord() config.ArchiveRecord {
 	return config.ArchiveRecord{
 		Version:     config.ArchiveRecordVersion,
@@ -912,8 +846,7 @@ func sampleReplayRecord() config.ArchiveRecord {
 	}
 }
 
-// sampleServerLog is a server log tail: players coming and going, a game
-// created and started, and one whose countdown an agent ran.
+// sampleServerLog is a server log with every kind of line.
 func sampleServerLog() []config.LogEntry {
 	t0 := time.Date(2026, 9, 4, 13, 2, 11, 0, time.Local)
 	mk := func(i int, kind, name string, agent bool, mode config.GameMode, players int) config.LogEntry {

@@ -5,9 +5,6 @@ import (
 	"testing"
 )
 
-// A sine through the codec comes back close to itself: the ratio of the
-// signal to what the codec did to it is well over 20 dB for a tone at a
-// speaking level, and silence codes to silence.
 func TestCodecRoundTrip(t *testing.T) {
 	frames := SineFrames(440, -20, 10)
 	var enc CodecState
@@ -43,9 +40,7 @@ func TestCodecRoundTrip(t *testing.T) {
 	}
 }
 
-// Encoding is deterministic — the same state and samples code the same
-// bytes — and the state the encoder advances to is the one a decoder of
-// those bytes ends in.
+// Encoding is deterministic, and leaves the state a decoder ends in.
 func TestCodecLockstep(t *testing.T) {
 	pcm := SineFrames(1000, -6, 1)[0]
 	a, b := CodecState{Predictor: 123, StepIndex: 10}, CodecState{Predictor: 123, StepIndex: 10}
@@ -66,8 +61,6 @@ func TestCodecLockstep(t *testing.T) {
 	}
 }
 
-// Every field of the header survives the wire, extremes included, and
-// anything else is refused.
 func TestPacketRoundTrip(t *testing.T) {
 	p := Packet{Header: Header{VerCodec: VerCodec, Flags: FlagStart, Seq: 0xFFFF, Predictor: -32768, StepIndex: 88}}
 	for i := range p.Data {

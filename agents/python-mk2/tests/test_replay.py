@@ -8,8 +8,8 @@ from python_mk2.replay import REPLAY_RECENT_N, REPLAY_TOP_N, ReplayRecord, repla
 
 
 def test_replay_keep_set_pins():
-    """A pinned game stays in the set out of both the top N and the recent N,
-    and the top set is unchanged by it."""
+    """A pin keeps a game that is out of both the top N and the recent N, without
+    ranking it."""
     t0 = datetime(2026, 8, 1, 12, 0, 0, tzinfo=timezone.utc)
     total = REPLAY_TOP_N + REPLAY_RECENT_N + 1
     recs = [ReplayRecord(game_id=f"g-{i:02d}", mode=MODE_COOPERATIVE, total_score=i * 100,
@@ -44,7 +44,7 @@ def test_rank_order():
                             started_at=t0 + timedelta(minutes=finished - minutes), finished_at=t0 + timedelta(minutes=finished))
 
     high, quick, slow, newer = rec("a", 500, 5, 10), rec("b", 300, 2, 10), rec("c", 300, 4, 10), rec("d", 300, 2, 20)
-    assert high.rank_before(quick) and not quick.rank_before(high)
-    assert quick.rank_before(slow), "the shorter game ranks first on a tie"
-    assert newer.rank_before(quick), "the newer finish ranks first on a tie"
-    assert newer.recent_before(high) and high.recent_before(quick), "newer first, then the game ID"
+    # By score, then the shorter game, then the newer finish.
+    assert sorted([slow, quick, newer, high], key=ReplayRecord.rank_key) == [high, newer, quick, slow]
+    # Newer first, then the game ID.
+    assert sorted([slow, quick, newer, high], key=ReplayRecord.recent_key) == [newer, high, quick, slow]

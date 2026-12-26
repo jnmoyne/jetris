@@ -7,10 +7,7 @@ import (
 	"jetris/internal/config"
 )
 
-// TallyEvent counts a lock by every name its event carries: the clear by
-// its size, the spin, the Back-to-Back, the longest combo, the perfect
-// clear, the attack it sent — by the game's rule — and the sender's piece
-// count, kept at the highest announced (a game_over's too).
+// A lock counts by every name its event carries; the piece count is the highest announced.
 func TestTallyEvent(t *testing.T) {
 	var st config.PlayerStats
 	events := []GameEvent{
@@ -30,8 +27,8 @@ func TestTallyEvent(t *testing.T) {
 	want := config.PlayerStats{
 		Singles: 2, Doubles: 2, Triples: 1, Quads: 2,
 		TSpins: 3, MiniTSpins: 1, BackToBacks: 2, MaxCombo: 3, PerfectClears: 1,
-		// The Guideline attack table: single 0, double 1, quad 4, B2B perfect
-		// quad 4+2+10, T-spin double B2B 4+2, Mini single 0, 180 triple 6.
+		// By the Guideline table: single 0, double 1, quad 4, B2B perfect quad 4+2+10, B2B T-spin
+		// double 4+2, Mini single 0, 180 triple 6.
 		Attack: 0 + 1 + 4 + 16 + 0 + 6 + 0 + 6,
 		Pieces: 12,
 	}
@@ -39,8 +36,7 @@ func TestTallyEvent(t *testing.T) {
 		t.Errorf("tally = %+v\nwant    %+v", st, want)
 	}
 
-	// One row per line where the game attacks by lines, and no attack at
-	// all on the crew's board.
+	// One row per line without it, and no attack on a crew's board.
 	var plain, coop config.PlayerStats
 	TallyEvent(&plain, GameEvent{Kind: EventLineClear, LinesCleared: 3}, true, false)
 	TallyEvent(&coop, GameEvent{Kind: EventLineClear, LinesCleared: 3}, false, true)
@@ -49,10 +45,7 @@ func TestTallyEvent(t *testing.T) {
 	}
 }
 
-// An engine tallies every seat's events as it folds their totals — its own
-// echo included, so its own tally is the one every other engine has — and a
-// replay of an event already folded (the same totals again) counts nothing
-// twice.
+// Every seat's events count, our own echo included, and a replay counts nothing twice.
 func TestPlayerStatsFold(t *testing.T) {
 	e := New(nil, "g", "me", "", config.ModeCompetitive, ModePlayer, 0, 0, 0)
 	ctx := context.Background()
@@ -60,7 +53,7 @@ func TestPlayerStatsFold(t *testing.T) {
 	for _, ev := range []GameEvent{
 		{Kind: EventLineClear, PlayerID: "them", LinesCleared: 1, Score: 100, TotalScore: 100, TotalLines: 1, PieceCount: 4},
 		quad,
-		quad, // the ordered stream read again: already folded
+		quad, // a replay: already folded
 		{Kind: EventLineClear, PlayerID: "them", TSpin: 2, Score: 400, TotalScore: 1300, TotalLines: 5, PieceCount: 13},
 		{Kind: EventLineClear, PlayerID: "me", LinesCleared: 2, Combo: 1, Score: 350, TotalScore: 350, TotalLines: 2, PieceCount: 6},
 	} {

@@ -8,16 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 )
 
-// ListContexts returns the sorted names of the NATS CLI contexts defined under
-// <XDG_CONFIG_HOME|~/.config>/nats/context/*.json plus the currently selected
-// context name from <parent>/nats/context.txt — the same path resolution the
-// orbit natscontext package uses to connect (it exposes no lister, hence this
-// one). A missing context directory is not an error: (nil, "", nil). A selected
-// name that no longer has a matching context file is reported as "".
+// ListContexts returns the sorted names of the NATS CLI's contexts and the
+// selected one, "" if it has no file. It looks where orbit's natscontext,
+// which has no lister, does. A missing directory is no error.
 func ListContexts() (names []string, selected string, err error) {
 	parent, err := contextsParent()
 	if err != nil {
@@ -32,12 +28,11 @@ func ListContexts() (names []string, selected string, err error) {
 		return nil, "", err
 	}
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
+		if name, ok := strings.CutSuffix(e.Name(), ".json"); ok && !e.IsDir() {
+			names = append(names, name)
 		}
-		names = append(names, strings.TrimSuffix(e.Name(), ".json"))
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 
 	if b, err := os.ReadFile(filepath.Join(parent, "nats", "context.txt")); err == nil {
 		if sel := strings.TrimSpace(string(b)); slices.Contains(names, sel) {
@@ -47,8 +42,7 @@ func ListContexts() (names []string, selected string, err error) {
 	return names, selected, nil
 }
 
-// contextsParent resolves the NATS CLI's config parent: $XDG_CONFIG_HOME, else
-// ~/.config (contexts live in <parent>/nats/context/).
+// contextsParent is the directory of the CLI's nats/ directory.
 func contextsParent() (string, error) {
 	if parent := os.Getenv("XDG_CONFIG_HOME"); parent != "" {
 		return parent, nil
@@ -60,10 +54,7 @@ func contextsParent() (string, error) {
 	return filepath.Join(home, ".config"), nil
 }
 
-// ContextURL returns the server URL a NATS CLI context points at — the "url"
-// field of its <parent>/nats/context/<name>.json — for display next to the
-// context's name. Best effort: "" when the file is missing or unreadable (the
-// orbit natscontext package resolves the full settings only on connect).
+// ContextURL returns a context's server URL for display, "" if unreadable.
 func ContextURL(name string) string {
 	parent, err := contextsParent()
 	if err != nil {

@@ -1,9 +1,7 @@
 package nativeui
 
-// Opt-in visual verification for the login screen's connection page: renders
-// the server browser (with probe results, a collapsed section, the add form)
-// and the LAN-mode tab via a headless GPU window and writes PNGs for
-// inspection. Skipped unless FW_SNAPSHOT_DIR is set (needs a GPU):
+// Renders the login screen's connection page to PNGs for inspection. Skipped
+// unless FW_SNAPSHOT_DIR is set (needs a GPU):
 //
 //	FW_SNAPSHOT_DIR=/tmp go test ./internal/nativeui/ -run TestPickerSnapshots
 
@@ -41,12 +39,12 @@ func TestPickerSnapshots(t *testing.T) {
 	a := NewWithPicker(config.Config{}, []string{"alpha", "beta", "demo", "prod-cluster"}, "beta",
 		append(prefs.DefaultFavorites(), prefs.Favorite{Label: "home lab", URL: "nats://192.168.1.20:4222"}))
 	a.th = newTestApp().th
-	a.connRefreshed = true // no page-opening refresh here: the results below are the picture
+	a.connRefreshed = true // no refresh on opening: the results below are the picture
 	a.connCtxURLs["beta"] = "nats://beta.example.com:4222"
 	a.connProbes[urlKey(prefs.JetrisUS.URL)] = probeResult{ok: true, msg: "✓ nats://demo.nats.io:4222 · Core NATS ping 38 ms · 3 players · 1 agent online", rtt: 38 * time.Millisecond, players: 3, agents: 1, lobby: true}
 	a.connProbes[urlKey(prefs.DefaultFavorites()[0].URL)] = probeResult{ok: true, msg: "✓ · Core NATS ping 12 ms · 1 player online", rtt: 12 * time.Millisecond, players: 1, lobby: true}
 	a.connProbes[urlKey("nats://192.168.1.20:4222")] = probeResult{msg: "✗ dial tcp 192.168.1.20:4222: connection refused"}
-	// The round's outcome: the list sorted by ping, the fastest selected.
+	// The round is over: the list is sorted by ping, the fastest selected.
 	a.connRoundDone = true
 	a.applyRefreshRound()
 
@@ -63,12 +61,12 @@ func TestPickerSnapshots(t *testing.T) {
 		}},
 		{"browser_reset", func() { a.connResetOpen = true }},
 		{"browser_undialable", func() {
-			// The browser build's view: nats:// rows greyed out.
+			// As in the browser build: nats:// rows greyed out.
 			a.connResetOpen = false
 			dialable = func(u string) bool { return strings.HasPrefix(u, "ws://") || strings.HasPrefix(u, "wss://") }
 		}},
 		{"browser_refreshing", func() {
-			// A round out: the top row and every probed row read as refreshing.
+			// A refresh round in progress.
 			dialable = origDialable
 			for _, f := range prefs.DefaultFavorites() {
 				a.connRound[urlKey(f.URL)] = true
@@ -76,11 +74,9 @@ func TestPickerSnapshots(t *testing.T) {
 			}
 		}},
 		{"browser_outdated", func() {
-			// A list saved by an earlier release: two Jetris servers by
-			// their old IPs, one still answering (faster than anything),
-			// one gone. Both read OUTDATED, sort under the failed row, and
-			// the cleanup row appears under the favorites; the fastest
-			// current server is the selection.
+			// A list from an earlier release: two Jetris servers by their old
+			// IPs, one still answering. Both read OUTDATED under the failed
+			// row, with the cleanup row below them.
 			a.connRound = map[string]bool{}
 			a.connProbing = map[string]bool{}
 			a.connSecClosed[secContexts] = true
@@ -92,7 +88,7 @@ func TestPickerSnapshots(t *testing.T) {
 			a.connPicked = false
 			a.connRoundDone = true
 			a.applyRefreshRound()
-			a.connBrowserLst.ScrollTo(len(a.favorites) + 1) // the tail of FAVORITES: the outdated rows and the cleanup row
+			a.connBrowserLst.ScrollTo(len(a.favorites) + 1) // the outdated rows and the cleanup row
 		}},
 	} {
 		st.setup()
@@ -101,8 +97,8 @@ func TestPickerSnapshots(t *testing.T) {
 			Ops:         &ops,
 			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
 			Constraints: layout.Exact(image.Pt(1200, 820)),
-			// Live source: a disabled context greys every material widget
-			// (see snapshotPNGSized).
+			// A live source: a disabled context greys every widget
+			// (snapshotPNGSized).
 			Source: new(input.Router).Source(),
 		}
 		a.layout(gtx)

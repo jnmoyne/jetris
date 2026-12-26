@@ -1,4 +1,4 @@
-"""A level faster than the agent's turns, against a live JetStream server."""
+"""A level faster than the agent's turns, on a live server."""
 
 import time
 
@@ -6,7 +6,6 @@ from conftest import needs_server
 from server_helpers import ServerEnv, assert_converged, publish_cell
 
 from python_mk2.consts import MODE_COOPERATIVE
-from python_mk2.coord import REPLAN_NONE
 from python_mk2.difficulty import difficulty_tuning
 from python_mk2.path import Active
 from python_mk2.planner import Placement
@@ -17,12 +16,9 @@ pytestmark = needs_server
 
 
 async def test_the_walk_follows_gravity_in_the_same_turn():
-    """At a level whose rows come faster than the agent's turns do (level 12
-    on: 28 ms a row against hard's 30 ms move step) every turn owes a fall.
-    The walk follows that fall in the same turn; left to a turn that owes
-    none, it never happens: the piece comes down its spawn columns onto the
-    stack, and whatever stands between it and its column there (a wall,
-    here) keeps it from its plan for good."""
+    """From level 12 on every turn owes a fall (28 ms a row against hard's 30 ms move
+    step): a walk that waited for a turn without one would find the piece on the
+    stack."""
     async with ServerEnv() as env:
         g = await env.shared_test_game(MODE_COOPERATIVE, 0, 2)
         g.a.tn = difficulty_tuning("hard")
@@ -32,9 +28,8 @@ async def test_the_walk_follows_gravity_in_the_same_turn():
             spawn_t, placed, topped = await g.spawn()
             assert placed and not topped
             p = g.piece
-            # A wall four rows high on the floor, a column clear of the
-            # piece's widest, and the plan beyond it: an easy walk up where
-            # the piece spawns, none along the floor.
+            # A wall four rows high between the piece and its column: an easy walk up where the
+            # piece spawns, none along the floor.
             wall = p.col + 4
             wc = WireCell(o=True, t=1)
             for r in range(g.h - 4, g.h):
@@ -43,12 +38,12 @@ async def test_the_walk_follows_gravity_in_the_same_turn():
             assert g.can_place(to.cells()), f"the plan's column {to.col} is off the {g.w}-column board"
             to = to._replace(row=g.drop_row_shared(to))
             plan = Placement(orient=to.orient, col=to.col, drop_row=to.row, dest=to.cells())
-            g.next_gravity = time.monotonic()  # the first turn owes a row already
+            g.next_gravity = time.monotonic()  # the first turn owes a row
 
         await g.execute(plan, spawn_t)
 
         async with g.mu:
-            assert g.replan == REPLAN_NONE, f"the piece was not driven to its plan: re-plan asked, piece {g.piece}"
+            assert not g.replan, f"the piece was not driven to its plan: re-plan asked, piece {g.piece}"
             assert g.piece is None and g.piece_idx == 1, "not locked"
             for c in plan.dest:
                 assert c in g.locked and g.locked[c].o, f"planned cell {c} not settled"

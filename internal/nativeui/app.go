@@ -1,14 +1,12 @@
-// Package nativeui is the native (Gio) player front end for Jetris. It drives
-// the lobby and engine business logic, draws directly into an OS window, and
-// reads engine.Updates / lobby.Updates straight off their Go channels, so a
-// NATS update reaches the screen within one display frame.
+// Package nativeui is Jetris's Gio front end. It draws the lobby and the
+// engine straight into an OS window (or the browser page's canvas), reading
+// their Updates channels directly.
 package nativeui
 
 import (
 	"context"
 	"image/color"
 	"slices"
-	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -39,7 +37,6 @@ import (
 	"jetris/internal/webdist"
 )
 
-// Layout type aliases used throughout the package.
 type (
 	C      = layout.Context
 	D      = layout.Dimensions
@@ -52,25 +49,18 @@ const (
 	screenLogin screenKind = iota
 	screenLobby
 	screenGame
-	screenArchive // viewing a finished game's end-of-game playfield from the history list
-	screenReplay  // replaying an archived game from its replay stream
+	screenArchive // a finished game's last playfields, from the history list
+	screenReplay  // an archived game replayed from its replay stream
 )
 
 const flashDur = 600 * time.Millisecond
 
-// countdownAnimDur is the pop-in duration for each pre-game countdown number;
-// countdownBaseSp is the settled font size of the centered number (drawn in
-// the pixel face, whose glyphs run much larger per point than the Go faces).
 const (
-	countdownAnimDur = 450 * time.Millisecond
-	countdownBaseSp  = 96.0
+	countdownAnimDur = 450 * time.Millisecond // each countdown number's pop-in
+	countdownBaseSp  = 96.0                   // its settled size, in the pixel face
 )
 
-// UI chrome colors (the board itself uses internal/render). The chrome is the
-// "modern 8-bit" theme: a dark blue-black backdrop with neon accents, chunky
-// square-cornered borders (colBorder), and hard offset shadows (colShadow).
-// The accent is the NATS brand blue, so the whole chrome carries the branding;
-// colNATSGreen is the logo's green, used for positive highlights.
+// The chrome's colors (the boards' are internal/render's).
 var (
 	colBg           = color.NRGBA{R: 0x0d, G: 0x0d, B: 0x16, A: 0xff}
 	colPanel        = color.NRGBA{R: 0x16, G: 0x16, B: 0x24, A: 0xff}
@@ -81,861 +71,554 @@ var (
 	colAccent       = color.NRGBA{R: 0x27, G: 0xaa, B: 0xe1, A: 0xff} // NATS brand blue
 	colNATSGreen    = color.NRGBA{R: 0x8d, G: 0xc6, B: 0x3f, A: 0xff} // NATS brand green
 	colErr          = color.NRGBA{R: 0xff, G: 0x55, B: 0x55, A: 0xff}
-	colGold         = color.NRGBA{R: 0xff, G: 0xcc, B: 0x00, A: 0xff} // countdown numbers (matches web)
-	colGo           = color.NRGBA{R: 0x00, G: 0xff, B: 0x88, A: 0xff} // countdown "GO!" (matches web)
-	colWarn         = color.NRGBA{R: 0xff, G: 0xdd, B: 0x00, A: 0xff} // RTT warning start (yellow, at 75 ms)
-	colOrange       = color.NRGBA{R: 0xff, G: 0x8c, B: 0x00, A: 0xff} // RTT warning end (orange, at 150 ms)
-	colLobby        = color.NRGBA{R: 0x7f, G: 0xb2, B: 0xff, A: 0xff} // lobby messages shown inside a game's chat (@lobby)
-	colStrobe       = color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff} // line-clear row strobe (pure white)
-	colFocus        = color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff} // keyboard-focus outline while playing: the board's frame or the chat's ring
-	colIntent       = color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff} // the white outline on the piece being steered (the pre-rendered move)
-	colAckedOutline = color.NRGBA{R: 0x8a, G: 0x8a, B: 0x9e, A: 0xff} // the grey outline where the acks have the piece (Optimistic async)
+	colGold         = color.NRGBA{R: 0xff, G: 0xcc, B: 0x00, A: 0xff} // countdown numbers
+	colGo           = color.NRGBA{R: 0x00, G: 0xff, B: 0x88, A: 0xff} // countdown "GO!"
+	colWarn         = color.NRGBA{R: 0xff, G: 0xdd, B: 0x00, A: 0xff} // RTT warning start (at 75 ms)
+	colOrange       = color.NRGBA{R: 0xff, G: 0x8c, B: 0x00, A: 0xff} // RTT warning end (at 150 ms)
+	colLobby        = color.NRGBA{R: 0x7f, G: 0xb2, B: 0xff, A: 0xff} // lobby messages in a game's chat
+	colStrobe       = color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff} // line-clear row strobe
+	colFocus        = color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff} // keyboard-focus outline: the board's frame or the chat's ring
+	colIntent       = color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff} // outline of the piece being steered (the pre-rendered move)
+	colAckedOutline = color.NRGBA{R: 0x8a, G: 0x8a, B: 0x9e, A: 0xff} // outline where the acks have the piece (Optimistic async)
 )
 
-// gameRowBtns are the per-game-listing action buttons (rebuilt lazily per game).
+// gameRowBtns are one game listing's buttons.
 type gameRowBtns struct {
 	join     widget.Clickable
-	joinTeam [config.MaxTeamCount]widget.Clickable // teams mode: one join button per team (only the game's first Teams() are drawn)
+	joinTeam [config.MaxTeamCount]widget.Clickable // teams mode: one join button per team
 	spectate widget.Clickable
-	share    widget.Clickable // open games: the game's share link as a QR code (share.go)
+	share    widget.Clickable // open games: the share link's QR code
 	reinvite widget.Clickable // invite-only creator: re-open the invitee picker
-	del      widget.Clickable // abandoned games: opens the delete confirmation
-	delYes   widget.Clickable // delete confirmation: "Yes, delete"
-	delNo    widget.Clickable // delete confirmation: "Cancel"
+	del      widget.Clickable // abandoned games: opens the confirmation
+	delYes   widget.Clickable
+	delNo    widget.Clickable
 }
 
-// App holds all native-UI state. Fields read or written by more than one
-// goroutine (the engine/lobby pumps plus the UI goroutine) are guarded by mu.
-// Gio widget values are touched only by the UI goroutine and need no lock.
+// App holds all UI state. Fields marked (mu) are shared between the UI
+// goroutine and the pumps, NATS callbacks and lifecycle goroutines, and are
+// guarded by mu; the others, every widget included, are the UI goroutine's
+// alone.
 type App struct {
-	js jetstream.JetStream
-	kv jetstream.KeyValue
-	nc *nats.Conn // the app-dialed NATS connection (nil until the player connects); guarded by mu
+	mu  sync.Mutex
+	win *app.Window
+	th  *material.Theme
+	ctx context.Context // the app's lifetime, set by Run
+	js  jetstream.JetStream
+	kv  jetstream.KeyValue
+	nc  *nats.Conn // js, kv and nc: nil until the player connects (mu)
 
-	// Connection picker: set at construction by NewWithPicker, immutable
-	// afterwards. connCfg carries any --user/--password flags through to URL
-	// connects; connCtxURLs is each context's server URL for display (best
-	// effort, "" when unknown); favSave persists the favorites and
-	// handlingSave the DAS/ARR/SDF knobs and panelsSave the two screens'
-	// panel switches (prefs.Save* — tests stub them).
-	needConn     bool
+	// Set at construction, immutable after.
+	needConn     bool // the login screen has the connection picker
 	connContexts []string
-	connSelected string
-	connCtxURLs  map[string]string
-	connCfg      config.Config
+	connSelected string            // the nats CLI's current context
+	connCtxURLs  map[string]string // each context's URL, for display ("" when unknown)
+	connCfg      config.Config     // the CLI flags: --user and --password go with URL connects
+	// The preference writers: prefs.Save*, stubbed by the tests.
 	favSave      func([]prefs.Favorite) error
 	handlingSave func(prefs.Handling) error
 	keymapSave   func(prefs.Keymap) error
 	panelsSave   func(prefs.Panels) error
 	voiceSave    func(prefs.Voice) error
-	// autoLogin: the player's name came with the connection (--name, or the
-	// join page's ?player=), so the login screen submits itself on its first
-	// frame. One-shot — read and cleared on the UI goroutine, so it needs no
-	// lock — which is what leaves a failed connect, and a later quit back to
-	// this screen, in the player's hands.
-	autoLogin bool
+	autoLogin    bool // a name came with the connection: the login screen submits itself, once
 
-	// Server probes — a browser row's click, the page-opening refresh of every
-	// favorite, "Refresh all servers", and LAN mode's "Check embedded
-	// server" (written by
-	// doCheckConn; guarded by mu): the last result per server key
-	// (connEntry.key, or probeKeyLAN for the embedded server), and the keys
-	// being probed right now — several at once. connRound is the refresh
-	// round's keys still out, connRoundDone that its last result is in
-	// (applyRefreshRound then sorts the favorites by ping and selects the
-	// fastest); connRefreshed that the page refreshed since it opened.
-	connProbes    map[string]probeResult
-	connProbing   map[string]bool
-	connRound     map[string]bool
-	connRoundDone bool
-	connRefreshed bool
+	// Server probes (mu), by connEntry.key, or probeKeyLAN for the embedded one.
+	connProbes    map[string]probeResult // the last results
+	connProbing   map[string]bool        // under way
+	connRound     map[string]bool        // the refresh round's still out
+	connRoundDone bool                   // its last result is in: applyRefreshRound may sort and select
+	connRefreshed bool                   // the page has refreshed since it opened
 
-	// Embedded server ("LAN party mode (embedded NATS server)" option; guarded by
-	// mu). The server starts on the first embedded login and runs until the
-	// window closes — quitting to the login screen leaves it up for connected
-	// friends; picking a different port on a later login restarts it there.
-	// Beside it runs the browser build's HTTP server (webdist), on its own
-	// port, with the same lifetime: the phones on the network open it, and
-	// the game they load dials the embedded server's WebSocket listener.
-	// usingEmbedded marks the CURRENT connection as being to it, which is
-	// what gates the lobby's shareable-address lines.
+	// The LAN party's servers (mu), up from the first embedded login until the
+	// window closes. lanMu serializes starting and stopping them.
+	lanMu         sync.Mutex
 	embSrv        natspkg.EmbeddedServer
-	embAddr       string // shareable "<lan-ip>:<port>" — desktop builds and agents dial it
-	embWSAddr     string // its WebSocket listener, "<lan-ip>:<wsport>" — what the browser build dials
+	embAddr       string // "<lan-ip>:<port>", for desktop builds and agents
+	embWSAddr     string // "<lan-ip>:<wsport>", for the browser build
 	webSrv        *webdist.Server
-	embHTTPAddr   string // the browser build's "<lan-ip>:<httpport>" — what the phones open
-	embHTTPScheme string // "https" (the page has its certificate: the browser's microphone works) or "http"
-	embName       string // what the party's server is called (the tab's Name field): the join link's label
-	usingEmbedded bool
+	embHTTPAddr   string // "<lan-ip>:<httpport>", what the phones open
+	embHTTPScheme string // "https", or "http" with no place to keep the certificate
+	embName       string // the party's name, the join link's label
+	usingEmbedded bool   // the current connection is to embSrv
 
-	// connName and connURL name the server the CURRENT connection reached,
-	// for the lobby header and the game HUD: the name as the player knows it
-	// ("Jetris EU central", "context ngs", the LAN party's own name) and the
-	// URL actually dialed. They are kept apart, not pre-joined, because the
-	// two are shown differently — the game HUD has room for the name alone,
-	// and where both fit it is the URL that gives way first, never the name
-	// (see connectionParts). A connection with no name to go by has the URL
-	// as its name and nothing in connURL. Set on connect, cleared on
-	// disconnect; guarded by mu.
+	// The server's name and URL for the screens (connectionParts), apart
+	// because the URL gives way first where room is short. (mu)
 	connName, connURL string
-	// NATS link health (link.go): linkDownAt is when the connection dropped
-	// (zero while it is up) and linkErr why; set by the connection's
-	// callbacks, shown as the game HUD's LINK stat. Guarded by mu.
+	// The NATS link (link.go): when it dropped, zero while it is up. (mu)
 	linkDownAt time.Time
 	linkErr    string
 
-	win *app.Window
-	th  *material.Theme
-	ctx context.Context // app lifecycle context (set in Run)
+	screen screenKind // (mu)
 
-	mu     sync.Mutex
-	screen screenKind
-
-	// lobby session
+	// The lobby joined and the game screen's game. (mu)
 	lobby       *lobby.Lobby
 	lobbyCancel context.CancelFunc
-
-	// active game
 	eng         *engine.Engine
 	engCancel   context.CancelFunc
 	gamePlayers []lobby.PlayerSummary
 
-	// login transient state
-	loggingIn bool
-	loginErr  string
-	// A newer release found by the startup check (NotifyUpdate): its tag and
-	// download page, "" until/unless one is found. Shown on the version
-	// plate and the login screen.
-	updateTag      string
-	updateURL      string
+	// The login under way, and the newer release found. (mu)
+	loggingIn      bool
+	loginErr       string
 	loginCollision bool
+	updateTag      string // "" for none (NotifyUpdate)
+	updateURL      string
 
-	// game render snapshot (written by pumpEngine)
+	// What the game screen shows, written by pumpEngine. (mu)
 	score int
 	level int
-	award awardBanner // the last scored clear on the player's board, for the banner (award.go)
+	award awardBanner // the last scored clear (award.go)
 
-	teamScores   []int         // teams: live per-team scores, one entry per team in index order
-	teamLevels   []int         // teams: live per-team levels, one entry per team in index order
-	rtt          time.Duration // latest publish→echo round trip from the engine
+	teamScores   []int // by team index
+	teamLevels   []int
+	rtt          time.Duration // the latest publish to echo round trip
 	gameStatus   string
-	countdown    int       // -1 none, 0 GO!, >0 seconds remaining
-	countdownAt  time.Time // when the current countdown number arrived (for the pop animation)
+	countdown    int       // -1 none, 0 GO!, else the seconds left
+	countdownAt  time.Time // when that number arrived
 	gameOver     bool
 	won          bool
 	myReady      bool
 	readyPlayers []lobby.PlayerSummary
-	readyNote    string // what the table still waits for (lobby.GameListing.ReadyBlocker), for the ready bar
-	flash        map[[2]int]time.Time
-	// casWant is the own board's blinking outline where a rejected step
-	// wanted the piece — the move the CAS failure took away — keyed like
-	// flash, which keeps the plain rainbow border for a rejection with no
-	// target to point at (a lost spawn, lock or gravity step).
-	casWant map[[2]int]time.Time
-	// casKickAt is the recoil epoch that goes with it: when our last write
-	// was rejected, which snaps the piece back and vibrates it where the
-	// rejection put it (zero = idle); casKickFrom is the snap-back's start,
-	// where the lost step wanted the piece relative to where it stood, in
-	// cells (zero: nowhere, the buzz alone). The layout runs the recoil
-	// (trackRecoil).
+	readyNote    string // what the table still waits for (GameListing.ReadyBlocker)
+
+	// Board effects (mu), cells as {row, col}.
+	flash   map[[2]int]time.Time // own board: rejected writes with no target (a spawn, lock or gravity step)
+	casWant map[[2]int]time.Time // own board: where a rejected step wanted the piece
+	// The recoil that goes with casWant (trackRecoil): when, and from where
+	// relative to the piece, in cells.
 	casKickAt   time.Time
 	casKickFrom [2]float64
-	// specFlash holds CAS-failure flashes for SPECTATOR boards, broadcast
-	// by players over core NATS. Keyed by board index — the flashing
-	// player's global index (competitive) or team (teams). A player's own
-	// board flash lives in `flash`, not here.
+	// The spectators' flashes, by board: the player's index (competitive) or
+	// team (teams).
 	specFlash map[int]map[[2]int]time.Time
-	fireworks *fireworksShow // victory fireworks show; nil until a competitive/teams win
-	// A spectator's winner show (spectator_reveal.go): when the game was first
-	// seen decided (the show's clock; zero until then) and the game's rank in
-	// its replay bucket — provisional from the live totals, final once the
-	// lobby holds the archive record. Written by resolveOutcome on the UI
-	// goroutine and reset with the rest of the game state; guarded by mu.
+	fireworks *fireworksShow // nil until something to celebrate
+	// A spectator's winner show (resolveOutcome): when the game was seen
+	// decided, and its rank in its history bucket, provisional until the
+	// archive record lands.
 	decidedAt     time.Time
 	liveRank      int // 0 = not yet ranked
 	liveOf        int
 	liveRankFinal bool
-	// rowStrobes holds the own board's arcade row strobes: rows just cleared
-	// on it (by this player, or a teammate on a shared board) blink white, and
-	// in competitive/teams garbage rows that just landed blink in the
-	// attacker's color. Written by pumpEngine (clears) and by the layout's
-	// garbage-arrival detection (detectGarbage).
+	// Rows blinking on the own board: cleared (white) or garbage just landed
+	// (the attacker's color).
 	rowStrobes map[int]rowStrobe
-	// garbageRows/garbageSeen track the adversarial-row count last observed on
-	// the own-board snapshot; a frame that sees the count grow strobes exactly
-	// the new rows and kicks the shake. garbageSeen gates the first
-	// observation so a rejoin never strobes the whole pre-existing stack.
+	// The garbage row count last seen on the own board: growth strobes and
+	// shakes. garbageSeen keeps a rejoin from strobing the whole stack.
 	garbageRows int
 	garbageSeen bool
-	shakeStart  time.Time // garbage impact-shake epoch (zero = idle)
-	// specRowStrobes / specGarbageRows are the SPECTATOR boards' counterparts
-	// of rowStrobes / garbageRows, keyed like specFlash (player index or
-	// team): garbage that lands on a watched board strobes there in the
-	// attacker's color — the victims' impact feedback, minus the shake.
-	// Written by the layout's per-board detection (detectGarbageOn).
+	shakeStart  time.Time
+	// The same for a spectator's boards, keyed like specFlash.
 	specRowStrobes  map[int]map[int]rowStrobe
 	specGarbageRows map[int]int
 
-	// chat log (written by pumpLobby)
-	chatLog []lobby.ChatMessage
+	chatLog []lobby.ChatMessage // written by pumpLobby (mu)
 
-	// NATS message panel: msgShow mirrors the "Show NATS messages" checkbox
-	// each frame and gates collection; msgLog holds the tail of game-stream
-	// messages tapped via engine.OnStreamMsg (written by consumer goroutines).
-	// msgGroupOf assigns each atomic batch (transaction) a stable ordinal that
-	// picks its row tint, msgGroupSeq is the counter behind it and
-	// msgGroupSeen the insertion-ordered id list that bounds the map.
-	msgShow      bool
-	msgLog       []streamMsg
-	msgGroupOf   map[string]int
-	msgGroupSeen []string
+	// The NATS-messages panel (mu, natslog.go).
+	msgShow      bool           // mirrors showMsgs, and gates collection
+	msgLog       []streamMsg    // the tail of the game stream's messages
+	msgGroupOf   map[string]int // each atomic batch's ordinal, which picks its tint
+	msgGroupSeen []string       // its keys in order, to bound it
 	msgGroupSeq  int
 
-	// --- UI-goroutine-only widgets ---
+	// The login screen.
 	loginEd      widget.Editor
 	loginBtn     widget.Clickable
 	collisionYes widget.Clickable
 	collisionNo  widget.Clickable
-	// Connection page widgets. connTab picks the tab (the server browser or
-	// LAN mode); the browser is a collapsible tree of sections — FAVORITES
-	// (the persisted bookmarks, with an inline add form and per-row delete),
-	// CONTEXTS (the NATS CLI contexts) and, when --server was given and isn't
-	// a favorite, COMMAND LINE — whose selected row is connSel (an entry key,
-	// "url:<url>" or "ctx:<name>"). LAN mode has the IP + port editors.
+	// Its connection page: a server browser of sections (favorites, contexts,
+	// command line) and a LAN party tab.
 	connTab        string
-	connTabBtns    [2]widget.Clickable          // the two tab chips
-	connSel        string                       // selected browser entry key
-	favorites      []prefs.Favorite             // FAVORITES rows, in display order
-	connSecClosed  map[string]bool              // section title → collapsed (absent = expanded)
-	connSecBtns    map[string]*widget.Clickable // section header toggles, by title
-	connRowBtns    map[string]*widget.Clickable // browser rows, by entry key
-	connDelBtns    map[string]*widget.Clickable // favorites' ✕ buttons, by entry key
-	connBrowserLst widget.List                  // the scrollable browser tree
-	connAddOpen    bool                         // the add-favorite form is expanded
-	connAddScroll  bool                         // scroll the browser to the add form on the next frame (set when it opens)
-	connAddRowBtn  widget.Clickable             // "+ Add a NATS URL…" row
-	connAddLabelEd widget.Editor                // add form: label (optional)
-	connAddURLEd   widget.Editor                // add form: the URL
-	connAddBtn     widget.Clickable             // add form: Add
-	connAddCancel  widget.Clickable             // add form: Cancel
-	connNameEd     widget.Editor                // LAN mode: the server's name (pre-set to config.DefaultEmbeddedName; empty = that again)
-	connHostEd     widget.Editor                // LAN mode: IP entry (pre-set to the detected lanIP; empty = auto-detect again)
-	connPortEd     widget.Editor                // LAN mode: NATS port entry (pre-set to config.DefaultEmbeddedPort)
-	connWSPortEd   widget.Editor                // LAN mode: WebSocket port entry (pre-set to config.DefaultEmbeddedWSPort)
-	connHTTPPortEd widget.Editor                // LAN mode: HTTP port entry (pre-set to config.DefaultEmbeddedHTTPPort)
-	lanIP          string                       // this machine's auto-detected LAN address, resolved once (seeds the IP field and backs the shareable-URL lines)
-	connRefreshAll widget.Clickable             // browser: the list's "↻ Refresh all servers" row
-	connCheckBtn   widget.Clickable             // LAN mode: Check embedded server
-	// FAVORITES' "Remove <n> outdated servers" row (cleanupRow, listed only
-	// while some favorite is prefs.Outdated) and its trailing "Reset
-	// favorites…" row with its confirmation modal (connResetOpen while it is
-	// up): Yes puts prefs.DefaultFavorites back in place of whatever the
-	// list holds.
+	connTabBtns    [2]widget.Clickable
+	connSel        string                       // the selected row's key, "url:<url>" or "ctx:<name>"
+	favorites      []prefs.Favorite             // the FAVORITES rows
+	connSecClosed  map[string]bool              // sections collapsed, by title
+	connSecBtns    map[string]*widget.Clickable // by section title
+	connRowBtns    map[string]*widget.Clickable // by entry key
+	connDelBtns    map[string]*widget.Clickable // the favorites' ✕, by entry key
+	connBrowserLst widget.List
+	connAddOpen    bool // the add-favorite form is up
+	connAddScroll  bool // scroll to it on the next frame
+	connAddRowBtn  widget.Clickable
+	connAddLabelEd widget.Editor
+	connAddURLEd   widget.Editor
+	connAddBtn     widget.Clickable
+	connAddCancel  widget.Clickable
+	connNameEd     widget.Editor // the LAN party's name; empty = the default
+	connHostEd     widget.Editor // its IP; empty = lanIP
+	connPortEd     widget.Editor
+	connWSPortEd   widget.Editor
+	connHTTPPortEd widget.Editor
+	lanIP          string           // this machine's detected LAN address
+	connRefreshAll widget.Clickable // "↻ Refresh all servers"
+	connCheckBtn   widget.Clickable // LAN party: Check embedded server
+	// The favorites' cleanup (shown while one is prefs.Outdated) and reset
+	// rows, and the reset's confirmation.
 	connCleanupBtn  widget.Clickable
 	connResetRowBtn widget.Clickable
 	connResetOpen   bool
 	connResetYes    widget.Clickable
 	connResetNo     widget.Clickable
-	scrimTag        int // address used as the modal scrim's pointer-area tag (login screen)
+	scrimTag        int // the modals' scrim (modalOver): its address is the pointer tag
 
-	// The lobby's Show QR code (LAN mode, lanqr.go): the modal that puts the
-	// party's join link on the screen as a QR code, up while qrOpen; qrCode
-	// is the encoding of qrLink, kept from frame to frame.
+	// The LAN party's join link as a QR code (lanqr.go).
 	qrShowBtn widget.Clickable
 	qrOKBtn   widget.Clickable
 	qrOpen    bool
 	qrLink    string
-	qrCode    *qr.Code
+	qrCode    *qr.Code // qrLink's
 
-	// The key bindings (keymap.go): the scheme in play, and the lobby's
-	// dialog on one line of the KEYS legend — up while keysLine is a line's
-	// index, waiting on a key while keysSlot is a slot button's, keysErr the
-	// word on the last press it refused. keysTag is the dialog's key target.
+	// The key bindings and their dialog (keymap.go).
 	keys         keyBinds
 	keysLineBtns [keyLineCount]widget.Clickable
 	keysSlotBtns [keySlotButtonCount]widget.Clickable
 	keysDoneBtn  widget.Clickable
 	keysResetBtn widget.Clickable
-	keysLine     int
-	keysSlot     int
-	keysErr      string
-	keysTag      int
+	keysLine     int    // the legend line being edited, -1 for none
+	keysSlot     int    // the slot waiting for a key, -1 for none
+	keysErr      string // why the last press was refused
+	keysTag      int    // its address is the dialog's key target
 
-	// The replay screen's PIN and SHARE (share.go): the pin toggles the
-	// lobby KV entry that keeps the replay for good; Share puts the replay's
-	// link up as a QR code with a Copy link button, up while shareOpen —
-	// shareTitle/shareNote say what is shared (a replay, or an open game
-	// from the lobby row's Share), shareLink/shareWhy/shareCode are what
-	// openShareModal built for it, and shareCopiedAt when the link was last
-	// copied (the button reads COPIED for shareCopiedFor after). UI
-	// goroutine only. linkedReplay is the game a share link (or --replay)
-	// asked to open on landing in the lobby, and linkedJoin the open game a
-	// game link (or --join) asked to take a seat in; each taken once
-	// (takeLinkedReplay, takeLinkedJoin); guarded by mu.
-	replayPinBtn   widget.Clickable
-	replayShareBtn widget.Clickable
-	// The replay's NATS MSGS switch (replay_transport.go) and whether the
-	// transactions panel it opens is up (natstxn.go) — the N key flips it
-	// too. UI goroutine only; kept across replays, like the game screen's
-	// checkbox.
-	replayMsgsBtn   widget.Clickable
-	replayMsgsShown bool
-	// The game-over box's own Pin and Share (gameOverActions), for the game
-	// just played; gameOverNote is the line under them (a refused pin),
-	// cleared with the rest of the game state (lifecycle.go).
+	// Sharing and pinning (share.go): the replay screen's buttons, the
+	// game-over box's, and the modal with the link.
+	replayPinBtn     widget.Clickable
+	replayShareBtn   widget.Clickable
+	replayMsgsBtn    widget.Clickable // the replay's NATS MSGS switch
+	replayMsgsShown  bool             // the transactions panel is up (natstxn.go)
 	gameOverPinBtn   widget.Clickable
 	gameOverShareBtn widget.Clickable
-	gameOverNote     string
+	gameOverNote     string // why a pin was refused (mu)
 	shareOKBtn       widget.Clickable
 	shareCopyBtn     widget.Clickable
 	shareOpen        bool
-	shareScreen      screenKind // the screen the modal was opened over: it closes with it
+	shareScreen      screenKind // the screen it was opened over: it closes with it
 	shareTitle       string
 	shareNote        string
 	shareLink        string
-	shareWhy         string
+	shareWhy         string // why there is no link
 	shareCode        *qr.Code
-	shareCopiedAt    time.Time
-	shareCopyOK      bool // whether the last copy reached the clipboard (copyText)
-	linkedReplay     string
-	linkedJoin       string
+	shareCopiedAt    time.Time // the button reads COPIED for shareCopiedFor
+	shareCopyOK      bool      // the last copy reached the clipboard
+	// What a share link asked for on landing in the lobby, each taken once:
+	// a replay to open, a game to join. (mu)
+	linkedReplay string
+	linkedJoin   string
 
-	// connPicked: the player clicked a browser row since the page-opening
-	// refresh started, so its result must not move the selection. favOrder
-	// is the favorites' display order — indices into favorites, fastest ping
-	// first — set by the last refresh round (nil = the list's own order).
-	// UI goroutine only.
-	connPicked bool
-	favOrder   []int
+	connPicked bool  // a row was clicked since the refresh began: keep that selection
+	favOrder   []int // the favorites' display order, fastest first; nil = the list's own
 
-	// Create-game wizard: the lobby's single "Create a new game" button
-	// (createBtn) opens a modal that walks through the game's attributes one
-	// step at a time — 1: name, game type + seats, 2: the play rules (the Guideline
-	// preset, or custom: preview, ghost, hold, bag, garbage), 3: open vs
-	// invite-only, 4: agent policy (open games only; an invite-only game
-	// finishes at step 3 and hands off to the invitee picker). createWizStep
-	// is the current step, 0 while the wizard is closed.
+	// The create-game wizard: the shape, the rules, who may join, the agents.
 	createBtn      widget.Clickable
-	createWizStep  int
-	createJoinEnum widget.Enum                        // wizard step 3: "open" or "invite"
-	boardsEnum     widget.Enum                        // wizard step 1: "single" (one shared playfield) or "multiple" (a team on each of several)
-	singleKindEnum widget.Enum                        // wizard step 1, single playfield: "coop" (scored together) or "competitive" (each seat on its own — config.ScoringIndividual)
-	lengthEnum     widget.Enum                        // wizard step 2: "topout" (until someone tops out), "lines" (the lineGoalEd number of lines — config.GameSpec.LineGoal) or "survival" (the rising floor — config.GameSpec.Survival, the survivalEnum tier; a single playfield only)
-	lineGoalEd     widget.Editor                      // wizard step 2: the line goal (blank = config.DefaultLineGoal)
-	survivalEnum   widget.Enum                        // wizard step 2, survival: the rising floor's tier — "too_easy", "super_easy", "very_easy", "easy", "normal" or "hard" (config.Survival)
-	wizBackBtn     widget.Clickable                   // wizard: back one step
-	wizNextBtn     widget.Clickable                   // wizard: Next / Choose players… / Create game
-	wizCancelBtn   widget.Clickable                   // wizard: close without creating
-	wizList        widget.List                        // wizard: the step's body, scrolling when the step is taller than the window leaves it (the custom rules step in a garbage mode at the minimum window height)
-	countEd        widget.Editor                      // wizard step 1: the players (per playfield, when there are several)
-	gameNameEd     widget.Editor                      // wizard step 1: what the game is called — blank for a game that goes by a generated ID (config.GameSpec.Name)
-	wizNameErr     string                             // wizard step 1: why the typed name cannot be this game's (taken, or the lobby's own), blank while it can — drained each frame by handleCreateWizard, which blocks the step on it
-	teamNameEds    [config.MaxTeamCount]widget.Editor // wizard step 3, teams: what each playfield's team is called (the piece colours unless renamed — config.DefaultTeamNames)
-	// The board-growth sliders of wizard step 2's custom rules, shown for a
-	// playfield with company: extraCols is how many columns every seat
-	// beyond the first adds to the board's standard 10
-	// (config.MinExtraColumns..config.MaxExtraColumns), extraRows how many
-	// rows it adds below the standard 20
-	// (config.MinExtraRows..config.MaxExtraRows); the Floats are the
-	// sliders' positions, snapped to the whole-number detents. The Guideline
-	// preset keeps both at their defaults.
-	extraColsFloat widget.Float
-	extraCols      int
-	extraRowsFloat widget.Float
-	extraRows      int
-	// The playfield-count slider of wizard step 1, shown for a
-	// multi-playfield game: playfieldCount is how many boards the game is
-	// played on (config.MinTeamCount..config.MaxTeamCount, default two —
-	// Team A vs Team B), playfieldsFloat the slider's position, snapped to
-	// the whole-number detents. The seat editor beside it is per playfield,
-	// so the game's total is playfieldCount × that.
+	createWizStep  int         // 0 while closed
+	createJoinEnum widget.Enum // "open" or "invite"
+	boardsEnum     widget.Enum // "single" (one playfield) or "multiple" (teams)
+	singleKindEnum widget.Enum // single playfield: "coop" or "competitive" (scored per seat)
+	lengthEnum     widget.Enum // "topout", "lines" (lineGoalEd) or "survival" (survivalEnum, single playfield only)
+	lineGoalEd     widget.Editor
+	survivalEnum   widget.Enum // a config.Survival
+	wizBackBtn     widget.Clickable
+	wizNextBtn     widget.Clickable
+	wizCancelBtn   widget.Clickable
+	wizList        widget.List
+	countEd        widget.Editor // players per playfield
+	gameNameEd     widget.Editor // blank = the generated ID
+	wizNameErr     string        // why the name cannot be used; blocks the step
+	teamNameEds    [config.MaxTeamCount]widget.Editor
+	// The sliders' positions and the whole numbers they snap to: the columns
+	// and rows each seat past the first adds to a board, and the playfields.
+	extraColsFloat  widget.Float
+	extraCols       int
+	extraRowsFloat  widget.Float
+	extraRows       int
 	playfieldsFloat widget.Float
 	playfieldCount  int
-	// splitPiecesCb is wizard step 2's "distribute the pieces" checkbox
-	// (custom rules), drawn for a playfield with company: the seven piece
-	// types are dealt out between the players of a playfield, every seat
-	// playing only its own ration (config.GameMeta.SplitPieces). Off by
-	// default, and off in the Modern preset: every player plays the
-	// same full bag unless the creator says otherwise.
-	splitPiecesCb widget.Bool
-	allowAgentsCb widget.Bool   // wizard agents step: allow idle agents to take seats
-	maxAgentsEd   widget.Editor // wizard agents step: how many seats agents may take — on each team of a teams game, in the whole game elsewhere (config.GameSpec.MaxAgents)
-	pauseAgentsCb widget.Bool   // wizard agents step: an agent left as the only player in the game waits for company instead of playing on (config.GameSpec.AgentsPauseAlone)
-	rulesEnum     widget.Enum   // wizard step 2: "modern" (config.ModernRules, read-only) or "custom" (the editors below)
-	holdCb        widget.Bool   // wizard (custom rules): the Guideline hold queue
-	headroomCb    widget.Bool   // wizard (custom rules): the hidden headroom rows drawn above the playfield, behind smoked glass (config.GameMeta.ShowHeadroom)
-	bagEnum       widget.Enum   // wizard (custom rules): the piece randomizer — "single" (the 7-bag), "double" (the double bag) or "none" (no bag; config.Bag)
-	nextCountEd   widget.Editor // wizard: how many upcoming pieces the game reveals (0..config.MaxNextCount)
-	holesEd       widget.Editor // wizard: holes per garbage row in competitive/teams (0..config.MaxGarbageHoles; 0 = solid, unclearable rows)
-	randomHolesCb widget.Bool   // wizard: every garbage row draws its own hole columns (off = the rows of one attack share a draw)
-	attackTableCb widget.Bool   // wizard: attacks follow the modern attack table (1→0, 2→1, 3→2, 4→4 rows) instead of one row per line
-	quitBtn       widget.Clickable
-	chatEd        widget.Editor
-	chatBtn       widget.Clickable
-	playerList    widget.List
-	gameList      widget.List
-	archiveLst    widget.List
-	// Game-history controls: sort selector ("score"/"date") and the
-	// show-games-with-agents filter (checked = shown).
+	splitPiecesCb   widget.Bool // deal the seven piece types out between a board's players
+	allowAgentsCb   widget.Bool
+	maxAgentsEd     widget.Editor // per team in a teams game, else in the whole game
+	pauseAgentsCb   widget.Bool   // an agent left alone waits for company
+	rulesEnum       widget.Enum   // "modern" (config.ModernRules) or "custom"
+	holdCb          widget.Bool
+	headroomCb      widget.Bool   // draw the hidden rows above the playfield
+	bagEnum         widget.Enum   // a config.Bag: "single", "double" or "none"
+	nextCountEd     widget.Editor // 0..config.MaxNextCount
+	holesEd         widget.Editor // per garbage row, 0..config.MaxGarbageHoles
+	randomHolesCb   widget.Bool   // each garbage row draws its own holes, not each attack
+	attackTableCb   widget.Bool   // the modern attack table, not one row per line
+
+	// The lobby.
+	quitBtn    widget.Clickable
+	chatEd     widget.Editor
+	chatBtn    widget.Clickable
+	playerList widget.List
+	gameList   widget.List
+	archiveLst widget.List
+	// The history's sort ("score" or "date") and filters (checked = shown).
 	histSortEnum     widget.Enum
-	histHumansCb     widget.Bool // history filter: list all-human games ("Players only")
-	histMixedCb      widget.Bool // history filter: list mixed human/agent games ("Agents and players")
-	histAgentsOnlyCb widget.Bool // history filter: list agent-vs-agent games ("Agents only")
-	histPinnedCb     widget.Bool // history filter: list only the games whose replay is pinned ("Pinned only"; off = every game)
+	histHumansCb     widget.Bool
+	histMixedCb      widget.Bool
+	histAgentsOnlyCb widget.Bool
+	histPinnedCb     widget.Bool // only the pinned replays
 	chatList         widget.List
 	gameBtns         map[string]*gameRowBtns
-	// uninviteBtns are the per-invitation Uninvite/Dismiss buttons on the
-	// creator's invite-only game rows, keyed "<gameID>|<inviteeID>".
-	uninviteBtns map[string]*widget.Clickable
-	// confirmDeleteID is the abandoned game whose row currently shows the
-	// "Are you sure you want to delete this game?" confirmation ("" = none).
-	confirmDeleteID string
-	// confirmLeave is true while the game screen asks "Are you sure you want
-	// to leave?" (leaving an in-progress game needs confirmation; the seat is
-	// kept and the lobby offers Rejoin).
-	confirmLeave   bool
-	leaveFreesSeat bool // the leave being confirmed is out of a running open game: the piece is vacated and the seat freed
+	uninviteBtns     map[string]*widget.Clickable // by "<gameID>|<inviteeID>"
+	confirmDeleteID  string                       // the game whose row asks to confirm its deletion
+
+	// The game screen's "Are you sure you want to leave?".
+	confirmLeave   bool // (mu)
+	leaveFreesSeat bool // it is a running open game: leaving frees the seat
 	leaveYesBtn    widget.Clickable
 	leaveNoBtn     widget.Clickable
 
-	// lobbyErr surfaces a failed game creation as a red strip under the lobby
-	// banner (guarded by a.mu — createGame runs off the UI goroutine).
-	// Without it the wizard silently drops back to the lobby with the reason
-	// buried in the log (e.g. a server that refuses new streams). Cleared when
-	// the wizard reopens or a create succeeds.
-	lobbyErr string
+	lobbyErr string // the red strip under the lobby banner (mu)
 
-	// Invite-only create flow, entered from the create wizard's "Invite only"
-	// choice. While invitePickerGameID is non-empty the invitee-picker overlay
-	// is open for that just-created game; invitePicker holds one row of widget
-	// state per selectable player (keyed by player ID). Selecting a player
-	// sends their invitation IMMEDIATELY (deselecting retracts it) — there is
-	// no send button. The creator appears as a pinned first row, pre-selected:
-	// selecting yourself means playing (a seat is taken right away — creating
-	// an invitation game implies accepting your own invitation), deselecting
-	// frees the seat and you'll spectate instead once the game fills.
+	// The invitee picker, up while invitePickerGameID is set. A selection is
+	// applied at once: it sends or retracts the invitation, or takes or frees
+	// our own seat.
 	invitePickerGameID string
-	invitePicker       map[string]*inviteChoice
-	invitePickerErr    string          // capacity-guard message shown in the picker
-	invitePickerMode   config.GameMode // captured when the picker opens
-	invitePickerPC     int             // playerCount of the game being invited to
-	invitePickerTS     int             // teamSize (teams mode)
-	invitePickerTC     int             // teamCount (teams mode)
-	invitePickerNames  []string        // the teams' names (teams mode; nil = the letters)
-	inviteSelfSel      widget.Bool     // the pinned "You" row (non-teams): checked = playing
-	inviteSelfTeam     widget.Enum     // the pinned "You" row (teams): "" or the team index as a string
-	inviteSelfLastSel  bool            // last self intent applied (non-teams)
-	inviteSelfLastTeam string          // last self intent applied (teams)
+	invitePicker       map[string]*inviteChoice // by player ID
+	invitePickerErr    string
+	invitePickerMode   config.GameMode // this and the next four: the game's
+	invitePickerPC     int             // player count
+	invitePickerTS     int             // team size
+	invitePickerTC     int             // team count
+	invitePickerNames  []string        // team names, nil = the letters
+	inviteSelfSel      widget.Bool     // our own row: playing
+	inviteSelfTeam     widget.Enum     // the same in teams mode: the team index, or ""
+	inviteSelfLastTeam string          // our own seat choice as last applied
 	inviteList         widget.List
-	inviteMeasure      widget.Bool      // never drawn: measures checkbox widths for the picker's control column
-	inviteCloseBtn     widget.Clickable // keep the game (and its invites), just close the overlay
-	inviteCancelBtn    widget.Clickable // abandon: retract the invites and delete the game
-	// Incoming-invitation pop-up (reads lobby.MyInvite at draw time).
+	inviteMeasure      widget.Bool      // never drawn: measures checkbox widths
+	inviteCloseBtn     widget.Clickable // keeps the game and its invites
+	inviteCancelBtn    widget.Clickable // deletes them
+	// The pop-up of an invitation to us.
 	inviteAcceptBtn  widget.Clickable
 	inviteDeclineBtn widget.Clickable
 
-	// The How to play tour (tutorial.go): the lobby's button that opens it,
-	// and the tour itself. UI goroutine only.
+	// The How to play tour (tutorial.go).
 	tutBtn widget.Clickable
 	tut    tutorial
 
 	readyBtn widget.Clickable
 	backBtn  widget.Clickable
-	showMsgs widget.Bool // "Show NATS messages" checkbox
-	// The LAB switch (lab.go): labEnum is labSync (Pessimistic sync ☹, the
-	// classic game) or labAsync (Optimistic async ☺, the default).
-	labEnum widget.Enum
-	// ghostCb is the create wizard's "Show ghost piece" checkbox, ON by
-	// default like every custom rule the Modern preset has on
-	// (setCustomRules): whether the game being created renders the hard-drop
-	// landing preview. A per-GAME rule stored in the meta (GameMeta.NoGhost,
-	// inverted), not a per-player view toggle — the creator decides once and
-	// every player gets the same aid, like the piece preview.
-	ghostCb widget.Bool
-	msgList widget.List
-	// NATS-panel resize handle: msgDrag is the divider's drag gesture,
-	// msgPanelDp the user-chosen panel height in dp (0 = the window-reactive
-	// default) and msgGrabY the press offset inside the divider, so the panel
-	// edge tracks the grab point instead of jumping to the cursor.
+	showMsgs widget.Bool // "Show NATS messages"
+	labEnum  widget.Enum // labSync or labAsync (lab.go)
+	ghostCb  widget.Bool // the wizard's "Show ghost piece": a rule of the game, not a view option
+	msgList  widget.List
+	// The NATS panel's divider.
 	msgDrag    gesture.Drag
-	msgPanelDp float32
-	msgGrabY   float32
-	boardTag   int // address used as the key-input focus tag; its pointer area is the whole game screen
-	chatTag    int // address used as the chat panel's pointer-area tag (a press inside hands the keys to the chat)
-	fieldTag   int // address used as the playfield's pointer-area tag: the touch-gesture surface (gesture.go)
-	// playingSeen is last frame's "the keys drive the piece" state; its
-	// false→true edge (game start, rejoin) hands keyboard focus to the board.
-	// playingSeenEng is the engine it was observed for — a new engine (every
-	// game entry makes one) starts the observation over. UI goroutine only.
+	msgPanelDp float32 // the height chosen, 0 = the default
+	msgGrabY   float32 // the press's offset inside the divider
+	// Their addresses are tags: the board's keys (and the whole game screen's
+	// pointer area), the chat panel's and the playfield's pointer areas.
+	boardTag int
+	chatTag  int
+	fieldTag int
+	// Whether the keys drove the piece last frame, and for which engine: the
+	// board takes the focus when they start to.
 	playingSeen    bool
 	playingSeenEng *engine.Engine
 
-	// On-screen arcade control pad (mouse and touch play, controls.go): the
-	// D-pad's four arms (padUp rotates clockwise, like the ↑ key), the face
-	// buttons — rotate CCW, the half turn, rotate CW, hard drop, and in
-	// games with the hold rule hold, which the HOLD box beside the playfield
-	// also triggers when tapped (holdBoxBtn). Clicks are dispatched by handlePadClicks — bar
-	// the ← → ↓ arms', which move on the press and repeat when held
-	// (handlePadShift).
+	// The on-screen pad (controls.go). holdBoxBtn is the HOLD box, tapped.
 	padUp, padLeft, padDown, padRight, padCCW, pad180, padCW, padDrop, padHold widget.Clickable
 	holdBoxBtn                                                                 widget.Clickable
-	// touchUI: the player is on a touch screen, so the pad is laid out at
-	// thumb size (padTouch). Set by the browser build from the page's media
-	// queries (view_js.go) and, everywhere, by the first touch press on the
-	// game screen (handleGameFocus). UI goroutine only.
-	touchUI bool
-	// Form factor (formfactor.go): deviceHint is the browser's reading of
-	// the page — the device the game is on, hinted once at startup
-	// (view_js.go); form is the current frame's, re-derived at the top of
-	// every game frame from it and the window's own size. UI goroutine only.
-	deviceHint   deviceKind
+	touchUI                                                                    bool // a touch screen: thumb-size pad. From the page, or the first touch
+	// The form factor (formfactor.go).
+	deviceHint   deviceKind // the browser's word on the device, if deviceHinted
 	deviceHinted bool
-	form         screenForm
-	// The game screen's switches (panels.go), each the player's standing
-	// answer on one thing that costs the playfield room: hudShown is the menu
-	// column (hudVisible), padShown the on-screen pad (padVisible), oppShown
-	// the opponents' playfields beside the board (oppVisible) and chatShown
-	// the chat strip under it (chatVisible). All four start on and every flip
-	// saves the set (persistPanels). UI goroutine only.
-	hudShown, padShown, oppShown, chatShown bool
-	// Its chrome: the bar's menu / pad / boards / chat switches. Every one of
-	// them is a switch and nothing more — no scrim, no close button.
+	form         screenForm // this frame's
+	// The game screen's panel switches (panels.go) and their buttons.
+	hudShown, padShown, oppShown, chatShown     bool
 	barHudBtn, barPadBtn, barChatBtn, barOppBtn widget.Clickable
-	// The voice chat (voice.go): the game screen's session, guarded by mu
-	// (startVoice sets it, stopVoice clears it); voiceDevice builds the
-	// platform's audio for each (voice.NewDevice; the tests hand in a
-	// voice.FakeDevice); voicePrefs is the saved gate and "Play voice" as
-	// a new session starts from them, guarded by mu since the join runs
-	// off the UI goroutine. The rest is the menu's VOICE section and the
-	// bar's mic button: UI goroutine only.
-	voice          *voice.Session
-	voiceRoom      string // the room a.voice is in: a game ID, config.LobbyVoiceRoom, or "" (guarded by mu)
-	voiceStarting  bool   // a lobby session is on its way (reconcileVoice; guarded by mu)
-	micOn          bool   // the mic button's standing answer for this visit to the server, applied to every session started (toggleMic; guarded by mu)
+	// The voice chat (voice.go).
+	voice          *voice.Session // the screen's session (mu)
+	voiceRoom      string         // its room: a game ID, config.LobbyVoiceRoom, or "" (mu)
+	voiceStarting  bool           // a lobby session is on its way (mu)
+	micOn          bool           // the mic button's standing answer, for the sessions to come (mu)
 	voiceDevice    func() voice.Device
-	voicePrefs     prefs.Voice
+	voicePrefs     prefs.Voice // what a new session starts from (mu)
 	barMicBtn      widget.Clickable
 	voiceGateDb    int
 	voiceGateFloat widget.Float
-	voiceDirty     bool
+	voiceDirty     bool // the gate moved and is not saved yet
 	voiceListenCb  widget.Bool
 	voiceListenWas bool
 	voiceChanEnum  widget.Enum
-	hudTag         int // pointer-area tag of a menu column drawn OVER the board: its presses are its own, not the gesture surface's
-	chatSeen       int // messages the chat panel last showed: the bar's unread dot
-	// screenEng is the engine the screen state above belongs to; a new one
-	// (every game entry makes one) shuts the menu and forgets what was read.
-	screenEng *engine.Engine
-	// The lobby screen's switches (lobby.go), the same idiom one screen over:
-	// lobbyMenuShown is the menu column (lobbyMenuVisible), lobbyPlayersShown
-	// the players column beside the panel (lobbyPlayersVisible) and
-	// lobbyChatShown the chat strip under it (lobbyChatVisible). They start on
-	// and save with the game's, but they are the lobby's OWN and not the
-	// game's: the two screens stand different things beside their content.
-	// UI goroutine only.
+	hudTag         int            // its address is the pointer tag of a menu column drawn over the board
+	chatSeen       int            // messages the chat last showed: the bar's unread dot
+	screenEng      *engine.Engine // whose game the screen state above is
+	// The lobby screen's panel switches, its own, and their buttons.
 	lobbyMenuShown, lobbyPlayersShown, lobbyChatShown    bool
 	barLobbyMenuBtn, barLobbyPlayersBtn, barLobbyChatBtn widget.Clickable
-	lobbyMenuTag                                         int // pointer-area tag of a lobby menu column drawn OVER the panel
-	lobbyChatSeen                                        int // lobby messages the strip last showed: the bar's unread dot
-	// The panel's three tabs (lobbyTabGames / lobbyTabHistory / lobbyTabLog)
-	// and their chips: the games on offer now, the games already played,
-	// and the server log.
-	lobbyTab     string
-	lobbyTabBtns [3]widget.Clickable
-	logLst       widget.List // scrolls the server log tab
-	// playerStripLst scrolls the players strip where the column has moved
-	// under the panel and there are more players than its lines hold
-	// (lobbyPlayersStrip).
-	playerStripLst widget.List
-	// Touch diagnostic (browser build, view_js.go; the page's ?touchdebug=1):
-	// touchDebug switches it on, touchPresses counts the touch presses that
-	// reached the game screen (handleGameFocus) and frames the frames laid
-	// out, both reported to the page every frame. UI goroutine only.
+	lobbyMenuTag                                         int // its address is the pointer tag of a menu column drawn over the panel
+	lobbyChatSeen                                        int // messages the lobby chat last showed
+	lobbyTab                                             string
+	lobbyTabBtns                                         [3]widget.Clickable // games, history, server log
+	logLst                                               widget.List
+	playerStripLst                                       widget.List // the players as a strip under the panel
+	// The page's touch diagnostic (view_js.go, ?touchdebug=1).
 	touchDebug           bool
 	touchPresses, frames int
-	// casFlashes counts the CAS-failure flashes received (pumpEngine): each
-	// is a move of ours the server rejected and the engine dropped. Written
-	// by the pump, read by the diagnostic on the UI goroutine.
-	casFlashes atomic.Int64
-	// gest is the playfield's touch-gesture recognizer (gesture.go): swipes,
-	// taps, drags and flicks on the board, fed by handleGestures every frame.
-	// UI goroutine only.
-	gest boardGesture
-	// oppCell is the opponents' thumbnails' cell as the last frame drew them
-	// (opponentPlan), never past gest.cell — read by the tests. specCell is
-	// the same for a spectator's boards (spectatorBoards,
-	// spectatorTeamBoards).
-	oppCell  int
-	specCell int
-	// shift and soft are the keyboard's auto-repeat machines, one per axis
-	// (autoshift.go): ← → on the DAS and ARR knobs (dasMs, arrMs — ms,
-	// 0..maxHandlingMs) and ↓ on neither, falling at sdf times the level's
-	// gravity (minSDF..maxSDF, maxSDF instant) with no charge at all. The
-	// three are mirrored by the HANDLING sliders' positions (dasFloat,
-	// arrFloat, sdfFloat); handlingDirty marks a slider change not yet
-	// persisted (persistHandling, once the drag ends). UI goroutine only.
-	// padLeftWas/padRightWas/padDownWas is the pad arms' Pressed() reading of
-	// the last frame — what handlePadShift detects press/release edges
-	// against. dropHeld is the space bar's physical state: a hard drop fires
-	// on its false→true edge only, so holding it drops once and not once per
-	// OS auto-repeat.
-	//
-	// holdArmed is the Shift key's: Shift holds the piece on its RELEASE, not
-	// its press, so that a shifted Tab — still the board/chat switch — moves
-	// the keys without also spending the hold. The press arms; the release
-	// spends it; a Tab, or losing the keys, disarms it unspent. (C, the
-	// other hold key, is not a modifier and holds on the press as ever.)
-	//
-	// dropGuard is the accidental-drop guard (dropguard.go), the section's
-	// fourth knob (dropGuardMs, dropGuardFloat — ms, 0..maxHandlingMs, 0
-	// off): it watches the pieces go by and refuses the hard drop for the
-	// knob's window around a lock the player did not make.
+	casFlashes           atomic.Int64 // our moves the server rejected
+	gest                 boardGesture // the playfield's touch gestures (gesture.go)
+	oppCell              int          // the opponents' cell last frame, for the tests
+	specCell             int          // the same of a spectator's boards
+	// The keyboard's and pad's auto-repeat (autoshift.go), one machine per
+	// axis, and the HANDLING knobs that drive it, in ms (sdf: times gravity).
 	shift, soft                         autoShift
 	dasMs, arrMs, sdf                   int
 	dasFloat, arrFloat, sdfFloat        widget.Float
-	handlingDirty                       bool
-	padLeftWas, padRightWas, padDownWas bool
-	dropHeld                            bool
-	holdArmed                           bool
-	dropGuard                           dropGuard
-	dropGuardMs                         int
-	dropGuardFloat                      widget.Float
-	// The game controller (gamepad.go): gamepad is the platform's Source,
-	// opened by Run through gamepadOpen (gamepad.Open; a test's returns a
-	// gamepad.FakeSource, and sets a.gamepad itself since it never calls
-	// Run — guarded by mu for teardown's sake, which may run off the UI
-	// goroutine). gamepadHeld counts, per move, the pad's buttons holding
-	// it — the D-pad's left and the stick's are two buttons for one move,
-	// and the machine hears one press and one release. gamepadDropHeld is
-	// the pad's hard-drop button down (one drop per press, as the space
-	// bar's dropHeld), and gamepadSeen that a pad has spoken or is attached:
-	// the legend's GAMEPAD section shows from then on. UI goroutine only
-	// bar gamepad itself.
-	gamepad         gamepad.Source
-	gamepadOpen     func() gamepad.Source
-	gamepadHeld     map[prefs.KeyAction]int
-	gamepadDropHeld bool
-	gamepadSeen     bool
-	// heldMoves are gesture moves made while the board had no piece (the
-	// lock-to-spawn gap), dispatched the moment the next piece appears
-	// (handleGestures). UI goroutine only. pieceGapStart/spawnGapLast/
-	// spawnGapMax time the lock-to-spawn gap as the frames see it and
-	// heldPeak is the most moves held at once — the touch diagnostic's
-	// (view_js.go).
+	handlingDirty                       bool // a knob moved and is not saved yet
+	padLeftWas, padRightWas, padDownWas bool // the pad arms' Pressed() last frame
+	dropHeld                            bool // the space bar is down: one drop per press
+	// Shift holds the piece on its RELEASE, and only if no Tab came between:
+	// a shifted Tab is the board/chat switch.
+	holdArmed      bool
+	dropGuard      dropGuard // the accidental-drop guard (dropguard.go)
+	dropGuardMs    int       // its window, 0 = off
+	dropGuardFloat widget.Float
+	// The game controller (gamepad.go).
+	gamepad     gamepad.Source // set once by Run; mu is for teardown
+	gamepadOpen func() gamepad.Source
+	gamepadHeld map[prefs.KeyAction]int // how many of its buttons hold each move (D-pad and stick)
+	gamepadSeen bool                    // one is or was there: the legend shows its section
+	// Gesture moves made in the gap between a lock and the next spawn, sent
+	// when the piece appears; the rest measures that gap for the diagnostic.
 	heldMoves                 []engine.MoveType
 	pieceGapStart             time.Time
 	spawnGapLast, spawnGapMax time.Duration
 	heldPeak                  int
-	// Move-buffer strip animation state (UI goroutine only): the queue length
-	// last laid out and when it last grew (drives the newest chip's pop-in).
+	// The move-buffer strip: its length last frame, and when it last grew.
 	bufN      int
 	bufGrewAt time.Time
 
-	// game-screen chat panel (game chat + folded-in lobby messages)
-	gameChatEd   widget.Editor
-	gameChatBtn  widget.Clickable
-	gameChatList widget.List
-	// hudList and lobbyMenuList scroll the game screen's menu column
-	// (hudColumn) and the lobby's (lobbyMenuColumn): each taller than a short
-	// window, whatever the screen.
-	hudList       widget.List
+	gameChatEd    widget.Editor
+	gameChatBtn   widget.Clickable
+	gameChatList  widget.List
+	hudList       widget.List // the game screen's menu column
 	lobbyMenuList widget.List
-	// loginList scrolls the login screen's column (layoutLogin), and
-	// loginColH is the column's height of the frame before, which places it
-	// in the window: a phone with its keyboard up has a third of its height.
-	loginList widget.List
-	loginColH int
-	// bv is the browser page's side of the window (view_js.go): the hidden
-	// text element the on-screen keyboard is up for. Empty on the desktop.
-	bv browserView
+	loginList     widget.List
+	loginColH     int         // the login column's height last frame, which places it
+	bv            browserView // the browser page's side (view_js.go)
 
-	// archive (history) viewer
-	archiveSel      *config.ArchiveRecord // the finished game whose boards are being shown
-	archiveBtns     []widget.Clickable    // one per history row (indexed by list position)
-	archiveBackBtn  widget.Clickable      // "Back to Lobby" from the archive viewer
+	// The archive viewer.
+	archiveSel      *config.ArchiveRecord // the game shown
+	archiveBtns     []widget.Clickable    // one per history row
+	archiveBackBtn  widget.Clickable
 	archiveChatList widget.List
-	// archiveColLst scrolls the archive viewer's stacked column on a compact
-	// screen, where the boards, the roster and the chat cannot stand side by
-	// side (layoutArchive).
-	archiveColLst widget.List // the record's preserved chat history
+	archiveColLst   widget.List // the whole screen, where its panels stack
 
-	// game replay: the history rows' Replay buttons — a click opens the
-	// replay straight away — and the replay session shown on screenReplay
-	// (replayView's load fields are written by the loader goroutine — guarded
-	// by mu). The transport is a tape deck: five keys, a speed selector, and
-	// the scrub drag, all of which do nothing but move replayView.head.
-	replayBtns      []widget.Clickable  // one per history row (indexed by list position)
-	replayBackBtn   widget.Clickable    // "Back to Lobby" from the replay screen
-	replayPlayBtn   widget.Clickable    // transport: play / pause
-	replayStartBtn  widget.Clickable    // transport: back to the start
-	replayRewBtn    widget.Clickable    // transport: back ten recorded seconds
-	replayFwdBtn    widget.Clickable    // transport: on ten recorded seconds
-	replayEndBtn    widget.Clickable    // transport: jump to the end (the ending reveal)
-	replaySpeedBtns [5]widget.Clickable // transport: one per replaySpeeds entry
-	replayScrub     gesture.Drag        // transport: the scrub slider's drag
-	replayTag       int                 // address used as the replay screen's key-input focus tag
-	replayView      *replayView         // the active replay session (nil = none)
+	// The replay screen.
+	replayBtns      []widget.Clickable // one per history row
+	replayBackBtn   widget.Clickable
+	replayPlayBtn   widget.Clickable
+	replayStartBtn  widget.Clickable
+	replayRewBtn    widget.Clickable // back ten recorded seconds
+	replayFwdBtn    widget.Clickable // on ten recorded seconds
+	replayEndBtn    widget.Clickable
+	replaySpeedBtns [len(replaySpeeds)]widget.Clickable
+	replayScrub     gesture.Drag
+	replayTag       int         // its address is the screen's key target
+	replayView      *replayView // nil = none (mu, for its load fields)
 
-	// Horizontal board strips that scroll when the boards together exceed the
-	// window width (spectator multi-board views, the archive final playfield,
-	// and the replay screen).
+	// The board strips, which scroll sideways when wider than the window.
 	specBoardsList     widget.List
 	specTeamBoardsList widget.List
 	archiveBoardsList  widget.List
 	replayBoardsList   widget.List
-	// The roster-with-stats panels: the archive viewer's, and the replay
-	// ending's beside the boards (rosterPanel) — with replayColList the
-	// ending's stacked column where the panel and the boards cannot stand
-	// side by side.
+	// The roster-with-stats panels, and the endings' stacked columns.
 	archiveRosterList widget.List
 	replayRosterList  widget.List
 	replayColList     widget.List
-	// specEndList scrolls a spectator's ending column — the result box with
-	// every player's stats under it (spectatorEnding).
-	specEndList widget.List
+	specEndList       widget.List
 }
 
-// New builds the App. The window is created later, in Run, on the UI goroutine.
+// New builds the App; Run creates its window.
 func New(js jetstream.JetStream, kv jetstream.KeyValue) *App {
 	a := &App{
-		js:              js,
-		kv:              kv,
-		screen:          screenLogin,
-		countdown:       -1,
-		flash:           map[[2]int]time.Time{},
-		casWant:         map[[2]int]time.Time{},
-		specFlash:       map[int]map[[2]int]time.Time{},
-		rowStrobes:      map[int]rowStrobe{},
-		specRowStrobes:  map[int]map[int]rowStrobe{},
-		specGarbageRows: map[int]int{},
-		gameBtns:        map[string]*gameRowBtns{},
-		uninviteBtns:    map[string]*widget.Clickable{},
-		msgGroupOf:      map[string]int{},
+		js:           js,
+		kv:           kv,
+		countdown:    -1,
+		gameBtns:     map[string]*gameRowBtns{},
+		uninviteBtns: map[string]*widget.Clickable{},
 	}
-	// The custom rules open at the Modern preset's settings (they change
-	// only what the creator changes), so switching the radio to custom is a
-	// starting point and not a step back to the classic game.
+	a.resetBoardFX()
+	a.resetMsgGroups()
+	// The wizard's defaults. Custom rules start from the Modern preset's, so
+	// that choosing them changes nothing by itself.
 	a.setCustomRules(config.ModernRules())
 	a.setExtraColumns(config.DefaultExtraColumns)
 	a.setExtraRows(config.DefaultExtraRows)
 	a.setPlayfieldCount(config.DefaultTeamCount)
-	a.splitPiecesCb.Value = false // every player plays the full bag unless the creator has the pieces dealt out
-	a.labEnum.Value = labAsync    // Optimistic async, the default
+	a.splitPiecesCb.Value = false
+	a.boardsEnum.Value = "single"
+	a.singleKindEnum.Value = "coop"
+	a.lengthEnum.Value = "topout"
+	a.survivalEnum.Value = string(config.SurvivalNormal)
+	a.rulesEnum.Value = "modern"
+	a.createJoinEnum.Value = "invite"
+
+	a.labEnum.Value = labAsync
 	a.SetHandling(defaultDASMs, defaultARRMs, defaultSDF, defaultDropGuardMs)
 	a.SetKeymap(prefs.DefaultKeymap())
 	a.keysLine, a.keysSlot = -1, -1
-	a.setDefaultPanels() // every panel on until a saved set says otherwise
+	a.setDefaultPanels()
 	a.SetVoice(prefs.DefaultVoice())
 	a.voiceDevice = voice.NewDevice
 	a.gamepadOpen = gamepad.Open
 	a.voiceChanEnum.Value = voiceChanTeam
-	// The name is one word: a plain keyboard on a phone, no corrections or
-	// predictions over it (hintPlain). The numeric fields get a number pad,
-	// and the URL field the address keyboard; a chat line keeps the phone's
-	// prose keyboard, corrections and all.
-	a.loginEd.SingleLine = true
-	a.loginEd.Submit = true
-	a.loginEd.InputHint = hintPlain
-	a.chatEd.SingleLine = true
-	a.chatEd.Submit = true
-	a.gameNameEd.SingleLine = true
-	a.gameNameEd.InputHint = hintPlain
-	a.countEd.SingleLine = true
-	a.countEd.InputHint = key.HintNumeric
-	a.countEd.SetText("2") // the wizard opens on co-op: a crew of two unless the creator changes it
-	a.lineGoalEd.SingleLine = true
-	a.lineGoalEd.Filter = "0123456789"
-	a.lineGoalEd.InputHint = key.HintNumeric
+
+	singleLine(&a.loginEd, hintPlain, true)
+	singleLine(&a.chatEd, key.HintAny, true)
+	singleLine(&a.gameChatEd, key.HintAny, true)
+	singleLine(&a.gameNameEd, hintPlain, false)
+	singleLine(&a.countEd, key.HintNumeric, false)
+	a.countEd.SetText("2")
+	for _, ed := range []*widget.Editor{&a.lineGoalEd, &a.maxAgentsEd, &a.nextCountEd, &a.holesEd} {
+		singleLine(ed, key.HintNumeric, false)
+		ed.Filter = "0123456789"
+	}
 	a.lineGoalEd.SetText(strconv.Itoa(config.DefaultLineGoal))
+	a.maxAgentsEd.SetText("1")
 	for t, name := range config.DefaultTeamNames(config.MaxTeamCount) {
-		a.teamNameEds[t].SingleLine = true
-		a.teamNameEds[t].InputHint = hintPlain
+		singleLine(&a.teamNameEds[t], hintPlain, false)
 		a.teamNameEds[t].SetText(name)
 	}
-	a.maxAgentsEd.SingleLine = true
-	a.maxAgentsEd.Filter = "0123456789"
-	a.maxAgentsEd.InputHint = key.HintNumeric
-	a.maxAgentsEd.SetText("1")
-	a.nextCountEd.SingleLine = true
-	a.nextCountEd.Filter = "0123456789"
-	a.nextCountEd.InputHint = key.HintNumeric
-	a.holesEd.SingleLine = true
-	a.holesEd.Filter = "0123456789"
-	a.holesEd.InputHint = key.HintNumeric
-	a.boardsEnum.Value = "single" // one shared playfield, scored together, until the creator says otherwise
-	a.singleKindEnum.Value = "coop"
-	a.lengthEnum.Value = "topout"                        // until someone tops out
-	a.survivalEnum.Value = string(config.SurvivalNormal) // the middle tier, should the creator choose the rising floor
-	a.rulesEnum.Value = "modern"                         // the Modern preset until the creator asks for custom rules
-	a.createJoinEnum.Value = "invite"                    // invite-only by default; open games are the opt-in
+
+	a.lobbyTab = lobbyTabGames
 	a.histSortEnum.Value = "score"
-	// Every crew composition is listed by default; each box hides its class.
 	a.histHumansCb.Value = true
 	a.histMixedCb.Value = true
 	a.histAgentsOnlyCb.Value = true
-	a.inviteList.Axis = layout.Vertical
-	a.wizList.Axis = layout.Vertical
-	a.playerList.Axis = layout.Vertical
-	a.gameList.Axis = layout.Vertical
-	a.archiveLst.Axis = layout.Vertical
-	a.archiveChatList.Axis = layout.Vertical
-	a.archiveChatList.ScrollToEnd = true
-	a.archiveColLst.Axis = layout.Vertical
-	a.chatList.Axis = layout.Vertical
-	// The lobby chat is a strip like the game's now, so it follows the
-	// conversation like the game's: a message arriving while it is up shows
-	// without the reader scrolling for it.
-	a.chatList.ScrollToEnd = true
-	a.lobbyTab = lobbyTabGames
-	a.logLst.Axis = layout.Vertical
-	a.playerStripLst.Axis = layout.Vertical
-	a.msgList.Axis = layout.Vertical
-	a.msgList.ScrollToEnd = true
-	a.gameChatEd.SingleLine = true
-	a.gameChatEd.Submit = true
-	a.gameChatList.Axis = layout.Vertical
-	a.gameChatList.ScrollToEnd = true
-	a.hudList.Axis = layout.Vertical
-	a.lobbyMenuList.Axis = layout.Vertical
-	a.loginList.Axis = layout.Vertical
-	a.specBoardsList.Axis = layout.Horizontal
-	a.specTeamBoardsList.Axis = layout.Horizontal
-	a.archiveBoardsList.Axis = layout.Horizontal
-	a.replayBoardsList.Axis = layout.Horizontal
-	a.archiveRosterList.Axis = layout.Vertical
-	a.replayRosterList.Axis = layout.Vertical
-	a.replayColList.Axis = layout.Vertical
-	a.specEndList.Axis = layout.Vertical
+	// The board strips stay at the zero axis, horizontal.
+	for _, l := range []*widget.List{
+		&a.inviteList, &a.wizList, &a.playerList, &a.gameList, &a.archiveLst, &a.archiveChatList, &a.archiveColLst,
+		&a.chatList, &a.logLst, &a.playerStripLst, &a.msgList, &a.gameChatList, &a.hudList, &a.lobbyMenuList,
+		&a.loginList, &a.archiveRosterList, &a.replayRosterList, &a.replayColList, &a.specEndList,
+	} {
+		l.Axis = layout.Vertical
+	}
+	for _, l := range []*widget.List{&a.archiveChatList, &a.chatList, &a.msgList, &a.gameChatList} {
+		l.ScrollToEnd = true
+	}
 	return a
 }
 
-// NewWithPicker builds the App for the single combined login screen: name
-// entry, the two-tab connection page (NATS server browser / LAN mode) and the
-// Play button. favorites are the browser's bookmarks (the caller loads them:
-// prefs.LoadFavorites). The app dials NATS itself when the player hits Play,
-// and quitting the lobby returns to this same screen (disconnected). CLI
-// flags only seed the browser's selection: --server selects that URL (listed
-// under COMMAND LINE unless it is already a favorite); --context selects that
-// context (added to the list if it isn't among the discovered ones); with
-// neither flag the first favorite starts selected (see the precedence below);
-// --user/--password ride along in connCfg and apply to URL connects.
-// cfg.PlayerName (--name, or the browser page's ?player=) is the exception
-// that does connect: it fills the name field and arms the screen's
-// one-shot auto-submit (App.autoLogin), so the player lands in the lobby
-// without seeing the screen — unless something fails, when they see it with
-// the error and their name still in place. A replay link (cfg.ReplayGameID:
-// --replay, or ?replay=) with no name does the same under a dealt
-// Watcher_ name: nobody is asked who they are on the way to a replay. A
-// game link (cfg.JoinGameID: --join, or ?game=) with no name is the one
-// exception that waits: the screen is shown, saying which game the link
-// is for, and Play with the field blank plays anonymously as always.
+// singleLine makes ed a one-line field. The hint picks a phone's keyboard;
+// submit has Enter submit it.
+func singleLine(ed *widget.Editor, hint key.InputHint, submit bool) {
+	ed.SingleLine, ed.InputHint, ed.Submit = true, hint, submit
+}
+
+// NewWithPicker builds the App whose login screen picks the server: the
+// favorites, the nats CLI's contexts (selected is its current one) and the LAN
+// party. The app dials when the player hits Play, and quitting the lobby comes
+// back here. Of cfg, --server and --context only choose what starts selected,
+// and --user and --password apply to URL connects.
+//
+// cfg.PlayerName (--name, or the page's ?player=) also submits the screen,
+// once, and so does a replay link, under a dealt name. A game link with no
+// name waits for one.
 func NewWithPicker(cfg config.Config, contexts []string, selected string, favorites []prefs.Favorite) *App {
 	a := New(nil, nil)
 	a.needConn = true
 	a.connCfg = cfg
-	// A name given up front fills the field and arms the auto-submit; the
-	// screen is still drawn (and still shown on failure), it just doesn't
-	// wait to be told what it already knows.
 	if cfg.PlayerName == "" && cfg.ReplayGameID != "" {
 		cfg.PlayerName = dealName(watcherPrefix)
 	}
@@ -945,9 +628,9 @@ func NewWithPicker(cfg config.Config, contexts []string, selected string, favori
 	}
 	a.linkedReplay = cfg.ReplayGameID
 	a.linkedJoin = cfg.JoinGameID
-	a.connContexts = append([]string(nil), contexts...)
+	a.connContexts = slices.Clone(contexts)
 	a.connSelected = selected
-	a.favorites = append([]prefs.Favorite(nil), favorites...)
+	a.favorites = slices.Clone(favorites)
 	a.favSave = prefs.SaveFavorites
 	a.handlingSave = prefs.SaveHandling
 	a.keymapSave = prefs.SaveKeymap
@@ -962,58 +645,43 @@ func NewWithPicker(cfg config.Config, contexts []string, selected string, favori
 	a.connDelBtns = map[string]*widget.Clickable{}
 	a.connTab = connTabBrowser
 	a.connBrowserLst.Axis = layout.Vertical
-	a.connAddLabelEd.SingleLine = true
-	a.connAddLabelEd.Submit = true
-	a.connAddLabelEd.InputHint = hintPlain
-	a.connAddURLEd.SingleLine = true
-	a.connAddURLEd.Submit = true
-	a.connAddURLEd.InputHint = key.HintURL
+	singleLine(&a.connAddLabelEd, hintPlain, true)
+	singleLine(&a.connAddURLEd, key.HintURL, true)
 	for _, p := range []struct {
 		ed  *widget.Editor
 		def int
 	}{{&a.connPortEd, config.DefaultEmbeddedPort}, {&a.connWSPortEd, config.DefaultEmbeddedWSPort}, {&a.connHTTPPortEd, config.DefaultEmbeddedHTTPPort}} {
-		p.ed.SingleLine = true
-		p.ed.Submit = true
+		singleLine(p.ed, key.HintNumeric, true)
 		p.ed.Filter = "0123456789"
-		p.ed.InputHint = key.HintNumeric
 		p.ed.SetText(strconv.Itoa(p.def))
 	}
-	a.lanIP = natspkg.LanIP()
-	a.connNameEd.SingleLine = true
-	a.connNameEd.Submit = true
-	a.connNameEd.InputHint = hintPlain
+	singleLine(&a.connNameEd, hintPlain, true)
 	a.connNameEd.SetText(config.DefaultEmbeddedName)
-	a.connHostEd.SingleLine = true
-	a.connHostEd.Submit = true
-	a.connHostEd.InputHint = hintPlain
-	// Pre-filled with the auto-detected address so the player sees what will
-	// be shared and can correct it (multi-homed hosts, VPNs, containers where
-	// the detected interface is not the one friends can reach).
+	// Shown so that the player can correct it: the interface detected may not
+	// be the one friends can reach.
+	a.lanIP = natspkg.LanIP()
+	singleLine(&a.connHostEd, hintPlain, true)
 	a.connHostEd.SetText(a.lanIP)
 
 	if cfg.NATSContext != "" && !slices.Contains(a.connContexts, cfg.NATSContext) {
 		a.connContexts = append(a.connContexts, cfg.NATSContext)
-		sort.Strings(a.connContexts)
+		slices.Sort(a.connContexts)
 	}
 	a.connCtxURLs = map[string]string{}
 	for _, c := range a.connContexts {
 		a.connCtxURLs[c] = natspkg.ContextURL(c)
 	}
 
-	// Default selection precedence: --server, then --context, then the first
-	// favorite — the bookmarks are the player's own list, so its head is the
-	// server they most likely want, ahead of whatever the nats CLI happens to
-	// have current — then the CLI's current context, then the first context
-	// (a machine with neither starts with nothing selected). A URL this build
-	// cannot dial (a nats:// one in the browser) is skipped: it is listed,
-	// greyed out, but never selected.
+	// The favorites come before the CLI's current context: they are the
+	// player's own list.
+	favorite := a.firstDialableFavorite()
 	switch {
 	case cfg.NATSURL != "" && dialable(cfg.NATSURL):
 		a.connSel = urlKey(cfg.NATSURL)
 	case cfg.NATSContext != "":
 		a.connSel = ctxKey(cfg.NATSContext)
-	case a.firstDialableFavorite() != "":
-		a.connSel = a.firstDialableFavorite()
+	case favorite != "":
+		a.connSel = favorite
 	case selected != "":
 		a.connSel = ctxKey(selected)
 	case len(a.connContexts) > 0:
@@ -1022,16 +690,13 @@ func NewWithPicker(cfg config.Config, contexts []string, selected string, favori
 	return a
 }
 
-// dialable reports whether this build can dial a URL (natspkg.Dialable: on
-// the desktop everything, in the browser only ws:// and wss://). The server
-// browser lists the others greyed out and never selects them. A variable so
-// the desktop tests can play the browser.
+// dialable reports whether this build can dial a URL (a browser: only ws://
+// and wss://). The others are listed greyed out. A variable so that the
+// desktop tests can play the browser.
 var dialable = natspkg.Dialable
 
-// firstDialableFavorite is the selection key of the first favorite this
-// build can dial, "" when there is none. An outdated one (prefs.Outdated: an
-// official server of an earlier release, kept in the list until the player
-// cleans it up) is passed over, as by every automatic selection.
+// firstDialableFavorite is the selection key of the first favorite this build
+// can dial and that is not prefs.Outdated, or "".
 func (a *App) firstDialableFavorite() string {
 	for _, f := range a.favorites {
 		if dialable(f.URL) && !prefs.Outdated(f.URL) {
@@ -1041,22 +706,15 @@ func (a *App) firstDialableFavorite() string {
 	return ""
 }
 
-// Shutdown is the process's exit from outside the window: it tears the app
-// down as a closed window would (teardown — presence deleted, departure
-// journaled, the connection drained), so a Ctrl-C in the terminal leaves the
-// lobby as cleanly as a Quit. Safe to call at any time, and more than once.
-func (a *App) Shutdown() {
-	a.teardown()
-}
+// Shutdown leaves as cleanly as closing the window does, from outside it (a
+// Ctrl-C in the terminal). Safe at any time, and more than once.
+func (a *App) Shutdown() { a.teardown() }
 
-// pickerActive reports whether the login screen includes the connection
-// chooser. True for every NewWithPicker app — the combined screen is the only
-// login screen; false only for bare New(js, kv) apps (tests).
+// pickerActive reports whether the login screen has the connection picker:
+// always, but for the tests' bare New apps.
 func (a *App) pickerActive() bool { return a.needConn }
 
-// newUITheme builds the app's material theme: the 8-bit palette over a shaper
-// carrying the Go faces plus the pixel face. Shared by Run and the layout
-// tests so snapshots render exactly what the window shows.
+// newUITheme is the theme of the window and of the layout tests.
 func newUITheme() *material.Theme {
 	th := material.NewTheme()
 	th.Shaper = text.NewShaper(text.WithCollection(uiFontCollection()))
@@ -1067,27 +725,19 @@ func newUITheme() *material.Theme {
 	return th
 }
 
-// minWinW/minWinH is the smallest size the OS lets the window shrink to:
-// wide enough for the HUD column (≥200 dp) plus the move-buffer strip under
-// the board (~400 dp) — or the control pad flanking a minimum-cell playfield,
-// scaled down to its floor — and the window insets; tall enough for a
-// minimum-cell playfield (20 visible rows at the 14 dp fitCellPx floor) plus
-// the move-buffer strip and the chat panel (fitBoardAndPad moves the pad
-// beside the board before it would cost the board its rows). Below this the
-// playfield and controls could no longer be displayed whole.
+// The window's smallest size: room for the menu column and the pad beside a
+// playfield at its smallest cell, with the buffer strip and the chat under it.
 const (
 	minWinW = unit.Dp(760)
 	minWinH = unit.Dp(720)
 )
 
-// Run creates the window and pumps its event loop until the window is closed.
-// It must run on a goroutine other than the one that calls app.Main().
+// Run creates the window and runs its event loop until it is closed. It needs
+// a goroutine other than the one that calls app.Main().
 func (a *App) Run(ctx context.Context) error {
 	a.ctx = ctx
 	a.win = new(app.Window)
 	a.win.Option(app.Title("Jetris"), app.Size(unit.Dp(1280), unit.Dp(820)), app.MinSize(minWinW, minWinH))
-	// The game controller, woken through invalidate (gamepad.go); stopped
-	// by teardown.
 	gp := a.gamepadOpen()
 	a.mu.Lock()
 	a.gamepad = gp
@@ -1103,16 +753,12 @@ func (a *App) Run(ctx context.Context) error {
 			a.teardown()
 			return e.Err
 		case app.ViewEvent:
-			a.attachView(e) // browser build: keep the keyboard on the game (view_js.go)
+			a.attachView(e)
 		case app.FrameEvent:
-			// frameBegin/frameEnd bracket the frame for the browser page
-			// (view_js.go): input the browser delivers while the frame is
-			// parked on an engine lock must wait for the frame to end.
+			// frameBegin and frameEnd are the browser page's (view_js.go).
 			a.frameBegin()
 			gtx := app.NewContext(&ops, e)
 			a.layout(gtx)
-			// The tour reads where its parts landed off the frame just laid
-			// out (tutorial.go), before the window takes it.
 			a.tutorialObserve(gtx.Ops)
 			e.Frame(gtx.Ops)
 			a.frameEnd(gtx)
@@ -1120,46 +766,28 @@ func (a *App) Run(ctx context.Context) error {
 	}
 }
 
+// layout draws the frame. A larger window is more dp of room, not bigger dp:
+// only the playfields grow into it.
 func (a *App) layout(gtx C) D {
-	// The frame is laid out at the display's own metric (PxPerDp, PxPerSp)
-	// at every window size: a window dragged out past the default 1280×820
-	// is more dp of ROOM, not bigger dp — the type, the menu and players
-	// columns, the dialogs keep their size and the panels and the boards
-	// take what opens up; only the playfields grow into it (fitCellPx, up
-	// to boardCellMaxDp). HiDPI is the OS's PxPerDp, as ever.
-	//
-	// The frame's form factor (formfactor.go): which device, which way up,
-	// and how much room there is. Every screen reads it off a.form — the
-	// game screen to choose its shape, the others to trim what a phone has
-	// no width for.
 	a.form = a.formOf(gtx)
-	// The voice chat's session for this screen (voice.go): the lobby's
-	// while the lobby is up, none on the login, archive and replay screens
-	// — a game's is the game screen's own affair.
 	a.reconcileVoice()
-	// The How to play tour's input and scene (tutorial.go), ahead of the
-	// screen it stands over, so the frame draws the step as it is after a
-	// click on Next and not before.
+	// Ahead of the screen it stands over, which is then drawn as the tour's
+	// new step has it.
 	a.tutorialUpdate(gtx)
 	paint.Fill(gtx.Ops, colBg)
 	a.frames++
 	a.touchDebugFrame()
 	var d D
 	tourGame := a.tutorialScene() == tutSceneGame
-	// The share modal belongs to the screen it was opened over — the replay
-	// screen, the game-over box or the lobby; a screen change under it (the
-	// game torn down, a linked game joined, say) leaves it closed rather
-	// than carrying it to the next screen.
-	if a.shareOpen && a.getScreen() != a.shareScreen {
-		a.shareOpen = false
+	screen := a.getScreen()
+	if screen != a.shareScreen {
+		a.shareOpen = false // the share modal closes with its screen
 	}
-	switch a.getScreen() {
+	switch screen {
 	case screenLogin:
 		d = a.layoutLogin(gtx)
 	case screenLobby:
 		if tourGame {
-			// The tour's last scene: the game screen over its own engine,
-			// the lobby still the screen underneath.
 			d = a.layoutGameEngine(gtx, a.tut.gameEngine())
 		} else {
 			d = a.layoutLobby(gtx)
@@ -1171,25 +799,18 @@ func (a *App) layout(gtx C) D {
 	case screenReplay:
 		d = a.layoutReplay(gtx)
 	}
-	// Build version, top-right corner of every screen — except the game
-	// screen, whose top-right corner is the bar's chat button: there the
-	// plate rides in the HUD panel, beside the NATS tag (gameHUD).
-	if a.getScreen() != screenGame && !tourGame {
+	// The game screen has its version in the menu column: the corner is the
+	// chat button's.
+	if screen != screenGame && !tourGame {
 		a.versionBadge(gtx)
 	}
-	// The tour's layer over the screen: the scrim, the lit part, the callout.
 	a.tutorialOverlay(gtx)
-	// CRT overlay over the whole frame, screens and chrome alike. Deferred —
-	// op.Defer runs after everything else, first in first out — so it also
-	// covers what a screen paints late: the crown a winning player's board
-	// floats over the victory fireworks (crownBoardOnTop).
+	// Deferred, to cover what the screens themselves defer (crownBoardOnTop).
 	macro := op.Record(gtx.Ops)
 	scanlines(gtx)
 	op.Defer(gtx.Ops, macro.Stop())
 	return d
 }
-
-// --- locked accessors ---
 
 func (a *App) getScreen() screenKind {
 	a.mu.Lock()
@@ -1209,18 +830,8 @@ func (a *App) getEngine() *engine.Engine {
 	return a.eng
 }
 
-// embeddedAddr returns the shareable address of the embedded server while the
-// current connection is to it, "" otherwise (gates the lobby's YOUR SERVER
-// lines).
-func (a *App) embeddedAddr() string {
-	nats, _, _ := a.lanAddrs()
-	return nats
-}
-
-// lanAddrs is every address the LAN party hands out while the current
-// connection is to the embedded server — the NATS one for desktop builds and
-// agents, its WebSocket listener for the browser build, and the page the
-// browser build is served from — all "<host>:<port>", all "" otherwise.
+// lanAddrs are the LAN party's "<host>:<port>" addresses, all "" unless the
+// current connection is to the embedded server.
 func (a *App) lanAddrs() (nats, ws, http string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1233,29 +844,19 @@ func (a *App) lanAddrs() (nats, ws, http string) {
 func (a *App) snapshotGamePlayers() []lobby.PlayerSummary {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return append([]lobby.PlayerSummary(nil), a.gamePlayers...)
+	return slices.Clone(a.gamePlayers)
 }
 
-// invalidate asks the window for a frame from OUTSIDE the UI goroutine: the
-// engine/lobby pumps, the lifecycle goroutines, a timer. Layout code that
-// keeps an effect moving must use animate instead. Gio arms window.Invalidate
-// only once the UI goroutine has gone idle (app/window.go, mayInvalidate), so
-// a call made DURING a frame that an external wake-up started is dropped —
-// and with it the next frame, ending the animation right there. On the
-// desktop backends the OS event thread re-arms it between frames so the drop
-// never shows; in the browser everything runs on one thread and every NATS
-// update or timer starts such a frame, which left every animation crawling
-// at one frame per wake-up.
+// invalidate asks for a frame from OUTSIDE the UI goroutine. Layout code must
+// use animate: Gio drops a window.Invalidate made during a frame that an
+// external wake-up started, which in the browser is most of them.
 func (a *App) invalidate() {
 	if a.win != nil {
 		a.win.Invalidate()
 	}
 }
 
-// animate requests the next frame from within the current one — the in-frame
-// way to keep an animation running: op.InvalidateCmd rides the frame's own
-// state (Router.WakeupTime → Window.setNextFrame), so it is honoured on
-// every backend no matter what started this frame.
+// animate asks for the next frame from within the current one.
 func animate(gtx C) {
 	gtx.Execute(op.InvalidateCmd{})
 }

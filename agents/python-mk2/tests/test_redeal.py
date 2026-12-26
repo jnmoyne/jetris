@@ -6,11 +6,8 @@ from python_mk2.wire import normalize_seats
 
 
 async def test_redeal_rank_parity():
-    # The re-deal among the seats present: the seven types dealt out between
-    # the slots present, ranked in slot order, this seat drawing from its
-    # rank's ration; the same roster twice re-deals nothing, every slot
-    # present is the deal at creation, and a game that does not split
-    # ignores the roster.
+    # The seven types are dealt out between the slots present, in slot order; the same
+    # roster deals nothing anew.
     g = make_game(mode=MODE_COOPERATIVE, idx=2, split=True, seats_on_pf=3, meta_seed=42)
     g.ration = piece_set_for(42, 3, 2)
     assert g.redeal_locked([0, 2]), "seat 1 gone: no re-deal"
@@ -24,6 +21,6 @@ async def test_redeal_rank_parity():
     assert teams.present_slots(roster) == [0, 1]
     plain = make_game(mode=MODE_COOPERATIVE, seats_on_pf=3)
     assert not plain.redeal_locked([0]) and not plain.ration
-    # Seats read by position for a listing written before the field.
+    # A listing without the seat field: seats by position.
     legacy = normalize_seats([seat("a"), seat("b")])
     assert legacy[1]["seat"] == 1

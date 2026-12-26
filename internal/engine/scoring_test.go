@@ -1,24 +1,13 @@
 package engine
 
 import (
-	"context"
-	"encoding/json"
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
-
 	"jetris/internal/config"
 	"jetris/internal/game"
-	natspkg "jetris/internal/nats"
-	"jetris/internal/testutil"
 )
 
-// TestAccountLockComboAndBackToBack drives the Guideline bookkeeping of a
-// player's locks — the combo run and the Back-to-Back chain — through a
-// sequence of clears on a transport-less engine and checks what each lock
-// was accounted as.
 func TestAccountLockComboAndBackToBack(t *testing.T) {
 	e := New(nil, "g", "p", "", config.ModeCompetitive, ModePlayer, 0, 0, 0)
 	stacked := []game.Row{{Cells: []game.Cell{{Occupied: true, PieceType: game.PieceJ}}}} // a board with something left on it
@@ -60,14 +49,8 @@ func TestAccountLockComboAndBackToBack(t *testing.T) {
 
 }
 
-// TestTSpinDoubleThenBackToBackQuad plays the Guideline's showpiece on a
-// competitive board with guideline garbage: seed 0 deals a T then an I. The
-// T is turned vertical, soft-dropped into a T-slot and rotated into it —
-// the last move a rotation, three corners filled, both front corners: a
-// T-Spin Double, 1200 points and four rows of garbage. The I then drops
-// through the four-deep column left beside it: a quad right after a
-// difficult clear — Back-to-Back (800 × 1.5) plus a combo of one, and the
-// quad's four rows of garbage plus the Back-to-Back bonus of two.
+// A T-Spin Double, then a quad: 1200 points and four rows of garbage, then Back-to-Back
+// (800 × 1.5), a combo of one, and four rows plus two. Seed 0: a T, then an I.
 func TestTSpinDoubleThenBackToBackQuad(t *testing.T) {
 	gameID := "tspin-b2b"
 	js, engines := setupCompetitiveGameWith(t, gameID, 2,
@@ -76,9 +59,8 @@ func TestTSpinDoubleThenBackToBackQuad(t *testing.T) {
 	bottom := config.TotalRows - 1
 	locked := game.Cell{Occupied: true, PieceType: game.PieceL, PlayerIdx: 0}
 
-	// The stack, bottom up: four rows open at column 5 (the I's column once
-	// vertical), the T-slot's nub row open at column 4, its bar row open at
-	// columns 3-5, and one overhang cell — the T-spin's third corner.
+	// Bottom up: four rows open at column 5 for the I, the T-slot's nub row open at column 4, its bar
+	// row at columns 3-5, and an overhang cell, the spin's third corner.
 	for r := bottom - 3; r <= bottom; r++ {
 		for c := 0; c < config.StandardWidth; c++ {
 			if c != 5 {
@@ -109,8 +91,7 @@ func TestTSpinDoubleThenBackToBackQuad(t *testing.T) {
 		p := a.Playfield().ActivePieceForPlayer(0)
 		return p != nil && p.Orientation == 1
 	}, "the T to turn vertical")
-	// Soft-drop it into the slot: it rests with its anchor on the overhang's
-	// row (the bar row below open, the nub row's hole under its foot).
+	// It rests with its anchor on the overhang's row.
 	restRow := bottom - 6
 	fallen := restRow - spawned.Row
 	for i := 0; i < fallen; i++ {
@@ -126,9 +107,7 @@ func TestTSpinDoubleThenBackToBackQuad(t *testing.T) {
 		return p != nil && p.Orientation == 2 && p.Row == restRow
 	}, "the T to turn into the slot")
 
-	// The lock delay locks it there: a T-Spin Double at level 1, plus one
-	// point per soft-dropped cell — every row it fell, less any a gravity
-	// tick took meanwhile (allow two).
+	// One point per soft-dropped row, less those a gravity tick took (allow two).
 	tsd := game.Clear{Lines: 2, Spin: game.TSpinFull}.Points(1)
 	waitUntil(t, 3*time.Second, func() bool { return a.Score() >= tsd }, "the T-spin double to score")
 	if got := a.Score(); got < tsd+fallen-2 || got > tsd+fallen {
@@ -140,8 +119,7 @@ func TestTSpinDoubleThenBackToBackQuad(t *testing.T) {
 	waitUntil(t, 5*time.Second, func() bool { return b.Playfield().AdversarialRowCount() == 4 }, "b's board to gain the T-spin double's four rows")
 	afterTSD := a.Score()
 
-	// The I: turned vertical it drops down column 5 — a quad, Back-to-Back
-	// after the T-spin, the second clear of the combo.
+	// The I drops down column 5.
 	waitUntil(t, 3*time.Second, func() bool {
 		p := a.Playfield().ActivePieceForPlayer(0)
 		return p != nil && p.Type == game.PieceI
@@ -162,10 +140,7 @@ func TestTSpinDoubleThenBackToBackQuad(t *testing.T) {
 	if lines := a.OwnLines(); lines != 6 {
 		t.Fatalf("own lines = %d, want 6", lines)
 	}
-	// Its level: the clear was scored at level 1 (two lines before it), and
-	// the six lines since still leave a competitive player at level 1 — the
-	// HUD's stat, and the gravity, follow the player's own lines in
-	// competitive too (the level rises at ten).
+	// Six lines: still level 1.
 	if a.Level() != 1 || a.AchievedLevel() != 1 {
 		t.Fatalf("level = %d/%d, want 1 after 6 lines", a.Level(), a.AchievedLevel())
 	}
@@ -181,50 +156,17 @@ func TestTSpinDoubleThenBackToBackQuad(t *testing.T) {
 	}
 }
 
-// TestScoreOnlyLockReachesTeammate: on a shared board a lock that clears
-// nothing but scores — a hard drop's two points a cell — is announced like a
-// clear (a line_clear event with lines_cleared 0), so the crew's shared
-// score converges on every point, not just the clears'.
+// A lock that only scores is announced like a clear, with lines_cleared 0, so the crew's score
+// converges.
 func TestScoreOnlyLockReachesTeammate(t *testing.T) {
-	url, _ := testutil.StartServer(t)
-	nc, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
 	gameID := "coop-score-only"
-	if err := natspkg.EnsureGameStream(ctx, js, gameID); err != nil {
-		t.Fatal(err)
-	}
-	meta := config.GameMeta{
-		GameID: gameID, Mode: config.ModeCooperative, PlayerCount: 2,
-		Seed: 5, Status: config.GameStatusInProgress,
-		CreatorID: "p0", CreatedAt: time.Now(), StartedAt: time.Now(),
-	}
-	data, _ := json.Marshal(meta)
-	if err := natspkg.PublishMeta(ctx, js, gameID, data, 0); err != nil {
-		t.Fatal(err)
-	}
-	a := New(js, gameID, "p0", "", config.ModeCooperative, ModePlayer, 0, 0, 0)
-	b := New(js, gameID, "p1", "", config.ModeCooperative, ModePlayer, 1, 0, 0)
-	if err := a.Start(); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer a.Stop()
-	defer b.Stop()
+	js := newGame(t, gameID, config.GameMeta{Mode: config.ModeCooperative, PlayerCount: 2, Seed: 5})
+	a := start(t, New(js, gameID, "p0", "", config.ModeCooperative, ModePlayer, 0, 0, 0))
+	b := start(t, New(js, gameID, "p1", "", config.ModeCooperative, ModePlayer, 1, 0, 0))
 	waitUntil(t, 3*time.Second, func() bool {
 		return a.Playfield().ActivePieceForPlayer(0) != nil && b.Playfield().ActivePieceForPlayer(1) != nil
 	}, "both first pieces to spawn")
 
-	// a hard-drops its I onto the empty floor: no line, two points a cell.
 	p := *a.Playfield().ActivePieceForPlayer(0)
 	fell := game.HardDropDestination(p, a.Playfield()).Row - p.Row
 	a.HardDrop()

@@ -1,6 +1,4 @@
-"""The pause-when-alone rule and the last-board-standing verdict (guide §5),
-on a Game with no server: golang-mk2's TestPauseWhileAlone and the verdict
-half of TestJoinableInProgress."""
+"""The pause-when-alone rule and the last-board-standing verdict (guide §5)."""
 
 import asyncio
 
@@ -28,7 +26,7 @@ async def test_pause_while_alone():
     waiting = asyncio.ensure_future(g.pause_while_alone())
     await asyncio.sleep(0.4)
     assert not waiting.done(), "an agent alone did not wait"
-    g.on_roster([seat("me", 0), seat("x", 1)])  # as the lobby watch pushes it
+    g.on_roster([seat("me", 0), seat("x", 1)])
     assert await asyncio.wait_for(waiting, 3.0), "company arriving did not resume play"
 
     g = await _alone_game(True)

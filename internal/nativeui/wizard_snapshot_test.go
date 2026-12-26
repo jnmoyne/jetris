@@ -10,11 +10,8 @@ import (
 	"jetris/internal/lobby"
 )
 
-// TestWizardSnapshots renders the three-step create wizard for inspection:
-// step 1 single and multiple (and named, and with a name the lobby's own),
-// step 2 the Guideline list and the custom rules with the line goal, step 3
-// open with the agent policy. Opt-in: set
-// FW_SNAPSHOT_DIR (needs a GPU); the PNGs are for eyes, not for comparison.
+// Renders the create wizard to PNGs for inspection. Skipped unless
+// FW_SNAPSHOT_DIR is set (needs a GPU).
 func TestWizardSnapshots(t *testing.T) {
 	dir := os.Getenv("FW_SNAPSHOT_DIR")
 	if dir == "" {

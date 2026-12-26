@@ -6,8 +6,7 @@ import (
 	"time"
 )
 
-// The rising floor's pace is the GUI's exactly (internal/game/survival.go):
-// the straight line from each tier's level-1 start to its level-15 end.
+// The rising floor's pace is internal/game/survival.go's.
 func TestSurvivalCurveParity(t *testing.T) {
 	ms := func(n int) time.Duration { return time.Duration(n) * time.Millisecond }
 	for _, tc := range []struct {
@@ -33,8 +32,7 @@ func TestSurvivalCurveParity(t *testing.T) {
 	}
 }
 
-// The rows a raise brings: Easy and below one, Hard four, Normal the GUI's seeded draw
-// — the twenty raises of seed 42 as internal/game deals them.
+// The rows a raise brings, as internal/game draws them.
 func TestSurvivalRowsParity(t *testing.T) {
 	want := []int{4, 4, 3, 4, 4, 3, 4, 1, 1, 2, 2, 1, 1, 3, 1, 1, 3, 2, 2, 4}
 	for raise, n := range want {
@@ -55,8 +53,8 @@ func TestSurvivalRowsParity(t *testing.T) {
 	}
 }
 
-// The holes: the GUI's seeded well — rows 0-3 share a column, the next four
-// another — and its random draw, from the same seed and ordinals.
+// The seeded well (rows 0-3 share a column, the next four another) and the
+// random draw, as internal/game deals them.
 func TestSurvivalHolesParity(t *testing.T) {
 	var well []int
 	for _, h := range survivalHoles(10, 1, 0, 12, false, 42) {

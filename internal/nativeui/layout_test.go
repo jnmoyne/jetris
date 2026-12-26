@@ -20,20 +20,17 @@ import (
 	"jetris/internal/voice"
 )
 
-// newTestApp builds an App wired for headless layout: nil NATS handles (only
-// used by background goroutines, never by the layout code) and a real theme.
+// newTestApp builds an App for headless layout, without NATS, sound or a
+// controller.
 func newTestApp() *App {
 	a := New(nil, nil)
 	a.th = newUITheme()
-	// No test opens the machine's speakers: the voice chat runs on a fake.
 	a.voiceDevice = func() voice.Device { return &voice.FakeDevice{} }
-	// Nor a controller: the pad is a fake the test presses (gamepad_test.go).
 	a.gamepad = &gamepad.FakeSource{}
 	return a
 }
 
-// renderOnce builds a manual frame context (zero input.Source, which Gio treats
-// as disabled — safe) and lays out the current screen. A panic fails the test.
+// renderOnce lays out the current screen with a disabled input source.
 func renderOnce(t *testing.T, a *App) {
 	t.Helper()
 	var ops op.Ops
@@ -44,14 +41,11 @@ func renderOnce(t *testing.T, a *App) {
 	}
 	d := a.layout(gtx)
 	if d.Size.X == 0 || d.Size.Y == 0 {
-		// Screens fill the window; a zero size means nothing was laid out.
 		t.Fatalf("layout produced zero dimensions: %+v", d.Size)
 	}
 }
 
-// TestScreensLayoutWithoutPanic exercises every screen's layout code path
-// (including the busy lobby and game screens, which can't be reached via the
-// live launch smoke test) to catch nil derefs, bad indexing, or op misuse.
+// Every screen lays out without a panic.
 func TestScreensLayoutWithoutPanic(t *testing.T) {
 	players := []lobby.PlayerSummary{
 		{PlayerID: "alice", Name: "alice", Ready: true},
@@ -70,9 +64,8 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("login-picker", func(t *testing.T) {
-		// Without flags the first favorite starts selected, ahead of the
-		// nats CLI's current context; that context is only the fallback of
-		// a machine with no favorites at all.
+		// The first favorite starts selected. The nats CLI's current context is
+		// only for a machine without favorites.
 		a := NewWithPicker(config.Config{}, []string{"alpha", "beta"}, "beta", prefs.DefaultFavorites())
 		a.th = newTestApp().th
 		if a.connTab != connTabBrowser || a.connSel != urlKey(prefs.JetrisEUWS.URL) {
@@ -91,14 +84,14 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 		if b := NewWithPicker(config.Config{}, []string{"alpha", "beta"}, "", nil); b.connSel != ctxKey("alpha") {
 			t.Fatalf("default choice with no favorites and no current context = %q, want the first context", b.connSel)
 		}
-		// The CLI's current context is marked as such — never "(selected)",
-		// which would read as the browser's own selection.
+		// The CLI's current context is marked, but not as "(selected)", which
+		// would read as the browser's selection.
 		if e, ok := a.connEntry(ctxKey("beta")); !ok || e.label != "beta (nats CLI current)" {
 			t.Fatalf("current-context row = %+v, want the nats CLI current marker", e)
 		}
 		renderOnce(t, a)
-		// Every browser state lays out: a collapsed section, the add form,
-		// a probe in flight and a finished one, then the LAN tab.
+		// A collapsed section, the add form, a probe in flight and a finished
+		// one, then the LAN tab.
 		a.connSecClosed[secContexts] = true
 		a.connAddOpen = true
 		a.connAddScroll = true // just opened: the list scrolls the form into view
@@ -113,8 +106,7 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("login-picker-no-contexts", func(t *testing.T) {
-		// Without contexts the first favorite (the demo server) starts
-		// selected, and the CONTEXTS section shows its hint.
+		// Without contexts, CONTEXTS shows its hint.
 		a := NewWithPicker(config.Config{}, nil, "", prefs.DefaultFavorites())
 		a.th = newTestApp().th
 		if a.connSel != urlKey(prefs.JetrisEUWS.URL) {
@@ -129,8 +121,7 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 		}
 		renderOnce(t, a)
 
-		// Nothing to select at all (no contexts, every favorite deleted):
-		// Play explains instead of dialing nowhere.
+		// Nothing to select at all: Play explains.
 		a = NewWithPicker(config.Config{}, nil, "", nil)
 		a.th = newTestApp().th
 		if a.connSel != "" {
@@ -143,8 +134,8 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("login-picker-server-flag", func(t *testing.T) {
-		// --server selects that URL, beating the CLI's selected context; a
-		// URL that isn't a favorite is listed under COMMAND LINE.
+		// --server beats the CLI's context, and is listed under COMMAND LINE
+		// unless it is a favorite.
 		a := NewWithPicker(config.Config{NATSURL: "nats://example:4222", NATSUser: "u", NATSPassword: "p"}, []string{"alpha"}, "alpha", prefs.DefaultFavorites())
 		a.th = newTestApp().th
 		if a.connSel != urlKey("nats://example:4222") {
@@ -175,8 +166,8 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("login-picker-context-flag", func(t *testing.T) {
-		// --context preselects that context, adding it to the list if the
-		// lister didn't discover it.
+		// --context selects that context, adding it if the lister did not find
+		// it.
 		a := NewWithPicker(config.Config{NATSContext: "mine"}, []string{"alpha"}, "alpha", prefs.DefaultFavorites())
 		a.th = newTestApp().th
 		if a.connSel != ctxKey("mine") {
@@ -196,9 +187,7 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("login-picker-selected-line", func(t *testing.T) {
-		// The SELECTED line words each kind of row: a favorite by name + URL
-		// (URL only when the name IS the URL), a context as "context <name>"
-		// without its nats-CLI marker, the --server row as its URL.
+		// The SELECTED line's wording for each kind of row.
 		a := NewWithPicker(config.Config{NATSURL: "nats://example:4222"}, []string{"beta"}, "beta",
 			append(prefs.DefaultFavorites(), prefs.Favorite{Label: "nats://10.0.0.7:4222", URL: "nats://10.0.0.7:4222"}))
 		a.th = newTestApp().th
@@ -225,8 +214,7 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("login-update-notice", func(t *testing.T) {
-		// A newer release found by the startup check lays out on the login
-		// screen and turns the plate's label into "… · <new> AVAILABLE".
+		// A newer release shows on the login screen and the version plate.
 		a := NewWithPicker(config.Config{}, nil, "", prefs.DefaultFavorites())
 		a.th = newTestApp().th
 		if got := versionLabel(""); got != "VER DEV" {
@@ -243,10 +231,8 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("login-picker-favorites", func(t *testing.T) {
-		// Adding a favorite bookmarks + selects + persists it (label
-		// defaulting to the scheme-less URL); a duplicate just selects the
-		// existing row; deleting the selected one moves the selection on.
-		// Starts from a single bookmark so the counts below are exact.
+		// Adding a favorite selects and saves it, a duplicate is only selected,
+		// and deleting the selected one moves the selection on.
 		a := NewWithPicker(config.Config{}, nil, "", []prefs.Favorite{prefs.JetrisEUWS})
 		a.th = newTestApp().th
 		var saved [][]prefs.Favorite
@@ -300,10 +286,8 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("login-picker-reset", func(t *testing.T) {
-		// Reset favorites: the defaults replace the list and are persisted;
-		// a selection the reset removed moves to the first default, one that
-		// survives it (a context) stays; the open add form is dropped; the
-		// confirmation modal renders over the login screen.
+		// Reset favorites restores and saves the defaults, drops the add form,
+		// and moves a selection that is gone to the first default.
 		a := NewWithPicker(config.Config{}, []string{"alpha"}, "alpha", []prefs.Favorite{{Label: "home", URL: "nats://10.0.0.7:4222"}})
 		a.th = newTestApp().th
 		var saved [][]prefs.Favorite
@@ -335,12 +319,9 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("login-picker-outdated", func(t *testing.T) {
-		// Favorites an earlier release shipped and has since retired (the
-		// Jetris servers by their old IPs) are tagged, never the automatic
-		// pick — not at startup, not as a refresh round's fastest — sorted
-		// under the reachable and failed rows, and removed together by the
-		// cleanup row; the player's own bookmark and the current official
-		// server stay.
+		// Retired official servers are tagged OUTDATED, never selected
+		// automatically, sorted under the failed rows, and removed together by
+		// the cleanup row.
 		oldEU := prefs.Favorite{Label: "Jetris EU central", URL: "ws://172.239.19.14:4223"}
 		oldAP := prefs.Favorite{Label: "Jetris AP south", URL: "nats://172.104.188.44:4222"}
 		home := prefs.Favorite{Label: "home", URL: "nats://10.0.0.7:4222"}
@@ -358,9 +339,7 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 			t.Fatalf("outdatedCount = %d, want 2", n)
 		}
 
-		// A refresh round in which both old IPs still answer, the AP one
-		// fastest of all: they sort under the reachable and the failed
-		// rows, and the fastest current server is selected instead.
+		// A round in which the old servers still answer, one fastest of all.
 		probes := map[string]probeResult{
 			urlKey(oldEU.URL):            {ok: true, rtt: 5 * time.Millisecond},
 			urlKey(prefs.JetrisEUWS.URL): {ok: true, rtt: 30 * time.Millisecond},
@@ -381,8 +360,7 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 		}
 		renderOnce(t, a) // the OUTDATED readouts and the cleanup row render
 
-		// The player had clicked an outdated row before cleaning up: the
-		// selection moves on with the rest.
+		// The player had selected an outdated row: the selection moves on.
 		a.connSel = urlKey(oldEU.URL)
 		a.removeOutdatedFavorites()
 		if !slices.Equal(a.favorites, []prefs.Favorite{prefs.JetrisEUWS, home}) {
@@ -402,11 +380,8 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("login-picker-undialable", func(t *testing.T) {
-		// Playing the browser build, which can only dial ws/wss: other URL
-		// rows are listed greyed out and never selected — not at startup
-		// (--server and the first favorite alike fall through to the first
-		// dialable one), not after a delete or a reset — and the add form
-		// refuses them.
+		// In the browser, which dials only ws:// and wss://, other rows are
+		// greyed out and never selected, and the add form refuses them.
 		orig := dialable
 		dialable = func(u string) bool { return strings.HasPrefix(u, "ws://") || strings.HasPrefix(u, "wss://") }
 		defer func() { dialable = orig }()
@@ -455,9 +430,8 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("login-picker-embedded", func(t *testing.T) {
-		// The LAN-mode tab resolves to the embedded mark with the detected IP
-		// and the default port, no URL or context, and its rows (IP + port
-		// entry, shareable-URL line) render.
+		// The LAN tab gives the embedded server on the detected IP and the
+		// default port.
 		a := NewWithPicker(config.Config{}, []string{"alpha"}, "alpha", prefs.DefaultFavorites())
 		a.th = newTestApp().th
 		a.connTab = connTabLAN
@@ -478,9 +452,8 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("login-picker-embedded-ip", func(t *testing.T) {
-		// The IP field overrides the auto-detected address; clearing it goes
-		// back to auto-detection ("" — resolved at connect time); a URL pasted
-		// into it errors instead of producing a bogus address.
+		// The IP field overrides the detected address, empty means detect it,
+		// and a pasted URL is refused.
 		a := NewWithPicker(config.Config{}, []string{"alpha"}, "alpha", prefs.DefaultFavorites())
 		a.th = newTestApp().th
 		a.connTab = connTabLAN
@@ -569,9 +542,8 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("lobby-game-row-abandoned", func(t *testing.T) {
-		// An abandoned game's row carries the red "· abandoned" tag and the
-		// Delete button; clicking Delete swaps the action buttons for the
-		// inline "Are you sure…" confirmation (confirmDeleteID set).
+		// An abandoned game offers Delete, which asks for confirmation in the
+		// row.
 		a := newTestApp()
 		g := lobby.GameListing{
 			GameID:      "abandoned-game-1234",
@@ -595,8 +567,7 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("lobby-game-row-with-agents", func(t *testing.T) {
-		// A competitive row with an agent policy shows the "agents k/N" info and
-		// tags agent players; the create row is the wizard-opening button.
+		// A row with an agent policy.
 		a := newTestApp()
 		g := lobby.GameListing{
 			GameID:      "agent-game-1234",
@@ -620,8 +591,7 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 			w(gtx)
 		}
 		render(func(gtx C) D { return a.gameRow(gtx, g, false) })
-		// A teams row states the policy per team, and the pause-when-alone
-		// rule beside it.
+		// A teams row states the policy per team.
 		teams := g
 		teams.GameID, teams.Mode, teams.TeamCount, teams.TeamSize, teams.PlayerCount = "agent-teams-1234", config.ModeTeams, 2, 2, 4
 		teams.AgentsPauseAlone = true
@@ -631,10 +601,7 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("create-wizard", func(t *testing.T) {
-		// Every wizard step lays out, including the branches: several
-		// playfields with their per-playfield seat label (step 1), step 3
-		// open with the agent policy shown (Allow agents checked), and step
-		// 3 invite-only (which relabels Next).
+		// Every wizard step, branches included.
 		render := func(w func(C) D) {
 			var ops op.Ops
 			gtx := layout.Context{
@@ -657,10 +624,7 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 		render(a.createWizardOverlay)
 		a.createJoinEnum.Value = "invite"
 		render(a.createWizardOverlay)
-		// Step 2 is the Modern preset's read-only list or the custom
-		// editors; both carry the garbage rules where several playfields
-		// raise garbage at each other and hide them on a single one, and
-		// the board's growth and the deal where a playfield has company.
+		// The rules step, preset and custom, in every shape of game.
 		a.createWizStep = wizStepRules
 		for _, rules := range []string{"modern", "custom"} {
 			a.rulesEnum.Value = rules
@@ -693,7 +657,6 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 			}
 			w(gtx)
 		}
-		// Competitive picker: plain include toggles + capacity line.
 		a := newTestApp()
 		a.invitePickerGameID = "g-comp"
 		a.invitePickerMode = config.ModeCompetitive
@@ -705,15 +668,13 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 		a.invitePicker["alice"].sel.Value = true
 		render(a.invitePickerOverlay)
 
-		// Teams picker: three-way team selectors + per-team capacity, with an
-		// over-subscription error shown.
+		// Teams, with an error shown.
 		a.invitePickerMode = config.ModeTeams
 		a.invitePickerPC, a.invitePickerTS = 4, 2
 		a.invitePicker["alice"].team.Value = "0"
 		a.invitePickerErr = "Team A is full (joined + invited)."
 		render(a.invitePickerOverlay)
 
-		// Incoming pop-up, one per mode.
 		for _, inv := range []lobby.Invitation{
 			{FromName: "carol", Mode: config.ModeCompetitive},
 			{FromName: "carol", Mode: config.ModeCooperative},
@@ -758,22 +719,22 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 		a.screen = screenGame
 		a.gameOver = true
 		a.won = true
-		// A won game carries a fireworks show; renderOnce's zero gtx.Now equals
-		// the zero start time, so the overlay's Stack path is exercised at t=0.
+		// A won game's fireworks: gtx.Now is zero too, so this is the show at
+		// t=0.
 		a.fireworks = newFireworksShow(time.Time{})
 		renderOnce(t, a)
 	})
 
 	t.Run("game-with-chat", func(t *testing.T) {
-		// The in-game chat panel shows this game's messages plus lobby lines;
-		// other games' messages are filtered out.
+		// The game's chat shows its own messages and the lobby's, not other
+		// games'.
 		a := newTestApp()
 		a.eng = engine.New(nil, "g1", "alice", "bob", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
 		a.gamePlayers = players
 		a.readyPlayers = players
 		a.screen = screenGame
 		a.chatLog = []lobby.ChatMessage{
-			{Name: "carol", Text: "hi from the lobby"},                     // GameID "" → shown as @lobby
+			{Name: "carol", Text: "hi from the lobby"},                     // GameID "": shown as @lobby
 			{Name: "bob", Text: "good luck", GameID: "g1"},                 // this game
 			{Name: "dave", Text: "you can't see me", GameID: "other-game"}, // filtered out
 			{Name: "eve", Text: "watching", GameID: "g1", Spectator: true}, // (spec) marker
@@ -782,10 +743,8 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 	})
 
 	t.Run("game-voice", func(t *testing.T) {
-		// The voice chat (voice.go): the mic button in each of its looks,
-		// the menu's VOICE section with the meter up, a player marked as
-		// heard in the legend and the ready list, and — the menu put away —
-		// the strip over the board.
+		// The voice chat: the mic button's looks, the menu's VOICE section, a
+		// player marked as heard, and the strip over the board.
 		a := newTestApp()
 		a.eng = engine.New(nil, "g1", "alice", "bob", config.ModeCompetitive, engine.ModePlayer, 0, 0, 0)
 		a.gamePlayers = players
@@ -797,7 +756,7 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 		t.Cleanup(a.stopVoice)
 		renderOnce(t, a) // muted
 		s := a.getVoice()
-		a.voiceGateDb = 0 // an open microphone: the first frame opens the gate
+		a.voiceGateDb = 0 // an open microphone
 		s.SetGateDb(0)
 		s.SetMuted(false)
 		dev.Feed(voice.SineFrames(440, -20, 1)[0])
@@ -815,7 +774,7 @@ func TestScreensLayoutWithoutPanic(t *testing.T) {
 
 	t.Run("game-voice-teams-spectator-unavailable", func(t *testing.T) {
 		// A seat in a teams game has the TEAM / ALL switch; a spectator has
-		// none and hears every room; a build with no audio says so.
+		// none. A build without audio says so.
 		a := newTestApp()
 		a.eng = engine.New(nil, "g1", "alice", "bob", config.ModeTeams, engine.ModePlayer, 0, 0, 0)
 		a.gamePlayers = players
@@ -853,11 +812,8 @@ func voicePacket(seq uint16, flags uint8) []byte {
 	return p.Marshal(nil)
 }
 
-// TestFireworksOverlay pins the victory-fireworks building blocks: the logo
-// sampling yields a real particle set from the embedded icon, the show loops
-// (active forever once started, drawing wraps modulo the cycle), and drawing
-// panics at no point of the show (rise, logo pop-in, hold, scatter, fade-out,
-// and a wrapped second cycle all covered by the sampled times).
+// The logo gives a real particle set, the show loops forever, and drawing never
+// panics.
 func TestFireworksOverlay(t *testing.T) {
 	pts := fwLogoPoints()
 	if len(pts) < 50 {
@@ -882,8 +838,7 @@ func TestFireworksOverlay(t *testing.T) {
 		t.Fatalf("synadia particles use %d colors, want >= 2 (emerald square + white S)", len(synColors))
 	}
 
-	// Every show must roll at least one Synadia rocket — the choreography
-	// loops until dropped, so a show without one would never display it.
+	// Every show has a Synadia rocket.
 	for i := 0; i < 25; i++ {
 		show := newFireworksShow(time.Unix(1_000_000, int64(i)))
 		n := 0
@@ -899,8 +854,7 @@ func TestFireworksOverlay(t *testing.T) {
 
 	start := time.Unix(1_000_000, 0)
 	fw := newFireworksShow(start)
-	// Force one rocket of each logo kind so both burst draw paths are
-	// exercised regardless of what the show's RNG rolled.
+	// One rocket of each logo kind, whatever the show rolled.
 	fw.rockets[0].synadia = false
 	fw.rockets[1].synadia = true
 	if !fw.active(start) {
@@ -936,8 +890,8 @@ func TestFireworksOverlay(t *testing.T) {
 	}
 }
 
-// TestChatLine pins the in-game chat formatting: lobby messages get the @lobby
-// prefix and their own color; spectators are marked.
+// Lobby messages get the @lobby prefix and their own color, and spectators are
+// marked.
 func TestChatLine(t *testing.T) {
 	if txt, col := chatLine(lobby.ChatMessage{Name: "carol", Text: "hey"}); txt != "@lobby carol: hey" || col != colLobby {
 		t.Fatalf("lobby line = %q (col %v)", txt, col)

@@ -1,13 +1,7 @@
 package nativeui
 
-// A single click on a browser row probes the server it names — the player
-// should not have to find a refresh control to size up a server they just
-// picked, and clicking the selected row again re-checks it. Probes run
-// several at once, one per server: a second row clicked while the first is
-// still probing is probed right away, and a row already probing is left to
-// finish. When the page opens, every favorite is probed in one round, sorted
-// by ping once the last result is in, the fastest selected; "Refresh all
-// servers" runs that round again, over every row, on demand.
+// Probing the servers of the browser's rows: by a click, and by a round over
+// the favorites or every row.
 
 import (
 	"testing"
@@ -62,9 +56,7 @@ func setProbe(a *App, key string, p probeResult) {
 	a.mu.Unlock()
 }
 
-// pickerApp is the picker-mode App (it owns the browser state) with three
-// favorites on unroutable ports, so the probes fail fast — all the tests
-// need.
+// pickerApp has three favorites on unroutable ports, whose probes fail fast.
 func pickerApp() (*App, [3]string) {
 	a := NewWithPicker(config.Config{}, nil, "", []prefs.Favorite{
 		{Label: "A", URL: "nats://127.0.0.1:1"},
@@ -78,8 +70,6 @@ func pickerApp() (*App, [3]string) {
 func TestRowClickProbes(t *testing.T) {
 	a, k := pickerApp()
 
-	// A click probes the row at once; a click on another row while the first
-	// is still out probes that one too — several at a time.
 	a.connSel = k[0]
 	a.probeRow(k[0])
 	a.connSel = k[1]
@@ -87,7 +77,7 @@ func TestRowClickProbes(t *testing.T) {
 	if p := probingKeys(a); !p[k[0]] || !p[k[1]] {
 		t.Fatalf("after clicking A then B: probing %v, want both", p)
 	}
-	// A row already probing is left to finish, not probed twice.
+	// A row already probing is left to finish.
 	a.mu.Lock()
 	a.connProbing[k[2]] = true
 	a.mu.Unlock()
@@ -104,9 +94,7 @@ func TestRowClickProbes(t *testing.T) {
 	}
 }
 
-// TestRefreshFavoritesProbesAllAtOnce: opening the page probes every
-// favorite in one go — every row reads as refreshing — and once the round
-// is in, the favorites are ordered and the round is spent.
+// Opening the page probes every favorite in one round.
 func TestRefreshFavoritesProbesAllAtOnce(t *testing.T) {
 	a, k := pickerApp()
 	a.refreshFavorites()
@@ -120,8 +108,7 @@ func TestRefreshFavoritesProbesAllAtOnce(t *testing.T) {
 	}
 	waitProbeIdle(t, a)
 	a.applyRefreshRound()
-	// Every probe failed: the list keeps its own order, and the selection
-	// (the first favorite, the default) stays.
+	// Every probe failed: the order and the default selection stay.
 	if got := a.favoriteIndices(); len(got) != 3 || got[0] != 0 || got[1] != 1 || got[2] != 2 {
 		t.Fatalf("order after an all-OFFLINE round = %v, want the list's own", got)
 	}
@@ -136,9 +123,8 @@ func TestRefreshFavoritesProbesAllAtOnce(t *testing.T) {
 	}
 }
 
-// TestRefreshRoundSortsByPing: with the round's results in, the favorites
-// list fastest first — the unreachable last — and the fastest becomes the
-// selection; unless the player already picked a row, which stands.
+// The favorites list fastest first, the unreachable last, and the fastest is
+// selected.
 func TestRefreshRoundSortsByPing(t *testing.T) {
 	a, k := pickerApp()
 	setProbe(a, k[0], probeResult{ok: true, msg: "✓", rtt: 30 * time.Millisecond, lobby: true})
@@ -155,13 +141,11 @@ func TestRefreshRoundSortsByPing(t *testing.T) {
 	if a.connSel != k[1] {
 		t.Fatalf("selection = %q, want the fastest, %q", a.connSel, k[1])
 	}
-	// The browser lists them in that order.
 	secs := a.connSections()
 	if secs[0].entries[0].label != "B" || secs[0].entries[1].label != "A" || secs[0].entries[2].label != "C" {
 		t.Fatalf("FAVORITES rows = %s %s %s, want B A C", secs[0].entries[0].label, secs[0].entries[1].label, secs[0].entries[2].label)
 	}
 
-	// A row the player picked during the round stands.
 	a.mu.Lock()
 	a.connRoundDone = true
 	a.mu.Unlock()
@@ -171,7 +155,6 @@ func TestRefreshRoundSortsByPing(t *testing.T) {
 		t.Fatalf("the player's pick %q was overridden with %q", k[2], a.connSel)
 	}
 
-	// A list change drops the order until the next round.
 	a.favSave = func([]prefs.Favorite) error { return nil }
 	a.persistFavorites()
 	if got := a.favoriteIndices(); got[0] != 0 || got[1] != 1 || got[2] != 2 {
@@ -179,10 +162,7 @@ func TestRefreshRoundSortsByPing(t *testing.T) {
 	}
 }
 
-// TestRefreshAllProbesEveryRow: the browser's "Refresh all servers" row runs
-// one round over every row this build can dial — the contexts too, not just
-// the favorites — and leaves the player's own pick where it is; the row reads
-// as refreshing until the last result is in.
+// "Refresh all servers" covers the contexts too, and leaves the player's pick.
 func TestRefreshAllProbesEveryRow(t *testing.T) {
 	a := NewWithPicker(config.Config{}, []string{"alpha"}, "", []prefs.Favorite{
 		{Label: "A", URL: "nats://127.0.0.1:1"},
@@ -191,7 +171,7 @@ func TestRefreshAllProbesEveryRow(t *testing.T) {
 	a.connTab = connTabBrowser
 	kA, kB, kCtx := urlKey("nats://127.0.0.1:1"), urlKey("nats://127.0.0.1:2"), ctxKey("alpha")
 
-	a.connSel, a.connPicked = kB, true // the player's own pick, mid-round and after
+	a.connSel, a.connPicked = kB, true // the player's own pick
 	a.refreshAll()
 	round := roundKeys(a)
 	if len(round) != 3 || !round[kA] || !round[kB] || !round[kCtx] {
@@ -213,7 +193,6 @@ func TestRefreshAllProbesEveryRow(t *testing.T) {
 	}
 }
 
-// TestHeadCount words the lobby's players and agents apart.
 func TestHeadCount(t *testing.T) {
 	for _, c := range []struct {
 		players, agents int

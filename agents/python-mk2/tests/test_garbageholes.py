@@ -2,26 +2,24 @@ from helpers import make_game
 
 from python_mk2.consts import MODE_COMPETITIVE
 from python_mk2.engine import Grid
+from python_mk2.scoring import ClearInfo
 from python_mk2.wire import WireCell, garbage_payload
 
 
 async def test_completed_rows_garbage_holes():
-    # The garbage-row rule on both boards the agent keeps (the planner's
-    # grid and the live settled map): a solid garbage row never completes, a
-    # garbage row whose holes the stack filled clears like any other, and a
-    # row a foreign falling piece crosses never does.
+    # On both boards the agent keeps: the planner's grid and the settled map.
     gr = Grid(4, 5)
     for c in range(5):
-        gr.set(3, c, 2)  # solid garbage: permanent
-        gr.set(2, c, 2)  # garbage whose hole (col 1) the stack filled
-        gr.set(1, c, 1)  # plain full row
-        gr.set(0, c, 1)  # full but crossed by a foreign falling piece
+        gr.set(3, c, 2)  # solid garbage
+        gr.set(2, c, 2)  # garbage whose hole (col 1) is filled
+        gr.set(1, c, 1)
+        gr.set(0, c, 1)  # crossed by a foreign falling piece
     gr.set(2, 1, 1)
     gr.set(0, 4, 3)
     assert gr.completed_rows() == [1, 2]
 
     g = make_game(w=5, mode=MODE_COMPETITIVE)
-    h = g.height()
+    h = g.h
     gp = garbage_payload(1)
     for c in range(5):
         g.locked[(h - 1, c)] = gp
@@ -33,8 +31,6 @@ async def test_completed_rows_garbage_holes():
 
 
 async def test_garbage_hole_columns():
-    # The raise's hole draw honours the game's count, stays in range, and
-    # never empties a whole row.
     g = make_game(w=10, holes=3)
     for i in range(100):
         holes = g.garbage_hole_columns()
@@ -47,8 +43,7 @@ async def test_garbage_hole_columns():
 
 
 async def test_random_holes_draw_per_row():
-    # A random-holes game draws each garbage row's columns independently; by
-    # default the rows of one raise share one draw.
+    # Every row draws its own columns, or by default the rows of one raise share a draw.
     def raise_rows(g, n):
         rows, holes = [], None
         for _ in range(n):
@@ -72,10 +67,7 @@ async def test_random_holes_draw_per_row():
 
 
 async def test_attack_rows():
-    # One row per line by default; the Modern table (0/1/2/4) in a
-    # guideline_garbage game.
-    plain, table = make_game(), make_game(guideline=True)
-    want = {0: 0, 1: 0, 2: 1, 3: 2, 4: 4}
-    for lines in range(5):
-        assert plain.attack_rows(lines) == lines
-        assert table.attack_rows(lines) == want[lines]
+    # One row a line, or the Modern table.
+    for lines, table in enumerate([0, 0, 1, 2, 4]):
+        c = ClearInfo(lines=lines)
+        assert (c.attack_rows(False), c.attack_rows(True)) == (lines, table)

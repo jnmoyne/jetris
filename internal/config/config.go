@@ -1,12 +1,16 @@
 package config
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 type Config struct {
@@ -14,40 +18,25 @@ type Config struct {
 	NATSURL      string
 	NATSUser     string
 	NATSPassword string
-	// PlayerName is a name given before the login screen is ever drawn
-	// (--name, or the browser page's ?player=, which the join page sets):
-	// the screen plays its own Play button with it and goes straight to the
-	// lobby. Empty means the usual "type your name" login.
+	// PlayerName (--name, or the page's ?player=) skips the login screen.
 	PlayerName string
-	// ServerLabel names NATSURL for the player (the browser page's ?name=):
-	// the server browser's row shows it instead of "--server", and the lobby
-	// header reads "<label> (<url>)" the way a favorite's does.
+	// ServerLabel (the page's ?name=) names NATSURL for the player.
 	ServerLabel string
-	// ReplayGameID is a game whose replay the app opens as soon as it lands
-	// in the lobby (--replay, or a share link's ?replay= — see
-	// webdist.ReplayLink): the link to one particular recording. Empty
-	// means the lobby as usual.
+	// ReplayGameID (--replay, or a share link's ?replay=) is a replay to
+	// open on reaching the lobby.
 	ReplayGameID string
-	// JoinGameID is an OPEN game the app takes a seat in as soon as it lands
-	// in the lobby (--join, or a game's share link's ?game= — see
-	// webdist.GameLink): the link into one particular game. Empty means the
-	// lobby as usual. Without a PlayerName the login screen is still shown,
-	// saying which game the link is for, and a blank name plays anonymously.
+	// JoinGameID (--join, or a share link's ?game=) is an open game to
+	// take a seat in on reaching the lobby.
 	JoinGameID       string
-	RunEmbedded      bool   // run an in-process JetStream-enabled nats-server and connect to it
-	EmbeddedHost     string // address the embedded server is advertised and dialed on ("" = auto-detected LAN IP); it always LISTENS on every interface, so this only overrides a wrong auto-detection
-	EmbeddedPort     int    // port for the embedded server (0 = DefaultEmbeddedPort)
-	EmbeddedWSPort   int    // port of its WebSocket listener, what the browser build dials (0 = DefaultEmbeddedWSPort)
-	EmbeddedHTTPPort int    // port the browser build is served on, for the phones to open (0 = DefaultEmbeddedHTTPPort)
-	EmbeddedName     string // what the LAN party's server is called: the lobby header's "<you> @ <name>", and the join link's label ("" = DefaultEmbeddedName)
+	RunEmbedded      bool   // run an in-process nats-server and connect to it
+	EmbeddedHost     string // address it is advertised and dialed on, "" for the detected LAN IP; it listens on every interface
+	EmbeddedPort     int    // 0 for DefaultEmbeddedPort
+	EmbeddedWSPort   int    // WebSocket, for the browser build; 0 for DefaultEmbeddedWSPort
+	EmbeddedHTTPPort int    // where the browser build is served; 0 for DefaultEmbeddedHTTPPort
+	EmbeddedName     string // "" for DefaultEmbeddedName
 }
 
-// Embedded-server settings for the login screen's "LAN party mode (embedded NATS
-// server)" option: the default ports the in-process server listens on — plain
-// NATS for the desktop builds and agents, WebSocket for the browser build —
-// and the one the browser build itself is served on, all on every interface
-// (the player can override each in the picker); and the local directory
-// holding the server's JetStream storage.
+// The embedded server's defaults, and the directory of its JetStream storage.
 const (
 	DefaultEmbeddedPort     = 4222
 	DefaultEmbeddedWSPort   = 4223
@@ -56,10 +45,8 @@ const (
 	EmbeddedStoreDir        = "jetstream-data"
 )
 
-// ValidatePlayerName checks that a player name is valid for use as a
-// NATS subject token (and thus as a player ID). It rejects empty names,
-// names longer than 32 characters, and names containing characters that
-// are not allowed in NATS subject tokens.
+// ValidatePlayerName checks that a name can be a NATS subject token: it is
+// also the player's ID.
 func ValidatePlayerName(name string) error {
 	if len(name) == 0 {
 		return fmt.Errorf("player name cannot be empty")
@@ -67,11 +54,8 @@ func ValidatePlayerName(name string) error {
 	if len(name) > 32 {
 		return fmt.Errorf("player name cannot be longer than 32 characters")
 	}
-	for _, c := range name {
-		switch {
-		case c == '.' || c == ' ' || c == '*' || c == '>' || c == '\t' || c == '\n' || c == '\r' || c == 0:
-			return fmt.Errorf("player name cannot contain %q", c)
-		}
+	if i := strings.IndexAny(name, ". *>\t\n\r\x00"); i >= 0 {
+		return fmt.Errorf("player name cannot contain %q", name[i])
 	}
 	return nil
 }
@@ -97,19 +81,14 @@ func (m GameMode) String() string {
 	}
 }
 
-// The number of teams a teams-mode game is played between. A game records
-// its own count in GameMeta.TeamCount; two — Team A vs Team B — is the
-// default and what every meta written before the field reads as. Team
-// indices run 0..count-1 and are named by their letter (TeamLetter).
 const (
 	DefaultTeamCount = 2
 	MinTeamCount     = 2
 	MaxTeamCount     = 6
 )
 
-// NormalizeTeamCount reads a recorded team count: absent (the zero value, and
-// every meta or listing written before the field) is the historical two, and
-// anything out of range is clamped into MinTeamCount..MaxTeamCount.
+// NormalizeTeamCount reads a recorded team count: absent (0) is
+// DefaultTeamCount, anything else is clamped.
 func NormalizeTeamCount(n int) int {
 	if n <= 0 {
 		return DefaultTeamCount
@@ -117,23 +96,7 @@ func NormalizeTeamCount(n int) int {
 	return min(max(n, MinTeamCount), MaxTeamCount)
 }
 
-// MinPlayerCount is the fewest players a game of mode can be created for:
-// the floor of the create wizard's seat count (players per team in teams
-// mode) and of an agent's --players. A cooperative game can be played
-// alone — one player on the standard 10-column board, playing for the high
-// score (the record it competes for is the best solo co-op score, since
-// co-op records are ranked per seat count) — and a team can be a team of
-// one; a competitive game needs an opponent, since the last player standing
-// wins.
-func MinPlayerCount(mode GameMode) int {
-	if mode == ModeCompetitive {
-		return 2
-	}
-	return 1
-}
-
-// TeamLetter names a team index the way every screen shows it: A, B, C, …
-// (the index itself once past the letters, which MaxTeamCount never allows).
+// TeamLetter is A, B, C… for a team index.
 func TeamLetter(team int) string {
 	if team < 0 || team >= 26 {
 		return strconv.Itoa(team)
@@ -141,28 +104,22 @@ func TeamLetter(team int) string {
 	return string(rune('A' + team))
 }
 
-// MaxTeamNameLen caps a team's name (GameMeta.TeamNames), in runes.
+// MaxTeamNameLen is in runes.
 const MaxTeamNameLen = 16
 
-// pieceColorNames are the seven piece types' colours in piece order — I, O,
-// T, S, Z, J, L — the names a game's teams are called by unless the creator
-// renames them (DefaultTeamNames).
+// pieceColorNames are the piece colors, in piece order: I, O, T, S, Z, J, L.
 var pieceColorNames = [...]string{"Green", "Blue", "Amber", "Violet", "Teal", "Coral", "Navy"}
 
-// DefaultTeamNames names n teams after the piece colours, in piece order:
-// team 0 is Green (the I), team 1 Blue (the O), and so on — the same on
-// every peer, so a game created without names reads the same everywhere.
+// DefaultTeamNames names n teams after the piece colors.
 func DefaultTeamNames(n int) []string {
-	names := make([]string, 0, n)
-	for t := 0; t < n; t++ {
-		names = append(names, pieceColorNames[t%len(pieceColorNames)])
+	names := make([]string, n)
+	for t := range names {
+		names[t] = pieceColorNames[t%len(pieceColorNames)]
 	}
 	return names
 }
 
-// TeamName is how a team is called: its recorded name when the game has one
-// (names[t], set), else its letter (TeamLetter) — what every game before the
-// names, and every screen that aggregates across games, calls it.
+// TeamName is the team's recorded name, or its letter if the game has none.
 func TeamName(names []string, t int) string {
 	if t >= 0 && t < len(names) {
 		if name := strings.TrimSpace(names[t]); name != "" {
@@ -172,16 +129,15 @@ func TeamName(names []string, t int) string {
 	return TeamLetter(t)
 }
 
-// NormalizeTeamNames reads the creator's team names for a game of n teams:
-// exactly n of them, each trimmed and cut to MaxTeamNameLen runes, a blank
-// one replaced by the team's default piece colour.
+// NormalizeTeamNames returns exactly n names: the given ones, trimmed and cut
+// to MaxTeamNameLen, with the defaults for the blank ones.
 func NormalizeTeamNames(names []string, n int) []string {
 	if n <= 0 {
 		return nil
 	}
 	out := DefaultTeamNames(n)
-	for t := 0; t < n && t < len(names); t++ {
-		name := strings.TrimSpace(names[t])
+	for t, name := range names[:min(n, len(names))] {
+		name = strings.TrimSpace(name)
 		if r := []rune(name); len(r) > MaxTeamNameLen {
 			name = strings.TrimSpace(string(r[:MaxTeamNameLen]))
 		}
@@ -192,23 +148,14 @@ func NormalizeTeamNames(names []string, n int) []string {
 	return out
 }
 
-// MaxGameNameLen caps a game's name, in characters. A name is the game's ID
-// (Lobby.CreateGame), so it lands in the game's NATS stream name, in every
-// subject the game writes and in the lobby KV key its listing lives under —
-// short enough to read whole on a lobby row and in a stream listing.
+// MaxGameNameLen is in characters. The name ends up in a stream name, in
+// every subject of the game and in a KV key.
 const MaxGameNameLen = 24
 
-// GameName is the name a game takes from what its creator typed — and, a
-// named game's ID being its name, the game's ID itself (Lobby.CreateGame; a
-// game created without a name keeps a generated one). A game ID is a NATS
-// stream name, a subject token and a KV key all at once, so a name is cut to
-// what all three accept: letters, digits and the underscore. Everything else
-// — spaces, punctuation, anything outside ASCII — reads as a separator and
-// becomes a single dash, the ends are trimmed, and the whole is cut to
-// MaxGameNameLen characters: "Friday night!" names a game Friday-night. A
-// name with nothing usable in it comes back empty and the game keeps its
-// generated ID: the stream carries the name where it can, not at the price
-// of a game that cannot be created.
+// GameName turns what a creator typed into the game's name, which is also its
+// ID, or "" if nothing in it is usable. An ID is a stream name, a subject
+// token and a KV key, so any run of characters other than ASCII letters,
+// digits and underscores becomes one dash: "Friday night!" is Friday-night.
 func GameName(s string) string {
 	name := make([]byte, 0, MaxGameNameLen)
 	sep := false
@@ -216,13 +163,11 @@ func GameName(s string) string {
 		usable := r == '_' ||
 			(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
 		if !usable {
-			sep = true // a dash the creator typed included: a run is one dash
+			sep = true // a typed dash included
 			continue
 		}
-		// A separator only counts between two usable characters, so a name
-		// never starts or ends with a dash — and one that no longer has room
-		// for both the dash and what follows it stops here rather than
-		// trailing off in a dash.
+		// No dash at either end: not before the first character, nor
+		// when the cap leaves no room for one after it.
 		if sep && len(name) > 0 {
 			if len(name)+2 > MaxGameNameLen {
 				break
@@ -238,65 +183,34 @@ func GameName(s string) string {
 	return string(name)
 }
 
-// GameNameReserved reports whether a name is one the lobby keeps for itself:
-// "lobby" is the game ID the chat stream and the voice rooms give the lobby's
-// own channels (LobbyChatGameID), so a game named it would share them.
+// GameNameReserved reports a name that would share the lobby's own chat and
+// voice channels.
 func GameNameReserved(name string) bool {
 	return strings.EqualFold(name, LobbyChatGameID)
 }
 
-// IsGameName reports whether a game ID is a name its creator gave the game
-// rather than the ID a game created without one is dealt. Everything that
-// puts a game in front of a player asks: a name is shown whole, a generated
-// ID abbreviated to its first group.
+// IsGameName reports whether a game ID is a name given by the creator, not a
+// generated ID.
 func IsGameName(gameID string) bool {
 	return gameID != "" && !isGeneratedGameID(gameID)
 }
 
-// isGeneratedGameID reports the shape of an unnamed game's ID: the UUID
-// Lobby.CreateGame deals it — 8-4-4-4-12 hex digits.
+// isGeneratedGameID reports the UUID form that Lobby.CreateGame deals.
 func isGeneratedGameID(id string) bool {
-	if len(id) != 36 {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			if c != '-' {
-				return false
-			}
-			continue
-		}
-		hex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-		if !hex {
-			return false
-		}
-	}
-	return true
+	return len(id) == 36 && uuid.Validate(id) == nil
 }
 
-// Bag is a game's piece randomizer: how its sequence groups the seven piece
-// types. The standard 7-bag — the Guideline's — deals the seven types
-// once each, shuffled, seven pieces at a time; the double bag deals them
-// twice each, fourteen at a time, so a stretch stays fair over a longer run
-// but two of a kind can come back to back and a drought can last twice as
-// long; and no bag at all draws every piece on its own, any type as likely as
-// any other whatever came before — the old-school randomizer where three S's
-// in a row and a forty-piece I drought are both fair game. One rule for every
-// seat, chosen with the play rules (GameRules.Bag), stored on the meta
-// (GameMeta.Bag) and read by every engine at Start — humans, spectators and
-// agents draw the same sequence only if they draw it the same way.
+// Bag is the randomizer every seat's piece sequence is drawn with. The values
+// are recorded: they must not change.
 type Bag string
 
 const (
-	BagSingle Bag = ""       // the standard 7-bag: the default, and every meta written before the field
-	BagDouble Bag = "double" // the double bag: every fourteen pieces are two of each type, shuffled together
-	BagNone   Bag = "none"   // no bag: every piece is an independent uniform draw
+	BagSingle Bag = ""       // each type once per 7 pieces; the default
+	BagDouble Bag = "double" // each type twice per 14 pieces
+	BagNone   Bag = "none"   // every piece an independent draw
 )
 
-// Normalized reads a recorded bag: the two named kinds as themselves, and
-// anything else — absent, the zero value, every meta written before the
-// field — as the standard 7-bag.
+// Normalized reads a recorded bag; anything unknown is the 7-bag.
 func (b Bag) Normalized() Bag {
 	switch b {
 	case BagDouble, BagNone:
@@ -306,8 +220,7 @@ func (b Bag) Normalized() Bag {
 	}
 }
 
-// Label names the bag the way the lobby row tags it and the wizard lists it:
-// "7-bag", "double bag" or "no bag".
+// Label is the bag's name on screen.
 func (b Bag) Label() string {
 	switch b.Normalized() {
 	case BagDouble:
@@ -319,24 +232,16 @@ func (b Bag) Label() string {
 	}
 }
 
-// Scoring is how the players sharing ONE playfield are scored: together — the
-// crew's single score, the cooperative game as it always was — or each on
-// their own, the shared-board competitive game where everyone plays the same
-// board but only their own locks count, and the top score at the end wins.
-// Only a cooperative-mode board (a single playfield) has the choice; a
-// multi-playfield game scores per playfield (teams) or per board
-// (competitive) by construction. Stored on the meta (GameMeta.Scoring) and
-// mirrored on the listing; absent — the zero value, and every meta written
-// before the field — is the shared score.
+// Scoring is how the seats of a cooperative board are scored. The other modes
+// always score per board.
 type Scoring string
 
 const (
-	ScoringShared     Scoring = ""           // one score for the whole playfield: the default, and every meta written before the field
-	ScoringIndividual Scoring = "individual" // every seat scored on its own locks; the top score wins
+	ScoringShared     Scoring = ""           // one score for the crew; the default
+	ScoringIndividual Scoring = "individual" // each seat on its own locks; the top score wins
 )
 
-// Normalized reads a recorded scoring: individual as itself, anything else —
-// absent, the zero value, every meta written before the field — as shared.
+// Normalized reads a recorded scoring; anything unknown is shared.
 func (s Scoring) Normalized() Scoring {
 	if s == ScoringIndividual {
 		return ScoringIndividual
@@ -344,37 +249,28 @@ func (s Scoring) Normalized() Scoring {
 	return ScoringShared
 }
 
-// Survival is the rising floor of a SINGLE playfield's game — the third game
-// length beside "until top out" and a line goal: garbage rows rise from the
-// bottom of the board on a clock of their own, whatever the players do, the
-// clock quickening with the level, and the game ends at the first top-out
-// — the time survived is the result. The value is the difficulty tier: how
-// fast the floor rises, and by how many rows at a time (game.SurvivalPaceOf).
-// Only a cooperative-mode board — a single playfield, a crew of one included
-// — plays it; several playfields raise garbage at each other instead. Stored
-// on the meta (GameMeta.Survival) and mirrored on the listing and the archive
-// record; absent — the zero value, and every meta written before the field —
-// is no rising floor at all.
+// Survival is the difficulty of a cooperative game's rising floor: garbage
+// rows come up from the bottom on a clock that quickens with the level
+// (game.SurvivalPaceOf), the first top-out ends the game, and the time
+// survived is the result.
 type Survival string
 
 const (
-	SurvivalNone      Survival = ""           // the floor stays put: the default, and every meta written before the field
-	SurvivalTooEasy   Survival = "too_easy"   // one row at a time, every 20 s at level 1 and every 8 s by level 15
-	SurvivalSuperEasy Survival = "super_easy" // one row at a time, every 10 s at level 1 and every 4 s by level 15
-	SurvivalVeryEasy  Survival = "very_easy"  // one row at a time, every 5 s at level 1 and every 2 s by level 15
-	SurvivalEasy      Survival = "easy"       // one row at a time, every 2.5 s at level 1 and every second by level 15
-	SurvivalNormal    Survival = "normal"     // one to four rows at a time, every 3 s at level 1 and every 1.5 s by level 15
-	SurvivalHard      Survival = "hard"       // four rows at a time, every 5 s at level 1 and every second by level 15
+	SurvivalNone      Survival = "" // no rising floor; the default
+	SurvivalTooEasy   Survival = "too_easy"
+	SurvivalSuperEasy Survival = "super_easy"
+	SurvivalVeryEasy  Survival = "very_easy"
+	SurvivalEasy      Survival = "easy"
+	SurvivalNormal    Survival = "normal"
+	SurvivalHard      Survival = "hard"
 )
 
-// SurvivalTiers lists the tiers a creator can choose, easiest first.
+// SurvivalTiers lists the tiers, easiest first.
 func SurvivalTiers() []Survival {
 	return []Survival{SurvivalTooEasy, SurvivalSuperEasy, SurvivalVeryEasy, SurvivalEasy, SurvivalNormal, SurvivalHard}
 }
 
-// Normalized reads a recorded tier: every tier as itself, anything else —
-// absent, the zero value, every meta written before the field — as no
-// rising floor.
+// Normalized reads a recorded tier; anything unknown is no rising floor.
 func (s Survival) Normalized() Survival {
 	switch s {
 	case SurvivalTooEasy, SurvivalSuperEasy, SurvivalVeryEasy, SurvivalEasy, SurvivalNormal, SurvivalHard:
@@ -384,9 +280,7 @@ func (s Survival) Normalized() Survival {
 	}
 }
 
-// String names the tier the way the wizard, the HUD and the history show it:
-// "Too easy", "Super easy", "Very easy", "Easy", "Normal" or "Hard" —
-// nothing for no rising floor.
+// String is the tier's name on screen, "" for none.
 func (s Survival) String() string {
 	switch s.Normalized() {
 	case SurvivalTooEasy:
@@ -406,8 +300,7 @@ func (s Survival) String() string {
 	}
 }
 
-// Label names the game length the way the lobby row tags it: "survival
-// (normal)", "survival (very easy)" — nothing for no rising floor.
+// Label is the tier's tag on a lobby row, "" for none.
 func (s Survival) Label() string {
 	if s.Normalized() == SurvivalNone {
 		return ""
@@ -430,23 +323,23 @@ type GameMeta struct {
 	GameID             string     `json:"game_id"`
 	Mode               GameMode   `json:"mode"`
 	PlayerCount        int        `json:"player_count"`
-	TeamCount          int        `json:"team_count,omitempty"`           // teams mode: how many teams play each other (MinTeamCount..MaxTeamCount). Absent — the zero value, and every meta written before the field — reads as DefaultTeamCount, the historical Team A vs Team B (see Teams)
-	TeamSize           int        `json:"team_size,omitempty"`            // teams mode: players per team (PlayerCount = TeamCount*TeamSize)
-	TeamNames          []string   `json:"team_names,omitempty"`           // teams mode: what each team is called, by index (MaxTeamNameLen runes at most) — the piece colours (DefaultTeamNames) unless the creator renamed them; absent — every meta written before the field — reads as the letters A, B, C… (TeamName)
-	ExtraColumns       int        `json:"extra_columns,omitempty"`        // shared boards (cooperative, teams): columns every seat beyond the first adds to the board's standard 10 (MinExtraColumns..MaxExtraColumns), and the spacing between neighbouring spawn points. Absent — every meta written before the field — reads as MaxExtraColumns: the historical full section per player (see ExtraColumnsPerPlayer). Meaningless in competitive, where each player has a board of their own
-	NextCount          int        `json:"next_count"`                     // how many upcoming pieces are shown (0..MaxNextCount); bounds lookahead for humans and agents alike
-	NoGhost            bool       `json:"no_ghost,omitempty"`             // hard-drop ghost preview disabled for this game; inverted so the zero value — and metas written before the field — keep the ghost SHOWN (the default). Meta, not listing: like NextCount it is one rule for every player
-	Hold               bool       `json:"hold,omitempty"`                 // the Guideline hold queue is on: a player may swap the falling piece for a held one, once per piece, the piece coming out re-entering at the spawn point (see GameRules.Hold). Unset — the default, and every meta written before the field — no hold. One rule for every seat, like NextCount; agents may use it or ignore it
-	GarbageHoles       int        `json:"garbage_holes,omitempty"`        // holes punched in every garbage row a raise lands (0..MaxGarbageHoles; competitive/teams). 0 — the zero value, and every meta written before the field — raises solid rows that never clear; with holes, a garbage row clears like any other line once its holes are filled
-	RandomGarbageHoles bool       `json:"random_garbage_holes,omitempty"` // every garbage row draws its own hole columns ("messy" garbage); unset — the default, and every meta written before the field — every row of one raise shares a single draw, so its holes line up into a well ("clean" garbage). Moot at GarbageHoles 0
-	GuidelineGarbage   bool       `json:"guideline_garbage,omitempty"`    // attack strength follows the Guideline table — a single sends no garbage, a double 1 row, a triple 2, a quad 4 (game.AttackRows); unset — the default, and every meta written before the field — every cleared line sends one row
-	SplitPieces        bool       `json:"split_pieces,omitempty"`         // teams mode: the seven piece types are dealt out between the teammates (rng.PieceSets), every seat drawing only from its own ration and the whole bag present across the team. Unset — the default, and every meta written before the field — every seat runs the full 7-bag. Structural like TeamSize, not a play rule: the deal follows Seed, so both teams' slot N hold the same ration (see SplitsPieces)
-	Bag                Bag        `json:"bag,omitempty"`                  // the piece randomizer every seat's sequence is drawn with (Bag): "double" for the double bag, "none" for no bag at all; unset — the default, and every meta written before the field — the standard 7-bag. One rule for every seat, like NextCount; in a split-pieces game it shapes each seat's ration the same way (a double bag of the ration, or independent draws from it)
-	ShowHeadroom       bool       `json:"show_headroom,omitempty"`        // the hidden headroom rows above the playfield (HeadroomRows, where a piece spawns) are drawn — behind smoked glass, so they read as the out-of-bounds they are — on every board of the game; unset — the default, and every meta written before the field — the boards start at the visible playfield, the Guideline way. Presentation only: nothing about play changes, and agents may ignore it. One setting for every seat and spectator, like NoGhost
-	ExtraRows          int        `json:"extra_rows,omitempty"`           // shared boards (cooperative, teams): rows every seat beyond the first adds to the board's standard VisibleRows (MinExtraRows..MaxExtraRows) — the board grows downwards, the headroom and the spawn rows stay where they are (see SharedBoardHeight). Absent — the zero value, and every meta written before the field — adds nothing: the standard 20-row playfield whatever the seat count. Meaningless in competitive, like ExtraColumns
-	LineGoal           int        `json:"line_goal,omitempty"`            // the game's length in lines: the game ends the moment a playfield has cleared this many lines in total — on a single playfield the game is over (the crew is done, or in individual scoring the top score wins); across several the first playfield there wins. Absent — the zero value, and every meta written before the field — the game runs until someone tops out (NormalizeLineGoal)
-	Scoring            Scoring    `json:"scoring,omitempty"`              // how the seats of a single shared playfield are scored (Scoring): "individual" for every seat on its own; absent — the default, and every meta written before the field — the crew's one shared score. Only meaningful on a cooperative-mode board with more than one seat (IndividualScoring)
-	Survival           Survival   `json:"survival,omitempty"`             // the rising floor of a single shared playfield (Survival): "too_easy", "super_easy", "very_easy", "easy", "normal" or "hard" — garbage rows rise from the bottom on a clock that quickens with the level, the game ends at the first top-out, and the time survived is the result; absent — the default, and every meta written before the field — the floor stays put. Only meaningful on a cooperative-mode board (SurvivalTier); such a game has no line goal, and its garbage holes are at least one (GameRules.Normalized)
+	TeamCount          int        `json:"team_count,omitempty"`           // teams; absent = DefaultTeamCount (Teams)
+	TeamSize           int        `json:"team_size,omitempty"`            // teams: seats per team
+	TeamNames          []string   `json:"team_names,omitempty"`           // teams; absent = letters (TeamName)
+	ExtraColumns       int        `json:"extra_columns,omitempty"`        // shared boards: columns per seat beyond the first; absent = MaxExtraColumns
+	NextCount          int        `json:"next_count"`                     // upcoming pieces shown, 0..MaxNextCount; binds agents too
+	NoGhost            bool       `json:"no_ghost,omitempty"`             // hides the hard-drop ghost
+	Hold               bool       `json:"hold,omitempty"`                 // allows holding a piece, once per piece
+	GarbageHoles       int        `json:"garbage_holes,omitempty"`        // holes per garbage row, 0..MaxGarbageHoles; 0 = solid rows, which never clear
+	RandomGarbageHoles bool       `json:"random_garbage_holes,omitempty"` // each garbage row draws its own holes, instead of sharing them across an attack
+	GuidelineGarbage   bool       `json:"guideline_garbage,omitempty"`    // attacks by the Guideline's table, instead of one row per line
+	SplitPieces        bool       `json:"split_pieces,omitempty"`         // deals the seven piece types out between teammates (rng.PieceSets); read it through SplitsPieces
+	Bag                Bag        `json:"bag,omitempty"`
+	ShowHeadroom       bool       `json:"show_headroom,omitempty"` // draws the headroom rows above the board; display only
+	ExtraRows          int        `json:"extra_rows,omitempty"`    // shared boards: rows per seat beyond the first, at the bottom
+	LineGoal           int        `json:"line_goal,omitempty"`     // the first board to clear this many lines ends the game; 0 = until a top-out
+	Scoring            Scoring    `json:"scoring,omitempty"`       // read it through IndividualScoring
+	Survival           Survival   `json:"survival,omitempty"`      // read it through SurvivalTier
 	Seed               uint64     `json:"seed"`
 	Status             GameStatus `json:"status"`
 	CreatorID          string     `json:"creator_id"`
@@ -457,33 +350,20 @@ type GameMeta struct {
 	PieceIdx           uint64     `json:"piece_idx"`
 }
 
-// GameRules are the per-game PLAY rules a creator picks in the create wizard,
-// bundled for the create paths (lobby.CreateGame and the UI's createGame /
-// openInvitePicker): every field lands in GameMeta — the rule book every
-// engine reads at Start — and is mirrored on the lobby listing for the row's
-// tags. The zero value is the pre-attribute Jetris game (no preview, no hold,
-// the 7-bag, solid garbage, one row per line, the headroom out of sight)
-// except for Ghost, which the wizard defaults on — the meta stores it
-// inverted (NoGhost) for the same reason.
+// GameRules are the play rules a creator picks. Each is a GameMeta field of
+// the same name, except Ghost, which the meta stores inverted.
 type GameRules struct {
-	NextCount          int  // upcoming pieces the game reveals (0..MaxNextCount)
-	Ghost              bool // the hard-drop ghost preview (GameMeta.NoGhost, inverted)
-	Hold               bool // the Guideline hold queue (GameMeta.Hold): swap the falling piece for a held one, once per piece
-	Bag                Bag  // the piece randomizer (GameMeta.Bag): the standard 7-bag, the double bag, or no bag at all
-	ShowHeadroom       bool // the hidden headroom rows drawn above the playfield, behind smoked glass (GameMeta.ShowHeadroom; off: the boards start at the visible playfield)
-	GarbageHoles       int  // holes per garbage row in the modes that raise garbage (0..MaxGarbageHoles; 0 = solid rows that never clear)
-	RandomGarbageHoles bool // every garbage row draws its own hole columns (off: the rows of one attack share a draw)
-	GuidelineGarbage   bool // attack strength by the Guideline table — 0/1/2/4 rows for 1/2/3/4 lines (off: one row per line)
+	NextCount          int
+	Ghost              bool
+	Hold               bool
+	Bag                Bag
+	ShowHeadroom       bool
+	GarbageHoles       int
+	RandomGarbageHoles bool
+	GuidelineGarbage   bool
 }
 
-// ModernRules is the create wizard's "Modern" preset: every rule at the
-// setting closest to modern play this game can offer — the longest
-// next queue the game reveals (MaxNextCount), the ghost piece, the hold queue,
-// the standard 7-bag (BagSingle, the zero value), the headroom rows hidden
-// (ShowHeadroom off: the Guideline playfield shows twenty rows and no more),
-// and modern garbage: one hole per row, the rows of one attack
-// sharing it (clean garbage that digs out as a well), attacks by the
-// modern attack table (the Guideline's).
+// ModernRules is the create wizard's "Modern" preset.
 func ModernRules() GameRules {
 	return GameRules{
 		NextCount:        MaxNextCount,
@@ -494,14 +374,9 @@ func ModernRules() GameRules {
 	}
 }
 
-// Normalized returns the rules clamped to their legal ranges as a game of
-// mode stores them: NextCount and GarbageHoles within their caps, the bag one
-// of the kinds there are, random holes only meaningful with holes — and,
-// since a cooperative game raises no garbage unless its floor rises
-// (Survival), a cooperative game's garbage rules zeroed so no listing tag
-// misleads, while a survival game keeps its holes — at least
-// MinSurvivalHoles, since a solid row could never clear and the floor would
-// only ever rise — and never an attack table (nothing attacks anybody).
+// Normalized clamps the rules to what a game of mode can honor. A cooperative
+// game has garbage only from a rising floor, whose rows need a hole to be
+// clearable, and never attacks.
 func (r GameRules) Normalized(mode GameMode, survival Survival) GameRules {
 	r.NextCount = min(max(r.NextCount, 0), MaxNextCount)
 	r.Bag = r.Bag.Normalized()
@@ -518,14 +393,13 @@ func (r GameRules) Normalized(mode GameMode, survival Survival) GameRules {
 	return r
 }
 
-// IsModern reports whether the rules are exactly the Modern preset as a
-// game of mode — with the rising floor's tier, which decides whether a
-// cooperative game has garbage rules to match at all — stores it.
+// IsModern reports whether the rules amount to the Modern preset in such a
+// game.
 func (r GameRules) IsModern(mode GameMode, survival Survival) bool {
 	return r.Normalized(mode, survival) == ModernRules().Normalized(mode, survival)
 }
 
-// Rules is the play-rule bundle of a game's meta record.
+// Rules returns the meta's play rules.
 func (m GameMeta) Rules() GameRules {
 	return GameRules{
 		NextCount:          m.NextCount,
@@ -539,9 +413,7 @@ func (m GameMeta) Rules() GameRules {
 	}
 }
 
-// Teams is the number of teams this game is played between, normalized:
-// a teams game's recorded TeamCount (two when the meta predates the field),
-// and 0 in every other mode, which has no teams at all.
+// Teams is the number of teams, 0 outside teams mode.
 func (m GameMeta) Teams() int {
 	if m.Mode != ModeTeams {
 		return 0
@@ -549,31 +421,18 @@ func (m GameMeta) Teams() int {
 	return NormalizeTeamCount(m.TeamCount)
 }
 
-// SplitsPieces reports whether this game deals its piece types out between
-// the seats sharing a playfield: the SplitPieces setting, which only a
-// playfield of at least two seats can honour (a seat alone would be dealt the
-// whole bag anyway). The one place the rule is decided — engines, the lobby
-// row and the HUD all ask here.
+// SplitsPieces reports whether the piece types are dealt out between the
+// seats of a board, which takes at least two seats.
 func (m GameMeta) SplitsPieces() bool {
 	return m.SplitPieces && m.SeatsPerPlayfield() > 1
 }
 
-// Playfields is how many boards the game is played on: the one shared board
-// of a cooperative game, one per team in teams mode, one per player in
-// competitive.
-func (m GameMeta) Playfields() int {
-	return playfields(m.Mode, m.PlayerCount, m.TeamCount)
-}
-
-// SeatsPerPlayfield is how many seats share one board: every seat in
-// cooperative, a team's in teams mode, a single one in competitive.
+// SeatsPerPlayfield is how many seats share one board.
 func (m GameMeta) SeatsPerPlayfield() int {
 	return seatsPerPlayfield(m.Mode, m.PlayerCount, m.TeamSize)
 }
 
-// BoardWidth is the width of the board(s) this game plays on: the shared
-// board's (widened per seat by ExtraColumns) or the standard 10 columns of a
-// competitive player's own board.
+// BoardWidth is the width of the game's boards.
 func (m GameMeta) BoardWidth() int {
 	if m.Mode == ModeCompetitive {
 		return StandardWidth
@@ -581,9 +440,7 @@ func (m GameMeta) BoardWidth() int {
 	return SharedBoardWidth(m.SeatsPerPlayfield(), m.ExtraColumns)
 }
 
-// BoardHeight is the height (headroom + visible rows) of the board(s) this
-// game plays on: the shared board's, grown per seat by ExtraRows, or the
-// standard height of a competitive player's own board.
+// BoardHeight is the height of the game's boards, headroom included.
 func (m GameMeta) BoardHeight() int {
 	if m.Mode == ModeCompetitive {
 		return StandardHeight
@@ -591,20 +448,14 @@ func (m GameMeta) BoardHeight() int {
 	return SharedBoardHeight(m.SeatsPerPlayfield(), m.ExtraRows)
 }
 
-// IndividualScoring reports whether the seats of this game's single shared
-// playfield are scored on their own (Scoring): the setting, which only a
-// cooperative-mode board with more than one seat can honour — a seat alone
-// has nobody to rank against, and every other mode scores per playfield or
-// per board already.
+// IndividualScoring reports whether the seats of a cooperative board are
+// scored on their own, which takes at least two seats.
 func (m GameMeta) IndividualScoring() bool {
 	return m.Scoring.Normalized() == ScoringIndividual && m.Mode == ModeCooperative && m.PlayerCount > 1
 }
 
-// SurvivalTier is this game's rising floor (Survival): the recorded tier,
-// which only a cooperative-mode board — a single playfield — can honour;
-// every other mode, and every meta without the field, plays no rising floor.
-// The one place the rule is decided — engines, the lobby row, the HUD, the
-// archiver and the agents all ask here.
+// SurvivalTier is the game's rising floor; only a cooperative game can have
+// one.
 func (m GameMeta) SurvivalTier() Survival {
 	if m.Mode != ModeCooperative {
 		return SurvivalNone
@@ -612,50 +463,8 @@ func (m GameMeta) SurvivalTier() Survival {
 	return m.Survival.Normalized()
 }
 
-// TeamName is what team t of this game is called (see TeamName).
+// TeamName is what team t is called.
 func (m GameMeta) TeamName(t int) string { return TeamName(m.TeamNames, t) }
-
-// Name is what the game is called: its ID when the creator named it (a named
-// game's ID IS its name — GameName), and nothing when the game was created
-// without a name and carries a generated ID.
-func (m GameMeta) Name() string {
-	if IsGameName(m.GameID) {
-		return m.GameID
-	}
-	return ""
-}
-
-// Spec is the creation spec this meta was (or could have been) created from:
-// the structural settings and the play rules, without the lobby-only agent
-// policy and invitation setting (which the listing carries).
-func (m GameMeta) Spec() GameSpec {
-	return GameSpec{
-		Name:         m.Name(),
-		Mode:         m.Mode,
-		PlayerCount:  m.PlayerCount,
-		TeamCount:    m.TeamCount,
-		TeamSize:     m.TeamSize,
-		TeamNames:    append([]string(nil), m.TeamNames...),
-		ExtraColumns: m.ExtraColumns,
-		ExtraRows:    m.ExtraRows,
-		LineGoal:     m.LineGoal,
-		Scoring:      m.Scoring,
-		Survival:     m.Survival,
-		SplitPieces:  m.SplitPieces,
-		Rules:        m.Rules(),
-	}
-}
-
-func playfields(mode GameMode, playerCount, teamCount int) int {
-	switch mode {
-	case ModeCompetitive:
-		return max(playerCount, 1)
-	case ModeTeams:
-		return NormalizeTeamCount(teamCount)
-	default:
-		return 1
-	}
-}
 
 func seatsPerPlayfield(mode GameMode, playerCount, teamSize int) int {
 	switch mode {
@@ -668,48 +477,32 @@ func seatsPerPlayfield(mode GameMode, playerCount, teamSize int) int {
 	}
 }
 
-// GameSpec is everything a creator decides about a game, bundled for the one
-// create path (lobby.CreateGame) and the screens that feed it (the create
-// wizard, the invitee picker, the headless player): the game's shape — its
-// mode, how many seats, how many playfields and how many seats share one,
-// how the shared boards grow per seat, how the seats are scored, whether the
-// pieces are dealt out between seatmates — its length in lines, the lobby's
-// agent policy and invitation setting, and the play rules (GameRules). The
-// meta records everything but the lobby-only MaxAgents, AgentsPauseAlone and
-// InviteOnly, which the listing carries. Normalized clamps every field to
-// what the mode can honour; Meta writes the meta record.
+// GameSpec is everything a creator decides about a game. Normalized makes it
+// legal and Meta records it, except for MaxAgents, AgentsPauseAlone and
+// InviteOnly, which are on the lobby listing.
 //
-// The wizard's game types map onto the modes like this: a single playfield is
-// a cooperative-mode board — shared score, or every seat scored on its own
-// (Scoring) — and several playfields are teams mode when seats share them
-// (TeamCount boards of TeamSize seats) or competitive when every player has
-// a board of their own.
+// One board shared by everyone is cooperative mode, whatever the scoring;
+// several boards are teams mode when seats share them, else competitive.
 type GameSpec struct {
-	Name             string // what the creator called the game (GameName): a named game's ID IS its name, so its stream is JETRIS_GAME_<name> and the lobby lists it by name. Blank — the default — leaves the game a generated ID
+	Name             string // also the game's ID (GameName); blank for a generated one
 	Mode             GameMode
-	PlayerCount      int      // seats in the game: the roster's size for an invite game, its MAXIMUM for an open one (every seat beyond the present players stays free to join)
-	TeamCount        int      // teams: how many boards (MinTeamCount..MaxTeamCount); 0 elsewhere
-	TeamSize         int      // teams: seats per board (PlayerCount = TeamCount*TeamSize); 0 elsewhere
-	TeamNames        []string // teams: what each board's team is called (NormalizeTeamNames: the piece colours unless renamed); nil elsewhere
-	ExtraColumns     int      // shared boards: columns per seat beyond the first (MinExtraColumns..MaxExtraColumns)
-	ExtraRows        int      // shared boards: rows per seat beyond the first (MinExtraRows..MaxExtraRows)
-	LineGoal         int      // the game's length in lines (0 = until top out; see GameMeta.LineGoal)
-	Scoring          Scoring  // single playfield: shared or individual scores
-	Survival         Survival // single playfield: the rising floor and its tier (Survival); none elsewhere, and none with a line goal
-	SplitPieces      bool     // the seven piece types dealt out between the seats of a playfield
-	MaxAgents        int      // lobby: how many seats idle agent players may take — on EACH team of a teams game, in the whole game elsewhere (0 = none; see AgentPolicySeats)
-	AgentsPauseAlone bool     // lobby, open games: an agent left as the only player in the game stops playing, keeping its seat, until someone joins; unset, agents play on — alone, or among themselves
-	InviteOnly       bool     // lobby: only invited players (and the creator) may join; otherwise the game is open, and its roster changes at any time
+	PlayerCount      int // the maximum, for an open game
+	TeamCount        int
+	TeamSize         int
+	TeamNames        []string
+	ExtraColumns     int
+	ExtraRows        int
+	LineGoal         int
+	Scoring          Scoring
+	Survival         Survival
+	SplitPieces      bool
+	MaxAgents        int  // seats agents may take, per team in teams mode (AgentPolicySeats)
+	AgentsPauseAlone bool // open games: an agent left alone stops playing until someone joins
+	InviteOnly       bool // only invited players may join, and the roster freezes at the start; else anyone may join or leave at any time
 	Rules            GameRules
 }
 
-// Normalized returns the spec clamped to what its mode can honour — the one
-// place a game's settings are made legal: team count and size only in teams
-// mode; the agent policy within the seats it counts over (a team's, or the
-// game's) and the pause-when-alone rule only in an open game; the
-// shared-board growth, the deal and the scoring only where there is a
-// shared board with seats to share it; the line goal and the play rules
-// within their ranges.
+// Normalized clamps the spec to what its mode can honor.
 func (s GameSpec) Normalized() GameSpec {
 	s.Name = GameName(s.Name)
 	if s.Mode == ModeTeams {
@@ -722,14 +515,10 @@ func (s GameSpec) Normalized() GameSpec {
 		s.PlayerCount = max(s.PlayerCount, 1)
 	}
 	s.MaxAgents = min(max(s.MaxAgents, 0), s.AgentPolicySeats())
-	// Only an open game's roster can dwindle to one player — an invite
-	// game's is frozen once it starts — so only an open game has agents
-	// pause when left alone.
+	// An invite game's roster is frozen once it starts: no agent is left
+	// alone.
 	s.AgentsPauseAlone = s.AgentsPauseAlone && !s.InviteOnly
-	// Only a single shared playfield has a floor to raise — several
-	// playfields raise garbage at each other — and a survival game has no
-	// line goal: it runs until the floor wins. Decided before the rules,
-	// whose garbage settings depend on it.
+	// Before the rules, which depend on it.
 	s.Survival = s.Survival.Normalized()
 	if s.Mode != ModeCooperative {
 		s.Survival = SurvivalNone
@@ -738,8 +527,6 @@ func (s GameSpec) Normalized() GameSpec {
 		s.LineGoal = 0
 	}
 	s.Rules = s.Rules.Normalized(s.Mode, s.Survival)
-	// Only a shared board has a width and a height to set; competitive
-	// boards are always the standard board, so its meta records no setting.
 	if s.Mode == ModeCompetitive {
 		s.ExtraColumns, s.ExtraRows = 0, 0
 	} else {
@@ -748,11 +535,7 @@ func (s GameSpec) Normalized() GameSpec {
 		}
 		s.ExtraRows = ExtraRowsPerPlayer(s.ExtraRows)
 	}
-	// Only a playfield with seatmates has pieces to split between them;
-	// anywhere else the setting would deal the whole bag to everybody, so it
-	// is not recorded.
 	s.SplitPieces = s.SplitPieces && s.SeatsPerPlayfield() > 1
-	// Only a single shared playfield with company chooses how it is scored.
 	s.Scoring = s.Scoring.Normalized()
 	if s.Mode != ModeCooperative || s.PlayerCount < 2 {
 		s.Scoring = ScoringShared
@@ -761,10 +544,8 @@ func (s GameSpec) Normalized() GameSpec {
 	return s
 }
 
-// AgentPolicySeats is how many seats the agent policy (MaxAgents) counts
-// over: a team's in teams mode — the cap is PER TEAM there, so a creator can
-// seat an agent on every side — and the whole game's elsewhere, where there
-// are no teams to tell apart.
+// AgentPolicySeats is how many seats MaxAgents counts over: a team's in teams
+// mode, else the game's.
 func (s GameSpec) AgentPolicySeats() int {
 	if s.Mode == ModeTeams {
 		return max(s.TeamSize, 1)
@@ -772,31 +553,34 @@ func (s GameSpec) AgentPolicySeats() int {
 	return max(s.PlayerCount, 1)
 }
 
-// Playfields is how many boards the game is played on (see GameMeta.Playfields).
+// Playfields is how many boards the game is played on.
 func (s GameSpec) Playfields() int {
-	return playfields(s.Mode, s.PlayerCount, s.TeamCount)
+	switch s.Mode {
+	case ModeCompetitive:
+		return max(s.PlayerCount, 1)
+	case ModeTeams:
+		return NormalizeTeamCount(s.TeamCount)
+	default:
+		return 1
+	}
 }
 
-// SeatsPerPlayfield is how many seats share one board (see GameMeta.SeatsPerPlayfield).
+// SeatsPerPlayfield is how many seats share one board.
 func (s GameSpec) SeatsPerPlayfield() int {
 	return seatsPerPlayfield(s.Mode, s.PlayerCount, s.TeamSize)
 }
 
-// SplitsPieces reports whether the game deals its piece types out between
-// seatmates (see GameMeta.SplitsPieces).
+// SplitsPieces is GameMeta.SplitsPieces.
 func (s GameSpec) SplitsPieces() bool {
 	return s.SplitPieces && s.SeatsPerPlayfield() > 1
 }
 
-// IndividualScoring reports whether the seats of the single shared playfield
-// are scored on their own (see GameMeta.IndividualScoring).
+// IndividualScoring is GameMeta.IndividualScoring.
 func (s GameSpec) IndividualScoring() bool {
 	return s.Scoring.Normalized() == ScoringIndividual && s.Mode == ModeCooperative && s.PlayerCount > 1
 }
 
-// Meta is the meta record a game created from this (normalized) spec starts
-// with: every setting the engines read at Start, the seed the sequences are
-// drawn from, and the created status.
+// Meta is the record a game created from this (normalized) spec starts with.
 func (s GameSpec) Meta(gameID, creatorID string, seed uint64, now time.Time) GameMeta {
 	return GameMeta{
 		GameID:             gameID,
@@ -826,118 +610,89 @@ func (s GameSpec) Meta(gameID, creatorID string, seed uint64, now time.Time) Gam
 	}
 }
 
-// PlayerResult captures per-player stats at game end.
+// PlayerResult is a seat's result.
 type PlayerResult struct {
 	PlayerID   string `json:"player_id"`
 	Score      int    `json:"score"`
-	Level      int    `json:"level,omitempty"` // level achieved at game end (from the player's line total)
-	Lines      int    `json:"lines,omitempty"` // lines the player's own pieces cleared (absent in records written before the field)
+	Level      int    `json:"level,omitempty"` // at the end of the game
+	Lines      int    `json:"lines,omitempty"` // cleared by the player's own pieces
 	PieceCount uint64 `json:"piece_count"`
 
 	Winner bool `json:"winner,omitempty"`
-	Team   int  `json:"team,omitempty"`  // teams mode: 0 = A, 1 = B
-	Agent  bool `json:"agent,omitempty"` // seat was played by an agent (from the roster at archive time)
+	Team   int  `json:"team,omitempty"` // index
+	Agent  bool `json:"agent,omitempty"`
 
-	// Stats is the seat's tally of what its locks did over the game — the
-	// clears by size, the spins, the chains, the combos, the attack, and
-	// how long it played (PlayerStats). Written from version 4 on; nil in
-	// every record from before, whose readers list the figures above alone.
+	// Stats is nil in records before version 4.
 	Stats *PlayerStats `json:"stats,omitempty"`
 }
 
-// PlayerStats is a seat's tally of what its locks did over a game, folded
-// from the line_clear events it announced — one count per Guideline name a
-// clear carries (engine.TallyEvent folds one event; every engine keeps every
-// seat's tally, and the archiver writes them into the record). A seat's own
-// engine reaches the same numbers from the same events, its own echoed back,
-// so every screen — the game-over box, the history's View board, the end of
-// a replay — reads one account of the game.
+// PlayerStats tallies a seat's locks, folded from its line_clear events
+// (engine.TallyEvent).
 type PlayerStats struct {
-	Singles       int   `json:"singles,omitempty"`        // one-line clears
-	Doubles       int   `json:"doubles,omitempty"`        // two-line clears
-	Triples       int   `json:"triples,omitempty"`        // three-line clears
-	Quads         int   `json:"quads,omitempty"`          // four-line clears
-	TSpins        int   `json:"t_spins,omitempty"`        // full T-spins and 180 spins that scored — with lines or without
-	MiniTSpins    int   `json:"mini_t_spins,omitempty"`   // Mini T-spins that scored
-	BackToBacks   int   `json:"back_to_backs,omitempty"`  // difficult clears that extended a Back-to-Back chain
-	MaxCombo      int   `json:"max_combo,omitempty"`      // the longest combo: the Guideline's count at its peak (1 = two clears in a row)
-	PerfectClears int   `json:"perfect_clears,omitempty"` // clears that left the board empty
-	Attack        int   `json:"attack,omitempty"`         // garbage rows the seat's clears sent (competitive and teams; 0 on the crew's board)
-	PlayedMs      int64 `json:"played_ms,omitempty"`      // how long the seat played, in milliseconds: from the start to its top-out, or to the finish
+	Singles       int   `json:"singles,omitempty"`
+	Doubles       int   `json:"doubles,omitempty"`
+	Triples       int   `json:"triples,omitempty"`
+	Quads         int   `json:"quads,omitempty"`
+	TSpins        int   `json:"t_spins,omitempty"`       // 180 spins included; with or without lines
+	MiniTSpins    int   `json:"mini_t_spins,omitempty"`  // with or without lines
+	BackToBacks   int   `json:"back_to_backs,omitempty"` // difficult clears that extended a chain
+	MaxCombo      int   `json:"max_combo,omitempty"`     // 1 = two clears in a row
+	PerfectClears int   `json:"perfect_clears,omitempty"`
+	Attack        int   `json:"attack,omitempty"`    // garbage rows sent
+	PlayedMs      int64 `json:"played_ms,omitempty"` // until its top-out or the finish
 
-	// Pieces is the seat's piece count as its events last announced it —
-	// the fold's own figure, carried into PlayerResult.PieceCount by the
-	// archiver (never written twice).
+	// Pieces is only carried here while folding: PlayerResult.PieceCount
+	// records it.
 	Pieces int `json:"-"`
 }
 
-// Played is how long the seat played (PlayedMs), as a duration; 0 = unknown.
+// Played is PlayedMs as a duration; 0 = unknown.
 func (s PlayerStats) Played() time.Duration { return time.Duration(s.PlayedMs) * time.Millisecond }
 
-// ArchiveRecordVersion is the format of the archive records written now.
-// A record's Version says what its numbers mean:
+// ArchiveRecordVersion is the version written now. What each one means:
 //
-//   - 1, or absent (every record written before the field): levels are
-//     0-based (`lines / 10`, 19 at most);
-//   - 2: levels are the speed curve's (game.Level): 1 at the start, one more
-//     every ten lines, 15 at most;
-//   - 3: every player's score is their OWN locks' total in every mode — the
-//     cumulative total their line_clear and game_over events announce. In a
-//     record of 2 the rows of a shared board (the crew's, a team's) are
-//     mixed: the archiving player's and every topped-out player's carry the
-//     board's shared score, the survivors' their own (OwnScores).
-//   - 4: every player carries their stats tally (PlayerResult.Stats): the
-//     clears by size, the spins, the Back-to-Backs, the longest combo, the
-//     perfect clears, the attack sent and the time played (HasStats).
-//
-// Normalize brings a record read from the stream up to the meaning the
-// readers (the lobby's history, the replay viewer) share where it can — the
-// levels — and leaves the version saying what it could not.
+//   - 1, or absent: levels are 0-based.
+//   - 2: levels are game.Level's.
+//   - 3: each player's score is their own locks' total in every mode; before, a shared board's rows mixed it with the board's score (OwnScores).
+//   - 4: players carry their Stats (HasStats).
 const ArchiveRecordVersion = 4
 
-// archiveRecordLevels1Based is the first record version whose levels are the
-// speed curve's; archiveRecordOwnScores the first whose per-player scores
-// are each player's own in every mode; archiveRecordStats the first whose
-// players carry their stats tally.
 const (
 	archiveRecordLevels1Based = 2
 	archiveRecordOwnScores    = 3
 	archiveRecordStats        = 4
 )
 
-// ArchiveRecord is published to the archive stream when a game finishes.
+// ArchiveRecord is the archive stream's record of a finished game. Fields
+// named as in GameMeta mean the same.
 type ArchiveRecord struct {
-	Version      int            `json:"version,omitempty"` // the record's format (ArchiveRecordVersion); absent = 1
+	Version      int            `json:"version,omitempty"` // absent = 1 (ArchiveRecordVersion)
 	GameID       string         `json:"game_id"`
 	Mode         GameMode       `json:"mode"`
 	PlayerCount  int            `json:"player_count"`
 	Players      []PlayerResult `json:"players"`
 	StartedAt    time.Time      `json:"started_at"`
 	FinishedAt   time.Time      `json:"finished_at"`
-	TotalScore   int            `json:"total_score,omitempty"`   // cooperative
-	FinalLevel   int            `json:"final_level,omitempty"`   // cooperative: shared level at game end
-	TeamCount    int            `json:"team_count,omitempty"`    // teams mode: how many teams played (GameMeta.TeamCount); absent — every record written before the field — reads as DefaultTeamCount (see Teams)
-	TeamSize     int            `json:"team_size,omitempty"`     // teams mode
-	TeamNames    []string       `json:"team_names,omitempty"`    // teams mode: what each team was called (GameMeta.TeamNames); absent = the letters
-	ExtraColumns int            `json:"extra_columns,omitempty"` // shared boards: columns per seat beyond the first (GameMeta.ExtraColumns) — what the replay rebuilds the board's width from
-	ExtraRows    int            `json:"extra_rows,omitempty"`    // shared boards: rows per seat beyond the first (GameMeta.ExtraRows)
-	LineGoal     int            `json:"line_goal,omitempty"`     // the game's length in lines (GameMeta.LineGoal); absent = played until a top-out
-	Scoring      Scoring        `json:"scoring,omitempty"`       // single playfield: how its seats were scored (GameMeta.Scoring); "individual" ranks by each player's own score, and never against shared-score co-op runs (SameReplayBucket)
-	Survival     Survival       `json:"survival,omitempty"`      // single playfield: the rising floor's tier (GameMeta.Survival); such a game is ranked by the time it survived — longest first — in a replay bucket of its own per tier (RankBefore, SameReplayBucket), never against a run for the score
-	BoardRows    int            `json:"board_rows,omitempty"`    // the boards' height (headroom + visible) the game was played on, as the archiver knew it; the replay reads the height off the replay stream itself and keeps this as its fallback (see BoardHeight)
-	WinningTeam  int            `json:"winning_team"`            // teams mode: the winning team's index; -1 = draw or not a team game
-	TeamScores   []int          `json:"team_scores,omitempty"`   // teams mode: final score per team (indexed by team)
-	TeamLevels   []int          `json:"team_levels,omitempty"`   // teams mode: final level per team (indexed by team)
-	Boards       []BoardPicture `json:"boards,omitempty"`        // end-of-game playfield snapshot(s) for the lobby's history view
-	Chat         []ChatLine     `json:"chat,omitempty"`          // the game's chat history (last ArchiveChatCap lines), captured before the chat purge
+	TotalScore   int            `json:"total_score,omitempty"` // cooperative
+	FinalLevel   int            `json:"final_level,omitempty"` // cooperative
+	TeamCount    int            `json:"team_count,omitempty"`  // read it through Teams
+	TeamSize     int            `json:"team_size,omitempty"`
+	TeamNames    []string       `json:"team_names,omitempty"`
+	ExtraColumns int            `json:"extra_columns,omitempty"`
+	ExtraRows    int            `json:"extra_rows,omitempty"`
+	LineGoal     int            `json:"line_goal,omitempty"`
+	Scoring      Scoring        `json:"scoring,omitempty"`
+	Survival     Survival       `json:"survival,omitempty"`
+	BoardRows    int            `json:"board_rows,omitempty"`  // height of the boards; read it through BoardHeight
+	WinningTeam  int            `json:"winning_team"`          // teams: index; -1 for a draw or another mode
+	TeamScores   []int          `json:"team_scores,omitempty"` // by team
+	TeamLevels   []int          `json:"team_levels,omitempty"` // by team
+	Boards       []BoardPicture `json:"boards,omitempty"`
+	Chat         []ChatLine     `json:"chat,omitempty"` // the last ArchiveChatCap lines
 }
 
-// Normalize brings a record decoded from the archive stream up to date where
-// it can: a record from before the version field (Version 0 or 1) carries
-// 0-based levels, which read one lower than the same play would be scored
-// today — every level it holds moves up by one, and the record reads as a
-// 2. What a record of 2 lacks (OwnScores) cannot be recomputed, so its
-// version stays 2 and the readers show what it has. Idempotent.
+// Normalize brings a record read from the stream up to version 2, by making
+// its levels 1-based. What later versions added cannot be recomputed.
 func (r *ArchiveRecord) Normalize() {
 	if r.Version >= archiveRecordLevels1Based {
 		return
@@ -954,29 +709,19 @@ func (r *ArchiveRecord) Normalize() {
 	r.Version = archiveRecordLevels1Based
 }
 
-// OwnScores reports whether the record's per-player scores are each player's
-// own locks' total — what the history can list beside every name on a
-// shared board. True of every record written at version 3 or later; a
-// record scored per seat (competitive, the crew's board scored individually)
-// always carried them.
+// OwnScores reports whether the players' scores are each their own locks'
+// total.
 func (r *ArchiveRecord) OwnScores() bool {
 	return r.Version >= archiveRecordOwnScores || r.Mode == ModeCompetitive || r.IndividualScoring()
 }
 
-// HasStats reports whether the record's players carry their stats tally
-// (PlayerResult.Stats) — every record written at version 4 or later. A
-// reader of an older record shows the figures the row always had (the
-// score, the level, the lines, the pieces) and no tally; a replay of one
-// folds the tally back off the recording's own events instead.
+// HasStats reports whether the players carry their Stats.
 func (r *ArchiveRecord) HasStats() bool {
 	return r.Version >= archiveRecordStats
 }
 
-// Teams is the number of teams the archived game was played between,
-// normalized the way GameMeta.Teams is: the recorded TeamCount, falling back
-// to the length of the per-team totals for a record written before the field
-// (and to DefaultTeamCount for one that carries neither), and 0 outside teams
-// mode.
+// Teams is the number of teams, 0 outside teams mode. Records without
+// TeamCount fall back on their per-team scores.
 func (r ArchiveRecord) Teams() int {
 	if r.Mode != ModeTeams {
 		return 0
@@ -987,17 +732,11 @@ func (r ArchiveRecord) Teams() int {
 	return NormalizeTeamCount(r.TeamCount)
 }
 
-// TeamName is what team t of the archived game was called (see TeamName).
+// TeamName is what team t was called.
 func (r ArchiveRecord) TeamName(t int) string { return TeamName(r.TeamNames, t) }
 
-// BoardHeight is the total rows (headroom + visible) the record SAYS the
-// game's boards were played on: what the archiver wrote, or today's board for
-// a record from before the field. It is a fallback, not the truth: a game's
-// replay stream still holds every cell subject the game ever wrote, and the
-// replay measures its boards off those (nats.ReplayBoardHeight) — the height
-// a game was played on is not a function of how many played it, and nothing
-// here pretends it is. This stands in only while the stream has not answered
-// yet, or for a recording with no cells at all.
+// BoardHeight is the boards' height, headroom included, as recorded. A replay
+// measures it off its cells instead; this is only the fallback.
 func (r ArchiveRecord) BoardHeight() int {
 	if r.BoardRows > 0 {
 		return r.BoardRows
@@ -1005,11 +744,8 @@ func (r ArchiveRecord) BoardHeight() int {
 	return TotalRows
 }
 
-// ChatLine is one chat message preserved in an ArchiveRecord. The game's chat
-// is purged from the shared chat stream when the game is archived, so the
-// archiver copies the conversation into the record first — it is the only
-// place the history survives for the lobby's archived-game viewer. (Records
-// from before this field simply have no chat.)
+// ChatLine is a line of the game's chat, copied into the record because the
+// chat stream is purged of it.
 type ChatLine struct {
 	Name      string    `json:"name"`
 	Text      string    `json:"text"`
@@ -1017,49 +753,28 @@ type ChatLine struct {
 	Spectator bool      `json:"spectator,omitempty"`
 }
 
-// ArchiveChatCap bounds the chat lines embedded in one ArchiveRecord (the
-// most recent lines win; matches the in-memory lobby chat cap so nothing a
-// client still holds is ever dropped).
+// ArchiveChatCap bounds the chat lines kept in a record.
 const ArchiveChatCap = 200
 
-// Replay retention. A finished game keeps a full replay archive (its game
-// stream copied to the file-backed replay stream before deletion) while it is
-// in the KEEP SET — see ReplayKeepSet — which is the union of:
-//
-//   - the top ReplayTopN games of its replay bucket — one bucket per (mode,
-//     with/without agents) pair, ranked by RankBefore — the all-time
-//     showcase; and
-//   - the ReplayRecentN most recently finished games overall (RecentBefore),
-//     so everyone can watch their own game again right after playing it even
-//     when it never ranked.
-//
-// Every finishing game is by definition among the most recent, so every game
-// gets a replay at first; it survives the next ReplayRecentN finishes only by
-// ranking in its bucket's top N. Games that fall out of both sets lose their
-// replay (the archiver purges them — see archive.maybeArchiveReplay) —
-// unless someone PINNED it: a pin (a LobbyPinKey entry in the lobby KV, see
-// ReplayPin) keeps a replay for good, whatever its rank or age, until the
-// pin is removed.
+// Replay retention: a finished game keeps its replay while it is in the
+// ReplayKeepSet, that is among the top ReplayTopN of its bucket
+// (SameReplayBucket), among the ReplayRecentN last to finish, or pinned.
 const (
 	ReplayTopN    = 10
 	ReplayRecentN = 25
 )
 
-// IndividualScoring reports whether the archived game's single playfield
-// scored every seat on its own (see GameMeta.IndividualScoring).
+// IndividualScoring is GameMeta.IndividualScoring, for the record.
 func (r ArchiveRecord) IndividualScoring() bool {
 	return r.Scoring.Normalized() == ScoringIndividual && r.Mode == ModeCooperative
 }
 
-// IsSurvival reports whether the archived game's single playfield played
-// with the rising floor (see GameMeta.SurvivalTier): its result is the time
-// it survived, not a score.
+// IsSurvival reports whether the result is the time survived, not a score.
 func (r ArchiveRecord) IsSurvival() bool {
-	return r.Survival.Normalized() != SurvivalNone && r.Mode == ModeCooperative
+	return r.SurvivalTier() != SurvivalNone
 }
 
-// SurvivalTier is the archived game's rising-floor tier (none outside a
-// cooperative survival game).
+// SurvivalTier is GameMeta.SurvivalTier, for the record.
 func (r ArchiveRecord) SurvivalTier() Survival {
 	if r.Mode != ModeCooperative {
 		return SurvivalNone
@@ -1067,10 +782,8 @@ func (r ArchiveRecord) SurvivalTier() Survival {
 	return r.Survival.Normalized()
 }
 
-// HeadlineScore is the score a finished game is ranked (and listed) by: the
-// shared total for cooperative, the best team's total for teams, and the best
-// player's score for competitive — and for a shared board whose seats were
-// scored on their own.
+// HeadlineScore is the score the game is ranked and listed by: the crew's,
+// the best team's or the best player's.
 func (r ArchiveRecord) HeadlineScore() int {
 	switch r.Mode {
 	case ModeCooperative:
@@ -1079,73 +792,47 @@ func (r ArchiveRecord) HeadlineScore() int {
 		}
 	case ModeTeams:
 		if len(r.TeamScores) > 0 {
-			best := r.TeamScores[0]
-			for _, s := range r.TeamScores[1:] {
-				if s > best {
-					best = s
-				}
-			}
-			return best
+			return slices.Max(r.TeamScores)
 		}
 	}
 	best := 0
 	for _, p := range r.Players {
-		if p.Score > best {
-			best = p.Score
-		}
+		best = max(best, p.Score)
 	}
 	return best
 }
 
-// Duration is how long the game lasted; zero for records missing either
-// timestamp (or with a clock skew that made finish precede start).
+// Duration is how long the game lasted, 0 if unknown.
 func (r ArchiveRecord) Duration() time.Duration {
 	if r.StartedAt.IsZero() || r.FinishedAt.IsZero() {
 		return 0
 	}
-	if d := r.FinishedAt.Sub(r.StartedAt); d > 0 {
-		return d
-	}
-	return 0
+	return max(r.FinishedAt.Sub(r.StartedAt), 0)
 }
 
-// RankBefore reports whether r outranks o in the "By score" game ordering
-// shared by the lobby's history list and the replay archiver's top-N cut:
-// higher headline score first, a shorter game breaking a score tie, then the
-// more recent finish — with the game ID as a final total-order tie-break so
-// every client computes the identical top N. A survival game's result is
-// the time it survived, not a score, so the two kinds never rank against
-// each other: every game played for the score comes first, and the survival
-// games rank among themselves behind them — the LONGEST game first, the
-// score breaking a tie. The ordering stays a total order across a mixed list.
+// RankBefore reports whether r outranks o: by the higher score, then the
+// shorter game; between survival games by the longer game, then the higher
+// score; then by RecentBefore. Survival games all rank after the others. It
+// is a total order: every client computes the same ranking.
 func (r ArchiveRecord) RankBefore(o ArchiveRecord) bool {
-	if ri, ro := r.IsSurvival(), o.IsSurvival(); ri != ro {
-		return !ri
+	survival := r.IsSurvival()
+	if survival != o.IsSurvival() {
+		return !survival
 	}
-	if r.IsSurvival() {
-		if di, dj := r.Duration(), o.Duration(); di != dj {
-			return di > dj
-		}
-		if si, sj := r.HeadlineScore(), o.HeadlineScore(); si != sj {
-			return si > sj
-		}
-	} else {
-		if si, sj := r.HeadlineScore(), o.HeadlineScore(); si != sj {
-			return si > sj
-		}
-		if di, dj := r.Duration(), o.Duration(); di != dj {
-			return di < dj
-		}
+	higher := cmp.Compare(r.HeadlineScore(), o.HeadlineScore())
+	longer := cmp.Compare(r.Duration(), o.Duration())
+	order := cmp.Or(higher, -longer)
+	if survival {
+		order = cmp.Or(longer, higher)
 	}
-	if !r.FinishedAt.Equal(o.FinishedAt) {
-		return r.FinishedAt.After(o.FinishedAt)
+	if order != 0 {
+		return order > 0
 	}
-	return r.GameID < o.GameID
+	return r.RecentBefore(o)
 }
 
-// RecentBefore reports whether r finished more recently than o — the "most
-// recent games" total order (finish time, newest first; game ID as the
-// tie-break so every archiver cuts the identical ReplayRecentN).
+// RecentBefore reports whether r finished after o. The game ID makes it a
+// total order.
 func (r ArchiveRecord) RecentBefore(o ArchiveRecord) bool {
 	if !r.FinishedAt.Equal(o.FinishedAt) {
 		return r.FinishedAt.After(o.FinishedAt)
@@ -1153,16 +840,12 @@ func (r ArchiveRecord) RecentBefore(o ArchiveRecord) bool {
 	return r.GameID < o.GameID
 }
 
-// SameReplayBucket reports whether two records compete for the same replay
-// top-N: same mode, the same scoring (a shared board's individual scores
-// never rank against a crew's shared total), the same rising-floor tier (a
-// survival game's time never ranks against a score, nor an easy floor
-// against a hard one), and both with (or both without) agent seats.
+// SameReplayBucket reports whether two records are ranked against each other:
+// same mode, scoring and survival tier, both with or both without agents.
 func (r ArchiveRecord) SameReplayBucket(o ArchiveRecord) bool {
 	return r.replayBucket() == o.replayBucket()
 }
 
-// replayBucketKey identifies a record's replay bucket (see SameReplayBucket).
 type replayBucketKey struct {
 	mode       GameMode
 	individual bool
@@ -1174,9 +857,7 @@ func (r ArchiveRecord) replayBucket() replayBucketKey {
 	return replayBucketKey{r.Mode, r.IndividualScoring(), r.SurvivalTier(), r.HasAgents()}
 }
 
-// uniqueRecords collapses recs to one record per game ID (the last occurrence
-// wins, matching an archive-stream drain where a re-published record
-// supersedes the earlier copy), in first-seen order.
+// uniqueRecords keeps one record per game, the last one.
 func uniqueRecords(recs []ArchiveRecord) []ArchiveRecord {
 	idx := make(map[string]int, len(recs))
 	out := make([]ArchiveRecord, 0, len(recs))
@@ -1194,8 +875,7 @@ func uniqueRecords(recs []ArchiveRecord) []ArchiveRecord {
 	return out
 }
 
-// rankedReplayBuckets groups recs (one record per game ID) into their replay
-// buckets, each ordered by RankBefore.
+// rankedReplayBuckets groups the records by bucket, each in RankBefore order.
 func rankedReplayBuckets(recs []ArchiveRecord) map[replayBucketKey][]ArchiveRecord {
 	buckets := make(map[replayBucketKey][]ArchiveRecord)
 	for _, r := range uniqueRecords(recs) {
@@ -1208,27 +888,20 @@ func rankedReplayBuckets(recs []ArchiveRecord) map[replayBucketKey][]ArchiveReco
 	return buckets
 }
 
-// ReplayTopRanked returns the game IDs that rank in the top ReplayTopN of
-// their replay bucket among recs — the first half of the replay keep set.
+// ReplayTopRanked returns the games in the top ReplayTopN of their bucket.
 func ReplayTopRanked(recs []ArchiveRecord) map[string]bool {
 	top := make(map[string]bool)
 	for _, b := range rankedReplayBuckets(recs) {
-		for i, r := range b {
-			if i >= ReplayTopN {
-				break
-			}
+		for _, r := range b[:min(len(b), ReplayTopN)] {
 			top[r.GameID] = true
 		}
 	}
 	return top
 }
 
-// ReplayTopRankedCut returns the game IDs the history marks as TOP 10: the
-// top ReplayTopN of every bucket that holds MORE than ReplayTopN games. In a
-// bucket of ten or fewer every game is trivially in its top ten — the mark
-// would light up the whole list and say nothing — so it appears only once
-// the ranking is an actual cut, for the games that beat others to stay in.
-// (Retention uses ReplayTopRanked, where the trivial case is exactly right.)
+// ReplayTopRankedCut returns the games the history marks TOP 10: those of
+// ReplayTopRanked whose bucket holds more games than that, so that the mark
+// means something.
 func ReplayTopRankedCut(recs []ArchiveRecord) map[string]bool {
 	top := make(map[string]bool)
 	for _, b := range rankedReplayBuckets(recs) {
@@ -1242,12 +915,8 @@ func ReplayTopRankedCut(recs []ArchiveRecord) map[string]bool {
 	return top
 }
 
-// ReplayRank is where rec stands in the "By score" ranking of its replay
-// bucket (same mode, with/without agents) among recs — the order behind the
-// history's TOP 10 mark and the replay top-N cut: rank 1 is the bucket's best
-// game, of is the bucket's size. rec itself always counts, whether or not
-// recs already holds it (its archive round-trip may still be in flight), so
-// a game is ranked against everything before it plus itself.
+// ReplayRank is rec's rank in its bucket, 1 being the best, and the size of
+// the bucket. recs need not hold rec yet.
 func ReplayRank(recs []ArchiveRecord, rec ArchiveRecord) (rank, of int) {
 	rank, of = 1, 1
 	for _, r := range uniqueRecords(recs) {
@@ -1262,27 +931,18 @@ func ReplayRank(recs []ArchiveRecord, rec ArchiveRecord) (rank, of int) {
 	return rank, of
 }
 
-// ReplayRecent returns the game IDs of the ReplayRecentN most recently
-// finished games among recs (all buckets together) — the second half of the
-// replay keep set.
+// ReplayRecent returns the ReplayRecentN last games to finish.
 func ReplayRecent(recs []ArchiveRecord) map[string]bool {
 	all := uniqueRecords(recs)
 	sort.SliceStable(all, func(i, j int) bool { return all[i].RecentBefore(all[j]) })
 	recent := make(map[string]bool, ReplayRecentN)
-	for i, r := range all {
-		if i >= ReplayRecentN {
-			break
-		}
+	for _, r := range all[:min(len(all), ReplayRecentN)] {
 		recent[r.GameID] = true
 	}
 	return recent
 }
 
-// ReplayKeepSet returns the game IDs whose replay is retained given the full
-// set of archive records and the set of pinned games: ReplayTopRanked ∪
-// ReplayRecent ∪ pinned. A pure function of the records and the pins, so
-// every archiver — GUI or agent — computes the same set and purges the same
-// displaced replays. pinned may be nil (no pins).
+// ReplayKeepSet returns the games whose replay is kept (see ReplayTopN).
 func ReplayKeepSet(recs []ArchiveRecord, pinned map[string]bool) map[string]bool {
 	keep := ReplayTopRanked(recs)
 	for id := range ReplayRecent(recs) {
@@ -1296,203 +956,128 @@ func ReplayKeepSet(recs []ArchiveRecord, pinned map[string]bool) map[string]bool
 	return keep
 }
 
-// ReplayPin is the value of a pinned replay's lobby KV entry (LobbyPinKey):
-// the pin itself is the key's existence — the value only says who pinned
-// the game and when, for the record. Unpinning deletes the key.
+// ReplayPin is the value of a pin (LobbyPinKey), for the record only: the
+// key's existence is what pins.
 type ReplayPin struct {
 	GameID   string    `json:"game_id"`
-	PinnedBy string    `json:"pinned_by,omitempty"` // the pinning player's name
+	PinnedBy string    `json:"pinned_by,omitempty"` // a player name
 	PinnedAt time.Time `json:"pinned_at"`
 }
 
-// HasAgents reports whether any seat in the archived game was played by an
-// agent (records from before the agent flag simply read as all-human).
+// HasAgents reports whether an agent played.
 func (r ArchiveRecord) HasAgents() bool {
-	for _, p := range r.Players {
-		if p.Agent {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(r.Players, func(p PlayerResult) bool { return p.Agent })
 }
 
-// Agent-composition classes for the history's primary sort order, most
-// "interesting" first: a pure agent-vs-agent match, then a mixed human/agent
-// game, then an all-human game.
+// Agent classes, in the order the history lists them.
 const (
-	AgentClassAgentsOnly = iota // every seat an agent
-	AgentClassMixed             // at least one agent and at least one human
-	AgentClassHumansOnly        // no agent seats (also empty/legacy rosters)
+	AgentClassAgentsOnly = iota
+	AgentClassMixed
+	AgentClassHumansOnly // also a record with no players
 )
 
-// AgentClass buckets the game by who played it (AgentClassAgentsOnly <
-// AgentClassMixed < AgentClassHumansOnly) so the history can group agent
-// showcases ahead of mixed games ahead of all-human games.
+// AgentClass is who played: agents, humans or both.
 func (r ArchiveRecord) AgentClass() int {
-	agents, humans := 0, 0
-	for _, p := range r.Players {
-		if p.Agent {
-			agents++
-		} else {
-			humans++
-		}
-	}
 	switch {
-	case agents > 0 && humans == 0:
-		return AgentClassAgentsOnly
-	case agents > 0:
+	case !r.HasAgents():
+		return AgentClassHumansOnly
+	case slices.ContainsFunc(r.Players, func(p PlayerResult) bool { return !p.Agent }):
 		return AgentClassMixed
 	default:
-		return AgentClassHumansOnly
+		return AgentClassAgentsOnly
 	}
 }
 
-// BoardPicture is a saved snapshot of one board as it stood when the game
-// ended: the latest cell messages from the (now-deleted) game stream for the
-// board's visible region. It is embedded in an ArchiveRecord so the lobby can
-// redraw the final playfield. There is one picture for cooperative, one per
-// player for competitive, and one per team for teams mode.
+// BoardPicture is one board's visible rows as the game ended.
 type BoardPicture struct {
-	Label  string      `json:"label,omitempty"` // player ID, "Team A"/"Team B"/…, or "" (cooperative)
-	Idx    int         `json:"idx"`             // player/team index for coloring; -1 if not applicable
-	Width  int         `json:"w"`               // board width in cells
-	Height int         `json:"h"`               // visible row count stored (row 0 = first visible row)
-	Cells  []BoardCell `json:"cells,omitempty"` // sparse: only the non-empty cells
+	Label  string      `json:"label,omitempty"` // player ID or team name, "" in cooperative
+	Idx    int         `json:"idx"`             // player or team, for the color; -1 for none
+	Width  int         `json:"w"`
+	Height int         `json:"h"`
+	Cells  []BoardCell `json:"cells,omitempty"` // the non-empty ones
 }
 
-// BoardCell is one non-empty cell of a BoardPicture. Data is the raw cell
-// message exactly as it was published to the game stream (see game.Cell), so a
-// renderer reconstructs the cell with the same unmarshal path used live.
+// BoardCell is one cell of a BoardPicture; Data is its game.Cell message as
+// published.
 type BoardCell struct {
-	Row  int             `json:"r"` // 0-based within the stored visible region
+	Row  int             `json:"r"` // 0 = first visible row
 	Col  int             `json:"c"`
 	Data json.RawMessage `json:"d"`
 }
 
 const (
-	// A board for one seat is 20 visible rows — the Guideline playfield —
-	// above which sit the hidden headroom rows a piece spawns in. The
-	// headroom and the spawn rows are the same on every board in every mode;
-	// only a SHARED board can be taller, growing by GameMeta.ExtraRows for
-	// every seat beyond the first (SharedBoardHeight) — the number of
-	// opponents that can send garbage never changes a board's height.
+	// Every board has the same headroom, where pieces spawn. Only shared
+	// boards grow, downwards (SharedBoardHeight).
 	HeadroomRows    = 4
 	VisibleRows     = 20
 	VisibleRowStart = HeadroomRows
 	TotalRows       = HeadroomRows + VisibleRows
-	StandardHeight  = TotalRows // one seat's board: a competitive board, or a shared board before any extra rows
+	StandardHeight  = TotalRows
 	StandardWidth   = 10
 
-	// A shared board is VisibleRows tall for its first seat and
-	// GameMeta.ExtraRows more for every seat after it — the create wizard's
-	// extra-rows slider, between MinExtraRows and MaxExtraRows. Zero, the
-	// default (and every meta written before the field), keeps the standard
-	// playfield whatever the seat count: the Guideline board.
+	// Range and default of GameMeta.ExtraRows.
 	MinExtraRows     = 0
 	MaxExtraRows     = 10
 	DefaultExtraRows = MinExtraRows
 
-	// A game's length in lines (GameMeta.LineGoal): the wizard's "X lines"
-	// game length defaults to the sprint's classic forty; 0 is "until top
-	// out", the game as it always was. MaxLineGoal only keeps the editor's
-	// read-out sane.
+	// Default and cap of GameMeta.LineGoal.
 	DefaultLineGoal = 40
 	MaxLineGoal     = 999
 
-	// MaxNextCount caps GameMeta.NextCount, the per-game number of upcoming
-	// pieces shown to players (0 = none). The same bound applies to agents:
-	// an agent may look ahead at most NextCount pieces in the sequence.
+	// Cap of GameMeta.NextCount.
 	MaxNextCount = 6
 
-	// MaxGarbageHoles caps GameMeta.GarbageHoles, the per-game number of empty
-	// cells punched in every garbage row a raise lands (0 = solid, permanent
-	// rows). The holes of one raise share their columns on every row it lands.
+	// Cap of GameMeta.GarbageHoles.
 	MaxGarbageHoles = 4
-	// MinSurvivalHoles floors the same setting in a survival game
-	// (GameMeta.Survival): a row the floor raises must be clearable, or the
-	// board would only ever fill and the level never rise.
+	// Its floor in a survival game: a raised row must be clearable.
 	MinSurvivalHoles = 1
 
-	// A shared board (cooperative, or one team's board) is StandardWidth
-	// columns for its first player and GameMeta.ExtraColumns more for every
-	// player after them — the create wizard's board-width slider, between
-	// MinExtraColumns and MaxExtraColumns. The extra columns are also the
-	// spacing between neighbouring spawn points (SharedSpawnOffset), so at
-	// the minimum of 4 the seats sit shoulder to shoulder (a 4-wide I still
-	// clears its neighbour's spawn box) and at the maximum of 10 every player
-	// gets a full standard section of their own — the board Jetris had before
-	// the slider, which is why a meta without the field reads as 10.
+	// Range and default of GameMeta.ExtraColumns. The minimum is as wide
+	// as an I, so neighbors never spawn on each other; the maximum gives
+	// each seat a full board's width.
 	MinExtraColumns     = 4
 	MaxExtraColumns     = StandardWidth
 	DefaultExtraColumns = MinExtraColumns
 
-	// LockDelay is the Guideline lock delay: a piece that lands on the stack
-	// (or the floor) locks this long after landing, unless a successful shift
-	// or rotation restarts the timer — at most LockDelayMoveResets times per
-	// piece, the allowance renewed whenever the piece falls to a new lowest
-	// row. Only a hard drop locks at once. Each engine times its own piece;
-	// nothing about the delay is on the wire.
+	// A landed piece locks after LockDelay. Each shift or rotation
+	// restarts it, up to LockDelayMoveResets times, a count renewed when
+	// the piece reaches a new lowest row.
 	LockDelay           = 500 * time.Millisecond
 	LockDelayMoveResets = 15
 
-	// IdlePieceVacateAfter is how long a falling piece may stand still on a
-	// shared board before the other players vacate it: a piece left behind
-	// by a player who crashed, or walked away without vacating it. A live
-	// piece never stands still that long — gravity moves it every tick, and
-	// the lock delay's resets end well short (LockDelayMoveResets ×
-	// LockDelay), so a piece on the stack locks first.
+	// IdlePieceVacateAfter is how long a falling piece may stand still on
+	// a shared board before the other players remove it. A live piece
+	// always falls or locks sooner.
 	IdlePieceVacateAfter = 10 * time.Second
 
-	// SpawnBlockedVacateAfter is how long the SAME cells of another seat's
-	// falling piece — at the same stream sequences, that is, not rewritten
-	// since — may cover a seat's spawn box before the engine waiting on them
-	// vacates them and spawns. A live piece never stands that long: off the
-	// stack gravity rewrites it every row it falls (one a second at the
-	// first level, and the box is two rows tall), and on the stack it
-	// locks LockDelay after its last shift, every shift a rewrite. Cells
-	// that do are a piece nobody plays — left behind by a crewmate who
-	// crashed, or a copy of a piece an older client's stale collapse
-	// stranded (publishCoopTransform) — and they held a seat's spawn box
-	// for the rest of a game once.
+	// SpawnBlockedVacateAfter is how long the same cells of another
+	// seat's piece may block a seat's spawn before it removes them. A
+	// live piece rewrites its cells sooner.
 	SpawnBlockedVacateAfter = 3 * time.Second
 
-	// SpawnHoldRelease is how long the moves pressed behind a player's own
-	// hard drop — the next piece's, held for it while its lock and spawn
-	// round-trip (engine.awaitSpawn) — keep waiting once that spawn is
-	// DEFERRED behind another seat's piece. The hold was made for one round
-	// trip; a spawn box blocked longer is not one, and the held moves are
-	// let go, with a flash on the spawn cells, rather than piling up unseen
-	// while the player taps at a board with no piece on it.
+	// SpawnHoldRelease is how long moves pressed after a hard drop are
+	// held for the next piece while its spawn is blocked, before they are
+	// dropped.
 	SpawnHoldRelease = time.Second
 
 	LobbyKVBucket     = "JETRIS_LOBBY"
 	ChatStream        = "JETRIS_CHAT"
-	LobbyChatGameID   = "lobby"         // reserved chat "game ID" for the lobby chat; no game may be named it (GameNameReserved), and a generated game ID never is
-	LobbyVoiceRoom    = LobbyChatGameID // the lobby's voice room, by the same token: jetris.voice.lobby.all.<player>
+	LobbyChatGameID   = "lobby" // a reserved game ID (GameNameReserved)
+	LobbyVoiceRoom    = LobbyChatGameID
 	LobbyChatSubject  = chatSubjectPrefix + LobbyChatGameID
 	ArchiveStream     = "JETRIS_ARCHIVE"
 	ArchiveSubject    = "jetris.archive"
 	ChatMaxAge        = 7 * 24 * time.Hour
 	PresenceHeartbeat = 30 * time.Second
-	// PresenceTTL is the per-key expiry on lobby presence entries: a player's
-	// presence key self-deletes this long after its last heartbeat, so a client
-	// that crashes or drops off is removed from the lobby by the server (a KV
-	// TTL-expiry delete event) without any client watching last-seen timestamps.
-	// Comfortably longer than PresenceHeartbeat so a live client is never
-	// dropped between beats.
+	// PresenceTTL is the per-key expiry of a lobby presence entry: the
+	// server removes a client that stops its heartbeats.
 	PresenceTTL = 5 * time.Minute
 )
 
-// Abandoned-game detection: every client re-checks the lobby's games on a
-// timer. A started (in-progress) game is abandoned once its stream has seen no
-// messages for AbandonedIdleTimeout; a game that was created but never started
-// is abandoned AbandonedUnstartedTimeout after creation. An OPEN game — anyone
-// may join or leave at any time, mid-game included — is a standing invitation
-// rather than a party that failed to gather, so neither rule applies to it:
-// it is abandoned only after AbandonedOpenTimeout with no activity at all —
-// no one joining, leaving, readying or playing (lobby.isAbandoned). The
-// login-time cleanup pass (internal/cleanup) leaves an open game alone on the
-// same terms. Abandoned games grow a Delete button in the lobby.
+// Abandoned games get a Delete button in the lobby: a started one after
+// AbandonedIdleTimeout without a message, an unstarted one
+// AbandonedUnstartedTimeout after its creation, an open one only after
+// AbandonedOpenTimeout without activity.
 const (
 	AbandonedCheckInterval    = 1 * time.Minute
 	AbandonedIdleTimeout      = 1 * time.Minute
@@ -1500,11 +1085,8 @@ const (
 	AbandonedOpenTimeout      = 14 * 24 * time.Hour
 )
 
-// ExtraColumnsPerPlayer clamps a game's extra-columns setting to its legal
-// range. Zero — the value every meta, listing and archive record written
-// before the field carries — means the historical board: a full StandardWidth
-// section per player, which is exactly MaxExtraColumns, so an old game still
-// reconstructs at the width it was played on.
+// ExtraColumnsPerPlayer reads a recorded ExtraColumns: absent (0) is
+// MaxExtraColumns, anything else is clamped.
 func ExtraColumnsPerPlayer(extraCols int) int {
 	if extraCols <= 0 {
 		return MaxExtraColumns
@@ -1512,104 +1094,65 @@ func ExtraColumnsPerPlayer(extraCols int) int {
 	return min(max(extraCols, MinExtraColumns), MaxExtraColumns)
 }
 
-// SharedBoardWidth returns the width of a board shared by players seats — the
-// cooperative board (players = PlayerCount) or one team's board (players =
-// TeamSize): the standard 10 columns the first seat needs, plus extraCols for
-// every seat after it. So a game created with the slider's default of 4 seats
-// two players on 14 columns, three on 18, four on 22.
+// SharedBoardWidth is the width of a board shared by that many seats.
 func SharedBoardWidth(players, extraCols int) int {
 	return StandardWidth + max(players-1, 0)*ExtraColumnsPerPlayer(extraCols)
 }
 
-// SharedSpawnOffset returns the column a shared board's section'th seat
-// spawns its pieces at, relative to the standard spawn column: seats are
-// spaced one extraCols step apart, so the first spawns at the board's left
-// edge and the last exactly StandardWidth columns short of its right edge —
-// every spawn box lands wholly on the board (SharedBoardWidth).
+// SharedSpawnOffset is how far right of the standard spawn column a seat
+// spawns when every seat is held: the seats fill the board's width, one
+// extraCols step apart.
 func SharedSpawnOffset(section, extraCols int) int {
 	return max(section, 0) * ExtraColumnsPerPlayer(extraCols)
 }
 
-// SharedSpawnOffsetAmong is SharedSpawnOffset for a shared board with seats
-// to spare: the column offset the given slot spawns at while only the
-// present slots (0..seats-1, in any order, repeats ignored) hold a player.
-// An open game's seats come and go, and a board laid out for every seat it
-// could hold would leave a player alone spawning at its left edge with the
-// rest of the board empty. The players present are laid out for the company
-// they have instead: ranked in slot order, one extraCols step apart as ever
-// (no two spawn boxes overlap), and the group centred on the board — a
-// player alone spawns in the middle, two sit either side of it, and a full
-// house is exactly the layout SharedSpawnOffset gives, so a game whose
-// seats are all held is unchanged. A slot not among the present ones counts
-// as present (it is spawning, after all); no present slots at all — no
-// roster pushed yet — means every seat.
+// SharedSpawnOffsetAmong is SharedSpawnOffset when only the seats in present
+// are held (order and repeats do not matter; slot counts as present): the
+// players are ranked in slot order, one step apart, and the group is centered
+// on the board. If present holds no valid seat, every seat counts.
 func SharedSpawnOffsetAmong(slot int, present []int, seats, extraCols int) int {
 	if seats <= 1 || slot < 0 || slot >= seats {
 		return SharedSpawnOffset(slot, extraCols)
 	}
-	step := ExtraColumnsPerPlayer(extraCols)
-	seen := make(map[int]bool, len(present)+1)
-	ranked := make([]int, 0, len(present)+1)
-	for _, s := range present {
-		if s >= 0 && s < seats && !seen[s] {
-			seen[s] = true
-			ranked = append(ranked, s)
+	others, rank := 0, 0 // rank: how many of the others sit before the slot
+	for s := range seats {
+		if s != slot && slices.Contains(present, s) {
+			others++
+			if s < slot {
+				rank++
+			}
 		}
 	}
-	if len(ranked) == 0 {
+	if others == 0 && !slices.Contains(present, slot) {
 		return SharedSpawnOffset(slot, extraCols)
 	}
-	if !seen[slot] {
-		ranked = append(ranked, slot)
-	}
-	sort.Ints(ranked)
-	rank := 0
-	for i, s := range ranked {
-		if s == slot {
-			rank = i
-		}
-	}
-	// The group's spawn boxes span the standard width plus a step per
-	// player after the first; the board's columns beyond that — a step per
-	// empty seat — are split evenly to either side.
-	base := (seats - len(ranked)) * step / 2
-	return base + rank*step
+	// A step of width is spare for each empty seat.
+	step := ExtraColumnsPerPlayer(extraCols)
+	return (seats-1-others)*step/2 + rank*step
 }
 
-// TeamBoardWidth returns the width of one team's shared board: the standard
-// 10 columns plus extraCols per teammate beyond the first, like the
-// cooperative board.
+// TeamBoardWidth is SharedBoardWidth for a team.
 func TeamBoardWidth(teamSize, extraCols int) int {
 	return SharedBoardWidth(teamSize, extraCols)
 }
 
-// ExtraRowsPerPlayer clamps a game's extra-rows setting to its legal range.
-// Unlike the columns, zero — the value every meta written before the field
-// carries — means exactly that: no extra rows, the standard playfield.
+// ExtraRowsPerPlayer clamps a recorded ExtraRows.
 func ExtraRowsPerPlayer(extraRows int) int {
 	return min(max(extraRows, MinExtraRows), MaxExtraRows)
 }
 
-// SharedBoardHeight returns the height (headroom + visible rows) of a board
-// shared by players seats — the cooperative board (players = PlayerCount) or
-// one team's board (players = TeamSize): the standard board the first seat
-// needs, plus extraRows for every seat after it. The headroom stays the top
-// HeadroomRows rows: the board grows downwards, so the spawn rows and the
-// top-out rule are the same on every board.
+// SharedBoardHeight is the height, headroom included, of a board shared by
+// that many seats.
 func SharedBoardHeight(players, extraRows int) int {
 	return StandardHeight + max(players-1, 0)*ExtraRowsPerPlayer(extraRows)
 }
 
-// TeamBoardHeight returns the height of one team's shared board: the standard
-// board plus extraRows per teammate beyond the first, like the cooperative
-// board.
+// TeamBoardHeight is SharedBoardHeight for a team.
 func TeamBoardHeight(teamSize, extraRows int) int {
 	return SharedBoardHeight(teamSize, extraRows)
 }
 
-// NormalizeLineGoal reads a recorded line goal: nothing (the zero value, and
-// every meta written before the field) or anything negative is "until top
-// out", and a goal is clamped to MaxLineGoal.
+// NormalizeLineGoal clamps a recorded LineGoal.
 func NormalizeLineGoal(n int) int {
 	if n <= 0 {
 		return 0
@@ -1625,69 +1168,51 @@ func GameSubjectFilter(gameID string) string {
 	return "jetris.game." + gameID + ".>"
 }
 
-// The replay archive is ONE shared file-backed stream (ReplayStream) holding
-// the full copy of every top-ranked finished game's stream. Each copied
-// message is republished under the game-scoped prefix
-// "jetris.replay.<gameID>.<original tail>" — the game ID right after the
-// prefix, so one game is exactly one subject subspace: a consumer filter
-// ReplayFilter(gameID) replays it and a Purge with the same filter deletes a
-// displaced game. Republishing means the stream stamps COPY-time timestamps,
-// so each copied message carries its ORIGINAL timestamp in the ReplayTsHeader
-// header instead — the replay viewer paces an original-speed playback from it.
-// The copy ends with a marker message on ReplayMarkerSubject; the marker is
-// what makes a replay complete and listable (ReplayMarkerFilter), so an
-// in-flight copy is never surfaced.
+// The replay stream holds a copy of each kept game's stream,
+// "jetris.game.<id>.<tail>" republished as "jetris.replay.<id>.<tail>". A
+// marker message ends each copy: until it is there, the replay does not
+// count.
 const (
 	ReplayStream = "JETRIS_REPLAY"
-	// ReplaySubjectFilter matches everything in the replay stream (stream config).
+	// ReplaySubjectFilter matches the whole stream.
 	ReplaySubjectFilter = replaySubjectPrefix + ">"
-	// ReplayMarkerFilter matches every game's copy-complete marker (listing).
+	// ReplayMarkerFilter matches every game's marker.
 	ReplayMarkerFilter = replaySubjectPrefix + "*." + replayMarkerToken
-	// ReplayTsHeader carries a copied message's ORIGINAL stream timestamp
-	// (integer nanoseconds since the Unix epoch).
+	// ReplayTsHeader carries the original timestamp, in Unix nanoseconds:
+	// the replay stream stamps its own.
 	ReplayTsHeader = "Jetris-Ts"
-	// ReplayBatchHeader carries the Nats-Batch-Id of the atomic batch a
-	// copied message committed in (absent for a plain single publish) —
-	// the original header is not copied, since the replay stream would
-	// re-validate it, so the id rides under a name of the replay's own: it
-	// is what lets the replay screen's NATS messages panel show the
-	// recording transaction by transaction.
+	// ReplayBatchHeader carries the Nats-Batch-Id the message was
+	// committed under, if any. The replay stream would act on the
+	// original header.
 	ReplayBatchHeader = "Jetris-Batch"
 
 	replaySubjectPrefix = "jetris.replay."
 	replayMarkerToken   = "done"
 )
 
-// ReplayFilter matches one archived game's whole replay subspace — the copied
-// messages plus its marker. Used as the replay consumer's filter and as the
-// purge filter when the game is displaced.
+// ReplayFilter matches one game's replay, marker included.
 func ReplayFilter(gameID string) string {
 	return replaySubjectPrefix + gameID + ".>"
 }
 
-// ReplayMarkerSubject is the copy-complete marker, published last. "done" can
-// never collide with a copied subject: game-stream tails all continue past
-// their first token (meta and countdown are single tokens, but neither is
-// "done").
+// ReplayMarkerSubject is one game's marker. No game subject has the tail
+// "done".
 func ReplayMarkerSubject(gameID string) string {
 	return replaySubjectPrefix + gameID + "." + replayMarkerToken
 }
 
-// ReplayCopySubject maps one game-stream subject to its home in the replay
-// stream: "jetris.game.<id>.<tail>" → "jetris.replay.<id>.<tail>". Returns ""
-// for a subject not under the game's prefix (never the case for messages read
-// off the game's own stream).
+// ReplayCopySubject maps a game's subject to its replay subject, "" for a
+// subject of something else.
 func ReplayCopySubject(gameID, gameSubject string) string {
-	prefix := "jetris.game." + gameID + "."
-	tail, ok := strings.CutPrefix(gameSubject, prefix)
+	tail, ok := strings.CutPrefix(gameSubject, "jetris.game."+gameID+".")
 	if !ok || tail == "" {
 		return ""
 	}
 	return replaySubjectPrefix + gameID + "." + tail
 }
 
-// GameIDFromReplayMarker extracts the game ID from a marker subject listed by
-// ReplayMarkerFilter ("" if the subject is not a marker).
+// GameIDFromReplayMarker extracts the game ID from a marker subject, "" if it
+// is not one.
 func GameIDFromReplayMarker(subject string) string {
 	tail, ok := strings.CutPrefix(subject, replaySubjectPrefix)
 	if !ok {
@@ -1700,144 +1225,99 @@ func GameIDFromReplayMarker(subject string) string {
 	return id
 }
 
-// Cooperative and competitive modes use entirely separate playfield subject
-// schemes — they are not parameterisations of a single layout and are free to
-// diverge. A given game is one mode or the other, so an engine only ever uses
-// one scheme.
-//
-// CoopCellSubject is the subject one cell (row, col) of the shared cooperative
-// board is published to. The board is shared by the whole game, so the subject
-// carries NO player token — every player publishes to and consumes from the
-// same cell subjects, and per-cell ownership lives in the payload via
-// Cell.PlayerIdx (coop never filters cells by player).
+// CoopCellSubject is the subject of one cell of the board everybody shares.
+// Who owns the cell is in the payload.
 func CoopCellSubject(gameID string, row, col int) string {
 	return "jetris.game." + gameID + ".playfield.cell." + strconv.Itoa(row) + "." + strconv.Itoa(col)
 }
 
-// CoopCellSubjectFilter is the wildcard filter matching every cell of the
-// shared cooperative board.
+// CoopCellSubjectFilter matches every cell of the shared board.
 func CoopCellSubjectFilter(gameID string) string {
 	return "jetris.game." + gameID + ".playfield.cell.>"
 }
 
-// CompetitiveCellSubject is the subject one cell (row, col) of one competitive
-// player's private board is published to. Each player owns a separate board
-// scoped by player ID.
+// CompetitiveCellSubject is the subject of one cell of a player's own board.
 func CompetitiveCellSubject(gameID, playerID string, row, col int) string {
 	return "jetris.game." + gameID + ".player." + playerID + ".playfield.cell." + strconv.Itoa(row) + "." + strconv.Itoa(col)
 }
 
-// CompetitiveCellSubjectFilter is the wildcard filter matching every cell of
-// one competitive player's board.
+// CompetitiveCellSubjectFilter matches every cell of a player's board.
 func CompetitiveCellSubjectFilter(gameID, playerID string) string {
 	return "jetris.game." + gameID + ".player." + playerID + ".playfield.cell.>"
 }
 
-// TeamCellSubject is the subject one cell (row, col) of one team's shared
-// board is published to in teams mode. Like the cooperative scheme the subject
-// carries no player token — all teammates publish to and consume from the same
-// cell subjects and per-cell ownership lives in the payload via Cell.PlayerIdx —
-// but the board is scoped by team index so the two teams' boards are disjoint.
+// TeamCellSubject is the subject of one cell of a team's board. Who owns the
+// cell is in the payload.
 func TeamCellSubject(gameID string, team, row, col int) string {
 	return "jetris.game." + gameID + ".team." + strconv.Itoa(team) + ".playfield.cell." + strconv.Itoa(row) + "." + strconv.Itoa(col)
 }
 
-// TeamCellSubjectFilter is the wildcard filter matching every cell of one
-// team's shared board.
+// TeamCellSubjectFilter matches every cell of a team's board.
 func TeamCellSubjectFilter(gameID string, team int) string {
 	return "jetris.game." + gameID + ".team." + strconv.Itoa(team) + ".playfield.cell.>"
 }
 
-// Per-board registers. Every competitive/team board carries two single-subject
-// "registers" under its playfield prefix, so the board's consumers and snapshot
-// fetches cover them with one widened filter (…playfield.>):
+// Every board that takes garbage (competitive, teams, and cooperative in a
+// survival game) has two registers, next to its cells:
 //
-//   - The GARBAGE register holds the cumulative number of garbage rows OWED to
-//     the board since game start. It is advanced by ATTACKERS (read-add-publish
-//     with per-subject CAS and a bounded retry), so simultaneous attacks
-//     serialize and converge to the exact sum. Only the latest total matters —
-//     the register is a monotonic counter, so a newer value subsumes every
-//     older one, and a late joiner or reconnecting client recovers the full
-//     amount owed from the last-per-subject snapshot fetch.
-//   - The TXN register is the exactly-once gate for every bulk board transform
-//     (garbage application, line-clear collapse, teams elimination vacate): it
-//     rides as the FIRST message of the transform's atomic batch with a
-//     per-subject CAS expectation, so of several racing appliers exactly one
-//     commits — a stale gate atomically rejects the loser's entire batch. Its
-//     payload records the cumulative rows APPLIED; the board's deficit is
-//     garbage.Total − txn.Applied.
-//
-// A cooperative board has registers only in a survival game
-// (GameMeta.Survival), where the floor rises on a clock: the crew's garbage
-// register is what the clock advances (with a write-once CAS, so of every
-// engine's clock exactly one raise lands per tick), and the crew's clears
-// take the gate like a team's. Any other cooperative board has no garbage,
-// and its clears keep the merge-retry path.
+//   - garbage: the total rows owed to the board since the start, advanced by the attackers, or the survival clock, under per-subject CAS. The latest total subsumes the others.
+//   - txn: the exactly-once gate of the bulk writes to the board. It is the first message of their atomic batch, under per-subject CAS, so of several engines racing to apply one only one commits. It holds the total rows applied: owed less applied is the deficit.
 const (
 	garbageSubjectSuffix = ".playfield.garbage"
 	txnSubjectSuffix     = ".playfield.txn"
 )
 
-// CompetitiveGarbageSubject is one competitive player's garbage (rows-owed)
-// register subject.
+// CompetitiveGarbageSubject is a player's garbage register.
 func CompetitiveGarbageSubject(gameID, playerID string) string {
 	return "jetris.game." + gameID + ".player." + playerID + garbageSubjectSuffix
 }
 
-// CompetitiveTxnSubject is one competitive player's txn (transform gate)
-// register subject.
+// CompetitiveTxnSubject is a player's txn register.
 func CompetitiveTxnSubject(gameID, playerID string) string {
 	return "jetris.game." + gameID + ".player." + playerID + txnSubjectSuffix
 }
 
-// CompetitivePlayfieldFilter matches one competitive player's whole playfield
-// namespace: every cell plus the garbage/txn registers.
+// CompetitivePlayfieldFilter matches a player's cells and registers.
 func CompetitivePlayfieldFilter(gameID, playerID string) string {
 	return "jetris.game." + gameID + ".player." + playerID + ".playfield.>"
 }
 
-// TeamGarbageSubject is one team board's garbage (rows-owed) register subject.
+// TeamGarbageSubject is a team's garbage register.
 func TeamGarbageSubject(gameID string, team int) string {
 	return "jetris.game." + gameID + ".team." + strconv.Itoa(team) + garbageSubjectSuffix
 }
 
-// TeamTxnSubject is one team board's txn (transform gate) register subject.
+// TeamTxnSubject is a team's txn register.
 func TeamTxnSubject(gameID string, team int) string {
 	return "jetris.game." + gameID + ".team." + strconv.Itoa(team) + txnSubjectSuffix
 }
 
-// TeamPlayfieldFilter matches one team board's whole playfield namespace:
-// every cell plus the garbage/txn registers.
+// TeamPlayfieldFilter matches a team's cells and registers.
 func TeamPlayfieldFilter(gameID string, team int) string {
 	return "jetris.game." + gameID + ".team." + strconv.Itoa(team) + ".playfield.>"
 }
 
-// CoopGarbageSubject is the crew's shared board's garbage (rows-owed)
-// register subject — written in a survival game only, where the rising
-// floor's clock advances it.
+// CoopGarbageSubject is the shared board's garbage register.
 func CoopGarbageSubject(gameID string) string {
 	return "jetris.game." + gameID + garbageSubjectSuffix
 }
 
-// CoopTxnSubject is the crew's shared board's txn (transform gate) register
-// subject — written in a survival game only.
+// CoopTxnSubject is the shared board's txn register.
 func CoopTxnSubject(gameID string) string {
 	return "jetris.game." + gameID + txnSubjectSuffix
 }
 
-// CoopPlayfieldFilter matches the crew's whole playfield namespace: every
-// cell plus the garbage/txn registers a survival game carries.
+// CoopPlayfieldFilter matches the shared board's cells and registers.
 func CoopPlayfieldFilter(gameID string) string {
 	return "jetris.game." + gameID + ".playfield.>"
 }
 
-// IsGarbageSubject reports whether a delivered subject is a board's garbage
-// register. Consumers branch on the register helpers BEFORE the cell parse.
+// IsGarbageSubject reports whether the subject is a garbage register.
 func IsGarbageSubject(subject string) bool {
 	return strings.HasSuffix(subject, garbageSubjectSuffix)
 }
 
-// IsTxnSubject reports whether a delivered subject is a board's txn register.
+// IsTxnSubject reports whether the subject is a txn register.
 func IsTxnSubject(subject string) bool {
 	return strings.HasSuffix(subject, txnSubjectSuffix)
 }
@@ -1850,18 +1330,14 @@ func RosterSubject(gameID, playerID string) string {
 	return "jetris.game." + gameID + ".roster." + playerID
 }
 
-// Game events are published to PER-KIND, PER-PLAYER subjects, so no event can
-// ever overwrite an unrelated one, and the payloads stay correct under any
-// retention or replay: line_clear carries the sender's CUMULATIVE totals (a
-// newer total subsumes any older one, and a full-history replay — e.g. a
-// spectator joining mid-game — folds to the same numbers) and each player
-// publishes at most one game_over. Stream order across subjects is total, so
-// every engine sees the same verdict order.
+// EventKindSubject is the subject of one kind of event of one player. The
+// game stream keeps only the latest message per subject, so a line_clear
+// carries cumulative totals.
 func EventKindSubject(gameID, kind, playerID string) string {
 	return "jetris.game." + gameID + ".events." + kind + "." + playerID
 }
 
-// EventsSubjectFilter matches every event of a game, all kinds and senders.
+// EventsSubjectFilter matches every event of a game.
 func EventsSubjectFilter(gameID string) string {
 	return "jetris.game." + gameID + ".events.>"
 }
@@ -1870,60 +1346,46 @@ func CountdownSubject(gameID string) string {
 	return "jetris.game." + gameID + ".countdown"
 }
 
-// FlashSubject and FlashSubjectFilter are CORE NATS subjects (deliberately
-// OUTSIDE the "jetris.game.<id>.>" filter the game stream captures) used to
-// broadcast a player's transient CAS-failure flash to spectators. A flash is
-// ephemeral UI feedback — it must NOT be persisted in the stream or replayed
-// on join — so it travels as fire-and-forget core pub/sub, not JetStream.
+// FlashSubject carries a player's CAS-failure flash to the spectators, over
+// core NATS: it is outside the game's subjects so that no stream keeps it.
 func FlashSubject(gameID, playerID string) string {
 	return "jetris.flash." + gameID + "." + playerID
 }
 
-// FlashSubjectFilter matches every player's flash subject for a game.
+// FlashSubjectFilter matches every player's flashes in a game.
 func FlashSubjectFilter(gameID string) string {
 	return "jetris.flash." + gameID + ".*"
 }
 
-// VoiceSubject, VoiceTeamSubject and their filters are CORE NATS subjects
-// (deliberately OUTSIDE the "jetris.game.<id>.>" filter the game stream
-// captures) carrying a player's voice frames to everyone on that game's
-// screen. Voice is the most ephemeral thing in the game — fifty packets a
-// second that mean nothing a moment later — so it must NOT be persisted or
-// replayed on join; it travels as fire-and-forget core pub/sub, as the CAS
-// flash does. Two rooms: "all" is everyone on the game's screen, spectators
-// included; "team.<t>" is one team's own room in a teams game. The sender's
-// ID is the last token, so a receiver drops its own frames by subject rather
-// than with NoEcho, which would be connection-wide.
+// VoiceSubject carries a player's voice to everyone in a game, over core
+// NATS: it is outside the game's subjects so that no stream keeps it. The
+// sender comes last, so that a receiver can drop its own frames.
 func VoiceSubject(gameID, playerID string) string {
 	return "jetris.voice." + gameID + ".all." + playerID
 }
 
-// VoiceTeamSubject is a player's voice subject in their team's room.
+// VoiceTeamSubject carries a player's voice to their team.
 func VoiceTeamSubject(gameID string, team int, playerID string) string {
 	return "jetris.voice." + gameID + ".team." + strconv.Itoa(team) + "." + playerID
 }
 
-// VoiceSubjectFilter matches every player's frames in a game's "all" room.
+// VoiceSubjectFilter matches the voice sent to everyone in a game.
 func VoiceSubjectFilter(gameID string) string {
 	return "jetris.voice." + gameID + ".all.*"
 }
 
-// VoiceTeamSubjectFilter matches every player's frames in one team's room.
+// VoiceTeamSubjectFilter matches the voice sent to one team.
 func VoiceTeamSubjectFilter(gameID string, team int) string {
 	return "jetris.voice." + gameID + ".team." + strconv.Itoa(team) + ".*"
 }
 
-// VoiceAnySubjectFilter matches every voice frame of a game, every room —
-// a spectator's subscription, who hears every team.
+// VoiceAnySubjectFilter matches all the voice of a game.
 func VoiceAnySubjectFilter(gameID string) string {
 	return "jetris.voice." + gameID + ".>"
 }
 
-// ParseVoiceSubject reads the sender and the room out of a voice subject:
-// team is -1 for the "all" room and the team index for a team room. ok is
-// false for anything that is not a well-formed voice subject. Player IDs are
-// single subject tokens (ValidatePlayerName) and game IDs are UUIDs, so the
-// tokens parse unambiguously.
+// ParseVoiceSubject returns the sender and the team a voice subject is for,
+// -1 for everyone.
 func ParseVoiceSubject(subject string) (playerID string, team int, ok bool) {
 	tokens := strings.Split(subject, ".")
 	if len(tokens) < 5 || tokens[0] != "jetris" || tokens[1] != "voice" {
@@ -1942,31 +1404,23 @@ func ParseVoiceSubject(subject string) (playerID string, team int, ok bool) {
 	return "", 0, false
 }
 
-// Lobby chat and per-game chat share the SAME stream (ChatStream) and are
-// distinguished purely by the game-ID token of the subject
-// ("jetris.chat.<gameID>"): the lobby chat uses the reserved game ID
-// LobbyChatGameID ("lobby"), a game's messages use its own ID. Game chat
-// cannot live on the game stream because game streams keep only the latest
-// message per subject.
+// The lobby's chat and the games' share the chat stream: a game stream keeps
+// only the latest message per subject.
 
 const chatSubjectPrefix = "jetris.chat."
 
-// GameChatSubject is the subject one game's chat messages are published to.
+// GameChatSubject is the subject of one game's chat.
 func GameChatSubject(gameID string) string {
 	return chatSubjectPrefix + gameID
 }
 
-// ChatSubjectFilter matches every chat subject, lobby and per-game alike
-// (stream config).
+// ChatSubjectFilter matches every chat, the lobby's included.
 const ChatSubjectFilter = chatSubjectPrefix + "*"
 
-// GameIDFromChatSubject extracts the game ID from a chat-stream subject; it
-// returns "" for the lobby chat subject.
+// GameIDFromChatSubject extracts the game ID, "" for the lobby's chat.
 func GameIDFromChatSubject(subject string) string {
-	if len(subject) > len(chatSubjectPrefix) && subject[:len(chatSubjectPrefix)] == chatSubjectPrefix {
-		if id := subject[len(chatSubjectPrefix):]; id != LobbyChatGameID {
-			return id
-		}
+	if id, ok := strings.CutPrefix(subject, chatSubjectPrefix); ok && id != LobbyChatGameID {
+		return id
 	}
 	return ""
 }
@@ -1979,117 +1433,88 @@ func LobbyGameKey(gameID string) string {
 	return "games." + gameID
 }
 
-// LobbyPinPrefix is the KV key prefix under which pinned replays live
-// ("pins.<gameID>", see ReplayPin): a key's existence is the pin. Pins are
-// lobby KV entries — written without a TTL, so they live until deleted —
-// rather than replay-stream messages, so every lobby's KV watcher sees a
-// pin and an UNPIN alike the moment it happens (a purge on a stream is
-// silent to a consumer), and an archiver reads the pin set straight off the
-// bucket when it cuts the keep set (ReplayKeepSet).
+// LobbyPinPrefix is the KV key prefix of the pinned replays. Pins have no
+// TTL.
 const LobbyPinPrefix = "pins."
 
-// LobbyPinKey is the KV key that pins one game's replay.
+// LobbyPinKey is the key whose existence pins a game's replay.
 func LobbyPinKey(gameID string) string {
 	return LobbyPinPrefix + gameID
 }
 
-// GameIDFromPinKey extracts the game ID from a pin key ("" if the key is not
-// one).
+// GameIDFromPinKey extracts the game ID, "" if the key is not a pin.
 func GameIDFromPinKey(key string) string {
-	id, ok := strings.CutPrefix(key, LobbyPinPrefix)
-	if !ok {
-		return ""
+	if id, ok := strings.CutPrefix(key, LobbyPinPrefix); ok {
+		return id
 	}
-	return id
+	return ""
 }
 
-// LobbyInviteKey is the KV key holding one player's invitation to one game.
-// A player may hold invitations to several games at once — one key per game.
-// Every lobby's KV watcher sees the whole invites.* space, so the invitee's
-// client surfaces an invitation the moment it is written AND the inviter can
-// watch its state: the key is deleted when the invitee joins (accepted) or the
-// inviter retracts it, and rewritten with Declined set when the invitee
-// declines (kept so the inviter sees the refusal until they dismiss it).
-// Player IDs cannot contain '.' (ValidatePlayerName) and game IDs are UUIDs,
-// so the two tokens parse back out unambiguously.
+// LobbyInviteKey is the key of a player's invitation to a game. It is deleted
+// when they join or the inviter retracts it, and rewritten with Declined set
+// when they decline.
 func LobbyInviteKey(inviteeID, gameID string) string {
 	return LobbyInvitePrefix(inviteeID) + gameID
 }
 
-// LobbyInvitePrefix is the KV key prefix under which all of one player's
-// pending invitations live ("invites.<playerID>.").
+// LobbyInvitePrefix is the KV key prefix of a player's invitations.
 func LobbyInvitePrefix(inviteeID string) string {
 	return "invites." + inviteeID + "."
 }
 
-// InviteTTL is how long a pending invitation stays valid; older invites are
-// ignored (the invitee may have been away from the lobby screen).
+// InviteTTL is how long an invitation is valid. It is checked by the readers:
+// the key has no TTL.
 const InviteTTL = 2 * time.Minute
 
-// Lobby events are transient core NATS notifications (deliberately NOT
-// captured by any stream — real-time signals, not state) published so every
-// lobby, human or agent, hears about lobby activity the instant it happens:
-// a game created, a player joining or leaving a game's roster, an invitation
-// sent, retracted, or declined. State still lives in the KV (listings,
-// presence, invites); the events are the low-latency "look now" pings that
-// keep player lists and invite pop-ups current between KV watcher deliveries.
+// Lobby events are core NATS pings, kept by no stream, that something
+// changed; the state itself is in the KV.
 
-// LobbyEventSubject is the subject one kind of lobby event is published to,
-// e.g. "jetris.lobby.event.game.joined".
+// LobbyEventSubject is the subject of one kind of lobby event, such as
+// "game.joined".
 func LobbyEventSubject(kind string) string {
 	return "jetris.lobby.event." + kind
 }
 
-// LobbyEventsFilter matches every lobby event subject (core NATS subscription).
+// LobbyEventsFilter matches every lobby event.
 const LobbyEventsFilter = "jetris.lobby.event.>"
 
-// The server log: a JetStream stream (LogStream, one replica, file storage)
-// every client appends to as things happen in the lobby — a player
-// connecting, disconnecting, or coming back after a dropped connection, a
-// game created, a game started once its countdown has run — and every lobby
-// reads back into its SERVER LOG tab. It is a journal, not state: nothing is
-// decided from it. Entries are kept LogMaxAge, then age out. Agents are not
-// journaled: they come and go by the dozen and create no games; the one
-// entry an agent writes is a game's start, when it happened to run the
-// countdown.
+// The server log is a journal of what happens in the lobby, for display only.
+// Agents' comings and goings are not logged.
 const (
 	LogStream        = "JETRIS_LOG"
 	LogSubjectPrefix = "jetris.log."
 	LogSubjectFilter = "jetris.log.>"
 	LogMaxAge        = 100 * 24 * time.Hour
-	// LogDuplicateWindow is how long the stream remembers a message ID: a
-	// departure that only the presence TTL reported (the client crashed) is
-	// journaled by whichever lobbies saw the key expire, all under the same
-	// ID, and the stream keeps one.
+	// LogDuplicateWindow deduplicates by message ID: every lobby that
+	// sees a player's presence expire logs the same departure.
 	LogDuplicateWindow = 2 * time.Minute
 
 	LogKindConnected    = "connected"
 	LogKindDisconnected = "disconnected"
-	LogKindReconnected  = "reconnected" // the NATS connection dropped and came back; the player never left the lobby
+	LogKindReconnected  = "reconnected" // after a dropped connection
 	LogKindGameCreated  = "game.created"
 	LogKindGameStarted  = "game.started"
 )
 
-// LogSubject is the subject one kind of server log entry is published to,
-// e.g. "jetris.log.game.created".
+// LogSubject is the subject of one kind of log entry, such as "game.created".
 func LogSubject(kind string) string {
 	return LogSubjectPrefix + kind
 }
 
-// LogEntry is the payload of every server log message.
+// LogEntry is the payload of a server log message.
 type LogEntry struct {
 	Kind        string    `json:"kind"`
 	PlayerID    string    `json:"player_id"`
 	Name        string    `json:"name"`
-	Agent       bool      `json:"agent,omitempty"`        // the player is an agent (e.g. golang-mk1)
-	GameID      string    `json:"game_id,omitempty"`      // game entries
-	Mode        GameMode  `json:"mode,omitempty"`         // game entries
-	PlayerCount int       `json:"player_count,omitempty"` // game entries: the seats
+	Agent       bool      `json:"agent,omitempty"`
+	GameID      string    `json:"game_id,omitempty"` // game entries only, as are Mode and PlayerCount
+	Mode        GameMode  `json:"mode,omitempty"`
+	PlayerCount int       `json:"player_count,omitempty"`
 	Time        time.Time `json:"time"`
-	Seq         uint64    `json:"-"` // the entry's stream sequence, stamped by the reader
+	Seq         uint64    `json:"-"` // stream sequence, set by the reader
 }
 
-// Text is the entry as a line of the server log, without its time.
+// Text is the entry as a line of the log, without its time.
 func (e LogEntry) Text() string {
 	who := e.Name
 	if e.Agent {
@@ -2111,7 +1536,7 @@ func (e LogEntry) Text() string {
 	}
 }
 
-// gameDesc is "2-player competitive game", "teams game for 4", etc.
+// gameDesc is, for instance, "2-player competitive game".
 func (e LogEntry) gameDesc() string {
 	if e.PlayerCount == 1 {
 		return "solo game"

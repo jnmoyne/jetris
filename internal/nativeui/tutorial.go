@@ -1,45 +1,24 @@
 package nativeui
 
-// The How to play tour.
+// The How to play tour: a walkthrough of the lobby, the create-game wizard, the
+// invitation picker and the game screen, a callout beside the lit part of each
+// and the rest dimmed.
 //
-// A walkthrough the lobby's "How to play" button opens: one step at a time,
-// each a few lines beside the part of the screen it is about, that part lit
-// and everything else dimmed, with Next, Back and Close (and the keys: ← →,
-// Esc). It starts in the lobby the player is in — the bar's buttons, the
-// menu column's voice controls and legend, the panel's tabs — then walks the
-// create-game wizard through a fictional game (a co-op crew of one, on
-// modern rules, by invitation), the invitation picker over a made-up
-// roster in which the player is Player 1, and ends on the game screen of
-// that game: the playfield and what flanks it, the bar's buttons, and every
-// section of the menu column down to the NATS messages switch.
+// The screens are the real ones, but nothing on them is, and nothing reaches the
+// server: the tour has its own lobby lists (tutorialLobby), picker roster and
+// transport-less engine (tutorialEngine). Its scrim takes every press, the game
+// screen's input handlers stand off while it is up (tutorialUp), and what it
+// changes is put back when it closes (tutorial.restore).
 //
-// Nothing the tour shows is real, and nothing it does reaches the server.
-// The lobby screen is the real one, with the tour's OWN lists in place of
-// the server's (tutorialLobby) so every row it points at is there whatever
-// the server holds; the wizard is the real wizard, its widgets set to the
-// tour's choices; the picker is the real picker's drawing over the tour's
-// roster (drawInvitePicker), never its handler; and the game screen is the
-// real game screen over a transport-less engine (engine.Offline) holding a
-// board that never moves. A scrim over the whole window takes every press
-// (the tour's own buttons are drawn over it), the game screen's input
-// handlers are held off while the tour is up (tutorialUp), and the switches
-// and choices the tour flips are put back the way they were when it closes
-// (tutSaved).
-//
-// Where each part is on screen is read back off the frame: every part the
-// tour can point at is drawn through tutMark, which labels the area it
-// covers (a semantic label on an empty clip), and after the frame is laid
-// out the tour runs Gio's input router over the same ops (tutorialObserve)
-// and reads every labelled area's window rectangle out of the semantic tree
-// — the same way the tests find the pad's buttons. The rectangles are a
-// frame old, which a static walkthrough never notices, and a part inside a
-// scrolling column reports its true position even off screen, so the tour
-// can scroll the column until the part is in view (tutorialScroll).
+// tutMark labels each part it can point at, and tutorialObserve reads the labels'
+// rectangles back from the finished frame, so they are one frame old. A part
+// scrolled out of view has its true position too, which tutorialScroll goes by.
 
 import (
 	"fmt"
 	"image"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -61,43 +40,41 @@ import (
 	"jetris/internal/lobby"
 )
 
-// The parts of the screens the tour can point at: what tutMark labels them
-// with. Several parts may share one id — the KEYS and TOUCH sections of the
-// legend, the two clusters of the pad — and the tour lights the union.
+// The parts tutMark labels. Of parts that share an id, the tour lights the union.
 const (
 	tutLobbyMenuBtn    = "lobby.bar.menu"
 	tutLobbyMic        = "lobby.bar.mic"
 	tutLobbyPlayersBtn = "lobby.bar.players"
 	tutLobbyChatBtn    = "lobby.bar.chat"
-	tutLobbyMenu       = "lobby.menu"    // the menu column (and the viewport its content scrolls in)
-	tutLobbyPlayers    = "lobby.players" // the players column, or the strip it becomes
-	tutLobbyChat       = "lobby.chat"    // the chat strip
-	tutVoice           = "voice"         // the VOICE section, in the lobby's menu and the game's alike
-	tutControls        = "controls"      // the KEYS and TOUCH legend, likewise
+	tutLobbyMenu       = "lobby.menu"    // the menu column, the viewport of what scrolls in it
+	tutLobbyPlayers    = "lobby.players" // the players column or strip
+	tutLobbyChat       = "lobby.chat"
+	tutVoice           = "voice"    // the VOICE section of either menu
+	tutControls        = "controls" // the KEYS and TOUCH legends, likewise
 	tutLobbyTabGames   = "lobby.tab.games"
 	tutLobbyTabHistory = "lobby.tab.history"
 	tutLobbyTabLog     = "lobby.tab.log"
-	tutHistoryActions  = "history.actions" // View board and Replay on the tour's own history row
-	tutLobbyQuit       = "lobby.quit"      // Disconnect, on the lobby's button line
+	tutHistoryActions  = "history.actions" // on the tour's own history row
+	tutLobbyQuit       = "lobby.quit"      // Disconnect
 	tutCreateBtn       = "lobby.create"
 	tutHowToPlayBtn    = "lobby.howto"
 	tutWizard          = "wizard"
 	tutPicker          = "picker"
 	tutPickerSelf      = "picker.self"
 	tutPickerOthers    = "picker.others"
-	tutGameReady       = "game.ready" // the TAP WHEN READY bar over the board, before the start
+	tutGameReady       = "game.ready" // the TAP WHEN READY bar
 	tutGameBoard       = "game.board"
 	tutGameHold        = "game.hold"
 	tutGameNext        = "game.next"
 	tutGameStrip       = "game.strip"
 	tutGamePad         = "game.pad"      // the D-pad
-	tutGamePadFace     = "game.pad.face" // the face buttons: its own part, so the two clusters light apart
+	tutGamePadFace     = "game.pad.face" // the face buttons
 	tutGameChat        = "game.chat"
 	tutGameBarMenu     = "game.bar.menu"
 	tutGameBarMic      = "game.bar.mic"
 	tutGameBarPad      = "game.bar.pad"
 	tutGameBarChat     = "game.bar.chat"
-	tutHUDColumn       = "hud.column" // the menu column's viewport
+	tutHUDColumn       = "hud.column" // the menu column, a viewport too
 	tutHUDStats        = "hud.stats"
 	tutHUDMsgs         = "hud.msgs"
 	tutNatsPanel       = "game.natspanel"
@@ -106,22 +83,20 @@ const (
 	tutHUDARR          = "hud.arr"
 	tutHUDSDF          = "hud.sdf"
 	tutHUDGuard        = "hud.guard"
-	tutGameBack        = "game.back" // Back to Lobby, on the game screen's button line
+	tutGameBack        = "game.back" // Back to Lobby
 )
 
-// tutLabelPrefix keeps the tour's labels apart from the screens' own
-// (playfieldLabel, the pad arms') in the semantic tree.
+// tutLabelPrefix keeps the tour's labels apart from the screens' own.
 const tutLabelPrefix = "tut:"
 
-// The tour's fictional game and the history row it points at.
 const (
 	tutGameID    = "tour-coop"
-	tutArchiveID = "tour-top"
+	tutArchiveID = "tour-top" // the history row the tour points at
 	tutSelfName  = "Player 1"
 )
 
-// tutScene is what stands under the tour's callout: the lobby, the wizard
-// over it, the picker over it, or the game screen.
+// tutScene is what stands under the callout; the wizard and the picker are over
+// the lobby.
 type tutScene int
 
 const (
@@ -131,136 +106,94 @@ const (
 	tutSceneGame
 )
 
-// tutStep is one stop of the tour.
 type tutStep struct {
 	scene   tutScene
 	title   string
 	body    string
-	targets []string // the parts lit, as one rectangle; none lights nothing and centres the callout
-	// prep puts the scene in the state the step shows — the tab, the columns,
-	// the wizard's step and choices — every frame, so nothing else can move
-	// it meanwhile.
+	targets []string // the parts lit; with none the callout is centered
+	// prep puts the scene in the step's state, every frame.
 	prep func(a *App)
-	// scroll names the list the target scrolls in and the part that is its
-	// viewport, for a target inside a column taller than the screen.
+	// scroll is the list the target scrolls in and the part that is its viewport.
 	scroll func(a *App) (*widget.List, string)
 }
 
-// tutorial is the tour's state: off while step is 0.
 type tutorial struct {
-	step  int
+	step  int // from 1; 0 while the tour is closed
 	steps []tutStep
-	scene tutScene // the scene set up right now (tutorialSetScene)
-	at    time.Time
+	scene tutScene  // as set up now (tutorialSetScene)
+	at    time.Time // when it opened: the fixtures' clock
 
-	// rects are the marked parts' window rectangles, read off the frame
-	// before (tutorialObserve); router is the reader.
-	rects  map[string]image.Rectangle
-	router input.Router
-	// scrollWant/scrollStuck: the offset the last scroll nudge asked for,
-	// and that the list would not take it — the target is as far in view
-	// as the column allows, and the nudging stops.
-	scrollWant  int
-	scrollStuck bool
+	rects  map[string]image.Rectangle // the marked parts, in the window (tutorialObserve)
+	router input.Router               // reads them
+
+	scrollWant  int  // the offset the last scroll nudge asked for
+	scrollStuck bool // the list went no further: the nudging is over
 
 	tag                        int // the scrim's pointer area and the keys' focus
 	nextBtn, backBtn, closeBtn widget.Clickable
 
-	me       string                   // the player's ID: the fixtures seat it as Player 1
-	eng      *engine.Engine           // the game scene's engine (engine.Offline): the game a while in
-	engReady *engine.Engine           // the same game before its start: an empty board under the READY bar
-	preStart bool                     // the step shows the game before its start (tutorialGameState)
-	picker   map[string]*inviteChoice // the picker scene's roster
-	saved    tutSaved
+	me       string         // the player's ID
+	eng      *engine.Engine // the game scene's, a while in
+	engReady *engine.Engine // and before its start
+	preStart bool           // which of the two the step shows
+	picker   map[string]*inviteChoice
+	restore  []func() // puts back what the tour changes
 }
 
-// tutSaved is what the tour changes and puts back when it closes.
-type tutSaved struct {
-	lobbyTab                           string
-	lobbyMenu, lobbyPlayers, lobbyChat bool
-	hud, pad, chat, opp                bool
-	showMsgs                           bool
-	lobbyMenuPos, hudPos               layout.Position
-	boards, kind, length, goal         string // the wizard's game type, scoring kind, game length and line goal
-	rules, join, count                 string
-}
-
-// tutorialUp reports whether the tour is showing.
 func (a *App) tutorialUp() bool { return a.tut.step != 0 }
 
-// tutorialScene is the scene the tour has set up, tutSceneLobby while it is
-// off.
-func (a *App) tutorialScene() tutScene {
-	if !a.tutorialUp() {
-		return tutSceneLobby
-	}
-	return a.tut.scene
-}
+// tutorialScene is the scene that is set up, tutSceneLobby while the tour is closed.
+func (a *App) tutorialScene() tutScene { return a.tut.scene }
 
-// tutorialStep is the current step (the tour is up).
+// tutorialStep is the current step. The tour must be up.
 func (a *App) tutorialStep() tutStep { return a.tut.steps[a.tut.step-1] }
 
-// startTutorial opens the tour on its first step, from the lobby.
+// keep is a function that sets *p back to its value now.
+func keep[T any](p *T) func() {
+	v := *p
+	return func() { *p = v }
+}
+
+// startTutorial opens the tour, from the lobby.
 func (a *App) startTutorial() {
 	lb := a.getLobby()
 	if lb == nil || a.tutorialUp() {
 		return
 	}
 	t := &a.tut
-	if t.steps == nil {
-		t.steps = tutorialSteps()
-	}
+	t.steps, t.step = tutorialSteps(), 1
 	t.at = time.Now()
 	t.me = lb.PlayerID()
-	t.rects = nil
-	t.eng, t.engReady, t.preStart = nil, nil, false
 	t.picker = tutorialPicker()
-	t.saved = tutSaved{
-		lobbyTab:  a.lobbyTab,
-		lobbyMenu: a.lobbyMenuShown, lobbyPlayers: a.lobbyPlayersShown, lobbyChat: a.lobbyChatShown,
-		hud: a.hudShown, pad: a.padShown, chat: a.chatShown, opp: a.oppShown,
-		showMsgs:     a.showMsgs.Value,
-		lobbyMenuPos: a.lobbyMenuList.Position, hudPos: a.hudList.Position,
-		boards: a.boardsEnum.Value, kind: a.singleKindEnum.Value, length: a.lengthEnum.Value, goal: a.lineGoalEd.Text(),
-		rules: a.rulesEnum.Value, join: a.createJoinEnum.Value, count: a.countEd.Text(),
+	count := a.countEd.Text()
+	t.restore = []func(){
+		keep(&a.lobbyTab), keep(&a.lobbyMenuShown), keep(&a.lobbyPlayersShown), keep(&a.lobbyChatShown),
+		keep(&a.hudShown), keep(&a.padShown), keep(&a.chatShown), keep(&a.oppShown), keep(&a.showMsgs.Value),
+		keep(&a.lobbyMenuList.Position), keep(&a.hudList.Position),
+		keep(&a.boardsEnum.Value), keep(&a.singleKindEnum.Value), keep(&a.lengthEnum.Value),
+		keep(&a.rulesEnum.Value), keep(&a.createJoinEnum.Value),
+		func() { a.countEd.SetText(count) },
 	}
-	t.scene = tutSceneLobby
-	t.step = 1
-	a.tutorialSetScene(t.steps[0].scene)
 	a.invalidate()
 }
 
-// endTutorial closes the tour and puts back what it changed.
 func (a *App) endTutorial() {
 	t := &a.tut
 	if !a.tutorialUp() {
 		return
 	}
 	a.tutorialSetScene(tutSceneLobby)
-	s := t.saved
-	a.lobbyTab = s.lobbyTab
-	a.lobbyMenuShown, a.lobbyPlayersShown, a.lobbyChatShown = s.lobbyMenu, s.lobbyPlayers, s.lobbyChat
-	a.hudShown, a.padShown, a.chatShown, a.oppShown = s.hud, s.pad, s.chat, s.opp
-	a.showMsgs.Value = s.showMsgs
-	a.lobbyMenuList.Position, a.hudList.Position = s.lobbyMenuPos, s.hudPos
-	a.boardsEnum.Value, a.singleKindEnum.Value, a.lengthEnum.Value = s.boards, s.kind, s.length
-	a.rulesEnum.Value, a.createJoinEnum.Value = s.rules, s.join
-	if a.countEd.Text() != s.count {
-		a.countEd.SetText(s.count)
-	}
-	if a.lineGoalEd.Text() != s.goal {
-		a.lineGoalEd.SetText(s.goal)
+	for _, f := range t.restore {
+		f()
 	}
 	t.step = 0
 	t.eng, t.engReady, t.preStart = nil, nil, false
-	t.picker = nil
+	t.picker, t.restore = nil, nil
 	t.rects = nil
 	a.invalidate()
 }
 
-// tutorialGo moves the tour to step n: past the last step it closes, before
-// the first it stays. A change of scene tears the old one down and sets the
-// new one up.
+// tutorialGo moves the tour to step n; past the last it closes.
 func (a *App) tutorialGo(n int) {
 	t := &a.tut
 	if n > len(t.steps) {
@@ -276,7 +209,7 @@ func (a *App) tutorialGo(n int) {
 	a.tutorialSetScene(t.steps[n-1].scene)
 }
 
-// tutorialSetScene leaves the scene set up now and sets up s.
+// tutorialSetScene takes the scene that is up down and sets up s.
 func (a *App) tutorialSetScene(s tutScene) {
 	t := &a.tut
 	if s == t.scene {
@@ -301,61 +234,44 @@ func (a *App) tutorialSetScene(s tutScene) {
 	}
 }
 
-// tutorialEnterGame sets the game screen's scalars up for the tour's game —
-// what startGameScreen sets for a real one, with a.eng left alone: the
-// tour's engine is its own (tutorialScene picks the screen), so nothing that
-// acts on a live game can mistake it for one.
+// tutorialEnterGame sets the game screen up as startGameScreen does, but leaves
+// a.eng alone: nothing that acts on a live game can take the tour's for one.
+// tutorialGameState does the rest.
 func (a *App) tutorialEnterGame() {
 	t := &a.tut
 	if t.eng == nil {
 		t.eng, t.engReady = tutorialEngine(t.me, true), tutorialEngine(t.me, false)
 	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.resetGame()
 	a.gamePlayers = []lobby.PlayerSummary{{PlayerID: t.me, Name: tutSelfName, Ready: true}}
-	a.readyPlayers = a.gamePlayers
-	a.score, a.level = 3400, 2
-	a.teamScores, a.teamLevels = nil, nil
-	a.rtt = 23 * time.Millisecond
-	a.gameStatus = string(config.GameStatusInProgress)
-	a.countdown = -1
-	a.gameOver, a.won = false, false
-	a.fireworks = nil
-	a.decidedAt, a.liveRank, a.liveOf, a.liveRankFinal = time.Time{}, 0, 0, false
-	a.confirmLeave = false
-	a.myReady = true
-	a.resetBoardFX()
 	a.msgLog = tutorialStreamMsgs()
-	a.resetMsgGroups()
-	a.mu.Unlock()
 }
 
-// tutorialGameState puts the game scene before its start (preStart: the
-// game created, nobody ready, the empty board under the READY bar) or a
-// while in (in progress, the stack on the board) — the step's prep, every
-// frame.
+// tutorialGameState puts the game scene before the game's start or a while in.
 func (a *App) tutorialGameState(preStart bool) {
 	t := &a.tut
 	t.preStart = preStart
-	status, ready := string(config.GameStatusInProgress), true
+	status := string(config.GameStatusInProgress)
 	if preStart {
-		status, ready = string(config.GameStatusCreated), false
+		status = string(config.GameStatusCreated)
 	}
 	a.mu.Lock()
-	if a.gameStatus != status {
-		a.gameStatus = status
-		a.myReady = ready
-		a.readyPlayers = []lobby.PlayerSummary{{PlayerID: t.me, Name: tutSelfName, Ready: ready}}
-		// Nothing scored and no round trip measured before the start.
-		a.score, a.level, a.rtt = 3400, 2, 23*time.Millisecond
-		if preStart {
-			a.score, a.level, a.rtt = 0, 0, 0
-		}
+	defer a.mu.Unlock()
+	if a.gameStatus == status {
+		return
 	}
-	a.mu.Unlock()
+	a.gameStatus = status
+	a.myReady = !preStart
+	a.readyPlayers = []lobby.PlayerSummary{{PlayerID: t.me, Name: tutSelfName, Ready: a.myReady}}
+	a.score, a.level, a.rtt = 3400, 2, 23*time.Millisecond
+	if preStart {
+		a.score, a.level, a.rtt = 0, 0, 0
+	}
 }
 
-// gameEngine is the engine the game scene stands on: the game before its
-// start or a while in, as the step has it.
+// gameEngine is the engine the game scene stands on.
 func (t *tutorial) gameEngine() *engine.Engine {
 	if t.preStart {
 		return t.engReady
@@ -363,33 +279,16 @@ func (t *tutorial) gameEngine() *engine.Engine {
 	return t.eng
 }
 
-// tutorialLeaveGame clears them again, as returnToLobby does.
 func (a *App) tutorialLeaveGame() {
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.resetGame()
 	a.gamePlayers, a.readyPlayers = nil, nil
-	a.score, a.level = 0, 0
-	a.teamScores, a.teamLevels = nil, nil
-	a.rtt = 0
-	a.gameStatus = ""
-	a.countdown = -1
-	a.gameOver, a.won = false, false
-	a.fireworks = nil
-	a.decidedAt, a.liveRank, a.liveOf, a.liveRankFinal = time.Time{}, 0, 0, false
-	a.confirmLeave = false
-	a.myReady = false
-	a.resetBoardFX()
-	a.msgLog = nil
-	a.msgShow = false
-	a.resetMsgGroups()
-	a.mu.Unlock()
+	a.myReady, a.msgShow = false, false
 }
 
-// --- the frame ---
-
-// tutorialUpdate runs at the top of the frame, before any screen is laid
-// out: the tour's buttons and keys, its hold on the keyboard, the step's
-// scene, and the scroll that brings the step's target into view — so the
-// frame draws the step as it is after the click, not before.
+// tutorialUpdate takes the tour's input and sets its step up, before any screen is
+// laid out.
 func (a *App) tutorialUpdate(gtx C) {
 	t := &a.tut
 	if !a.tutorialUp() {
@@ -409,23 +308,18 @@ func (a *App) tutorialUpdate(gtx C) {
 	for t.closeBtn.Clicked(gtx) {
 		closeIt = true
 	}
-	for {
-		ev, ok := gtx.Event(
-			key.FocusFilter{Target: &t.tag},
-			key.Filter{Focus: &t.tag, Name: key.NameEscape},
-			key.Filter{Focus: &t.tag, Name: key.NameRightArrow},
-			key.Filter{Focus: &t.tag, Name: key.NameReturn},
-			key.Filter{Focus: &t.tag, Name: key.NameEnter},
-			key.Filter{Focus: &t.tag, Name: key.NameSpace},
-			key.Filter{Focus: &t.tag, Name: key.NameLeftArrow},
-			key.Filter{Focus: &t.tag, Name: key.NameDeleteBackward},
-			pointer.Filter{Target: &t.tag, Kinds: pointer.Press | pointer.Release | pointer.Scroll},
-		)
-		if !ok {
-			break
-		}
-		ke, ok := ev.(key.Event)
-		if !ok || ke.State != key.Press {
+	for ke := range drain[key.Event](gtx,
+		key.FocusFilter{Target: &t.tag},
+		key.Filter{Focus: &t.tag, Name: key.NameEscape},
+		key.Filter{Focus: &t.tag, Name: key.NameRightArrow},
+		key.Filter{Focus: &t.tag, Name: key.NameReturn},
+		key.Filter{Focus: &t.tag, Name: key.NameEnter},
+		key.Filter{Focus: &t.tag, Name: key.NameSpace},
+		key.Filter{Focus: &t.tag, Name: key.NameLeftArrow},
+		key.Filter{Focus: &t.tag, Name: key.NameDeleteBackward},
+		pointer.Filter{Target: &t.tag, Kinds: pointer.Press | pointer.Release | pointer.Scroll},
+	) {
+		if ke.State != key.Press {
 			continue
 		}
 		switch ke.Name {
@@ -449,23 +343,18 @@ func (a *App) tutorialUpdate(gtx C) {
 	case back:
 		a.tutorialGo(t.step - 1)
 	}
-	// The keys are the tour's while it is up: the chat's editor, the board,
-	// nothing else gets them. Asked for every frame until it holds — the
-	// focus filter above is what makes the tag focusable, and a filter
-	// counts from the frame after it is first registered.
+	// The keys are the tour's while it is up. Asked for until it holds: the
+	// focus filter above counts only from the frame after its first.
 	if !gtx.Focused(&t.tag) {
 		gtx.Execute(key.FocusCmd{Tag: &t.tag})
 	}
 	st := a.tutorialStep()
-	if st.prep != nil {
-		st.prep(a)
-	}
+	st.prep(a)
 	a.tutorialScroll(gtx, st)
 }
 
-// tutorialScroll nudges the step's list until the target is inside its
-// viewport, a part of the way each frame, and gives up where the list will
-// not go further.
+// tutorialScroll moves the step's list a part of the way each frame until the
+// target is in its viewport, or the list goes no further.
 func (a *App) tutorialScroll(gtx C, st tutStep) {
 	t := &a.tut
 	if st.scroll == nil || t.scrollStuck {
@@ -473,9 +362,7 @@ func (a *App) tutorialScroll(gtx C, st tutStep) {
 	}
 	lst, viewport := st.scroll(a)
 	if t.scrollWant != 0 && lst.Position.Offset != t.scrollWant {
-		// The list clamped the last nudge: the target is as far in as the
-		// column can bring it.
-		t.scrollStuck = true
+		t.scrollStuck = true // the list clamped the last nudge
 		return
 	}
 	vr, ok := t.rects[viewport]
@@ -505,71 +392,46 @@ func (a *App) tutorialScroll(gtx C, st tutStep) {
 	animate(gtx)
 }
 
-// tutorialTargets is the step's parts on screen, as the frame before drew
-// them: one rectangle per part found, parts that overlap merged into one.
+// tutorialTargets is the step's parts on screen, those that overlap as one.
 func (a *App) tutorialTargets(st tutStep) []image.Rectangle {
 	var rs []image.Rectangle
 	for _, id := range st.targets {
-		if r, ok := a.tut.rects[id]; ok && !r.Empty() {
+		if r, ok := a.tut.rects[id]; ok {
 			rs = append(rs, r)
 		}
 	}
 	return mergeRects(rs)
 }
 
-// tutorialTarget is the step's target as one rectangle — the union of its
-// parts — and whether any was found: what the scroll and the callout's
-// placing go by.
+// tutorialTarget is the union of the step's parts, and whether any is on screen.
 func (a *App) tutorialTarget(st tutStep) (image.Rectangle, bool) {
 	return unionRects(a.tutorialTargets(st))
 }
 
-// mergeRects folds every pair of overlapping rectangles into their union,
-// until none overlap.
+// mergeRects replaces overlapping rectangles by their union until none overlap.
 func mergeRects(rs []image.Rectangle) []image.Rectangle {
-	for merged := true; merged; {
-		merged = false
-	outer:
-		for i := range rs {
-			for j := i + 1; j < len(rs); j++ {
-				if rs[i].Overlaps(rs[j]) {
-					rs[i] = rs[i].Union(rs[j])
-					rs = append(rs[:j], rs[j+1:]...)
-					merged = true
-					break outer
-				}
+	for i := range rs {
+		for j := i + 1; j < len(rs); j++ {
+			if rs[i].Overlaps(rs[j]) {
+				rs[i] = rs[i].Union(rs[j])
+				return mergeRects(slices.Delete(rs, j, j+1))
 			}
 		}
 	}
 	return rs
 }
 
-// unionRects is the rectangle covering rs, and whether there was one.
+// unionRects is the rectangle covering rs, and whether there are any.
 func unionRects(rs []image.Rectangle) (image.Rectangle, bool) {
-	if len(rs) == 0 {
-		return image.Rectangle{}, false
-	}
-	u := rs[0]
-	for _, r := range rs[1:] {
+	var u image.Rectangle
+	for _, r := range rs {
 		u = u.Union(r)
 	}
-	return u, true
+	return u, len(rs) > 0
 }
 
-// overlapsAny reports whether r covers any of rs.
-func overlapsAny(r image.Rectangle, rs []image.Rectangle) bool {
-	for _, o := range rs {
-		if r.Overlaps(o) {
-			return true
-		}
-	}
-	return false
-}
-
-// tutorialObserve reads the marked parts' rectangles off the frame just
-// laid out: the ops are run through the tour's own input router and the
-// semantic tree walked for the tour's labels (tutMark). Called from the
-// window loop after the layout, while the tour is up.
+// tutorialObserve reads the marked parts' rectangles off a finished frame, by
+// running its ops through a router of the tour's own and walking the semantic tree.
 func (a *App) tutorialObserve(ops *op.Ops) {
 	t := &a.tut
 	if !a.tutorialUp() {
@@ -581,11 +443,7 @@ func (a *App) tutorialObserve(ops *op.Ops) {
 	walk = func(nodes []input.SemanticNode) {
 		for _, n := range nodes {
 			if id, ok := strings.CutPrefix(n.Desc.Label, tutLabelPrefix); ok && !n.Desc.Bounds.Empty() {
-				if r, seen := rects[id]; seen {
-					rects[id] = r.Union(n.Desc.Bounds)
-				} else {
-					rects[id] = n.Desc.Bounds
-				}
+				rects[id] = rects[id].Union(n.Desc.Bounds)
 			}
 			walk(n.Children)
 		}
@@ -594,10 +452,8 @@ func (a *App) tutorialObserve(ops *op.Ops) {
 	t.rects = rects
 }
 
-// tutMark lays w out and labels the area it covers with id, for the tour to
-// find on screen (tutorialObserve). The label rides on an empty clip the
-// size of w, pushed and popped before w is drawn, so nothing about w — its
-// shadow past its edge, its own input areas — is clipped or covered.
+// tutMark lays w out and labels its area with id. The label is on an empty clip
+// under w, which so neither clips w's shadow nor covers its input.
 func (a *App) tutMark(gtx C, id string, w layout.Widget) D {
 	macro := op.Record(gtx.Ops)
 	dims := w(gtx)
@@ -609,13 +465,13 @@ func (a *App) tutMark(gtx C, id string, w layout.Widget) D {
 	return dims
 }
 
-// tutMarked is tutMark as a widget, for a Flex child.
+// tutMarked is tutMark as a widget.
 func (a *App) tutMarked(id string, w layout.Widget) layout.Widget {
 	return func(gtx C) D { return a.tutMark(gtx, id, w) }
 }
 
-// tutorialHistoryMark is the id the history row for rec carries on its
-// actions: the tour's own row, and no other.
+// tutorialHistoryMark is the id on the actions of rec's history row, if it is the
+// tour's.
 func tutorialHistoryMark(rec config.ArchiveRecord) string {
 	if rec.GameID == tutArchiveID {
 		return tutHistoryActions
@@ -623,14 +479,8 @@ func tutorialHistoryMark(rec config.ArchiveRecord) string {
 	return ""
 }
 
-// --- the overlay ---
-
-// tutorialOverlay is drawn last, over the screen: the picker scene's modal
-// where the step is in it, then the tour's own layer — the scrim with the
-// target cut out of it, the ring around the target, and the callout beside
-// it. The scrim is a pointer area, so every press under the callout is the
-// tour's and nothing under the scrim gets one; the callout's buttons are
-// drawn after it and take their own.
+// tutorialOverlay is drawn over the screen: the picker if the scene is it, the
+// scrim, which takes every press, with the target cut out, and the callout.
 func (a *App) tutorialOverlay(gtx C) {
 	t := &a.tut
 	if !a.tutorialUp() {
@@ -656,8 +506,6 @@ func (a *App) tutorialOverlay(gtx C) {
 		return D{Size: full.Max}
 	})
 	if len(holes) > 0 {
-		// The ring around each lit part: pulsing between the gold and the
-		// accent, a softer band outside it.
 		phase := float64(gtx.Now.UnixNano()%int64(1200*time.Millisecond)) / float64(1200*time.Millisecond)
 		mix := 0.5 + 0.5*math.Sin(2*math.Pi*phase)
 		ring := lerpColor(colGold, colAccent, mix)
@@ -667,14 +515,13 @@ func (a *App) tutorialOverlay(gtx C) {
 		}
 		gtx.Execute(op.InvalidateCmd{At: gtx.Now.Add(40 * time.Millisecond)})
 	} else if len(st.targets) > 0 {
-		animate(gtx) // the target is not on the frame before: look again once it is
+		animate(gtx) // the last frame did not have the target yet
 	}
 	a.tutorialCallout(gtx, st, holes)
 }
 
-// tutorialScrim dims full but for the holes: one path, the window's outline
-// wound one way and every hole's the other, filled by the non-zero winding
-// rule — so the holes, which never overlap (mergeRects), are left out.
+// tutorialScrim dims full but for the holes, which must not overlap: they are
+// wound the other way, and the fill is by non-zero winding.
 func tutorialScrim(ops *op.Ops, full image.Rectangle, holes []image.Rectangle, col colorN) {
 	var p clip.Path
 	p.Begin(ops)
@@ -700,20 +547,15 @@ func tutorialScrim(ops *op.Ops, full image.Rectangle, holes []image.Rectangle, c
 	paint.Fill(ops, col)
 }
 
-// tutorialCallout is the step's box: the tour's header and the step count,
-// the title, the text, and the buttons — laid out at the width the room
-// beside the lit parts allows and placed there (tutorialPlace). Where no
-// box of that width fits beside them, a wider and so shorter one is tried
-// before the box goes over them.
+// tutorialCallout lays the step's box out where tutorialPlace has it: narrower if
+// that fits it beside the lit parts, or as wide as the window, and so shorter, if
+// that does.
 func (a *App) tutorialCallout(gtx C, st tutStep, holes []image.Rectangle) {
-	t := &a.tut
 	win := image.Rectangle{Max: gtx.Constraints.Max}
 	gap := gtx.Dp(14)
 	want, floor := modalW(gtx, 420), modalW(gtx, 300)
 	w := want
 	if target, has := unionRects(holes); has {
-		// Narrower where a narrower box would fit beside the target and the
-		// full one would not.
 		if band := max(win.Max.X-target.Max.X, target.Min.X-win.Min.X) - 2*gap; band < want && band >= floor {
 			w = band
 		}
@@ -722,7 +564,7 @@ func (a *App) tutorialCallout(gtx C, st tutStep, holes []image.Rectangle) {
 		macro := op.Record(gtx.Ops)
 		cgtx := gtx
 		cgtx.Constraints = layout.Constraints{Max: image.Pt(w, gtx.Constraints.Max.Y)}
-		dims := a.tutorialBox(cgtx, st, t.step, len(t.steps))
+		dims := a.tutorialBox(cgtx, st)
 		pos, clean := tutorialPlace(win, holes, dims.Size, gap)
 		return pos, macro.Stop(), clean
 	}
@@ -736,12 +578,9 @@ func (a *App) tutorialCallout(gtx C, st tutStep, holes []image.Rectangle) {
 	call.Add(gtx.Ops)
 }
 
-// tutorialPlace is where a callout of size goes: beside the lit parts — to
-// their right, their left, under them, over them, the first that fits the
-// window without covering any — and, where none does, along the bottom of
-// the window, or the top where the parts are what is at the bottom; with
-// nothing lit, the middle. clean reports a placing that covers none of
-// them.
+// tutorialPlace is where a callout of size goes: beside the lit parts if it fits
+// there, else along the bottom of the window, or the top if they are at the
+// bottom; in the middle with nothing lit. clean reports that it covers none.
 func tutorialPlace(win image.Rectangle, holes []image.Rectangle, size image.Point, gap int) (pos image.Point, clean bool) {
 	inner := win.Inset(gap)
 	clampX := func(x int) int { return min(max(x, inner.Min.X), max(inner.Min.X, inner.Max.X-size.X)) }
@@ -750,10 +589,8 @@ func tutorialPlace(win image.Rectangle, holes []image.Rectangle, size image.Poin
 	if !has {
 		return image.Pt(clampX((win.Dx()-size.X)/2), clampY((win.Dy()-size.Y)/2)), true
 	}
-	fits := func(p image.Point) bool {
-		r := image.Rectangle{Min: p, Max: p.Add(size)}
-		return r.In(inner) && !overlapsAny(r, holes)
-	}
+	at := func(p image.Point) image.Rectangle { return image.Rectangle{Min: p, Max: p.Add(size)} }
+	covers := func(p image.Point) bool { return slices.ContainsFunc(holes, at(p).Overlaps) }
 	beside := func(r image.Rectangle) []image.Point {
 		return []image.Point{
 			{r.Max.X + gap, clampY(r.Min.Y)},
@@ -762,34 +599,30 @@ func tutorialPlace(win image.Rectangle, holes []image.Rectangle, size image.Poin
 			{clampX(r.Min.X), r.Min.Y - gap - size.Y},
 		}
 	}
-	// Beside all of them together first — never between two of them — then
-	// beside any one of them.
+	// Beside all of them together first, then beside any one.
 	cands := beside(target)
-	if len(holes) > 1 {
-		for _, h := range holes {
-			cands = append(cands, beside(h)...)
-		}
+	for _, h := range holes {
+		cands = append(cands, beside(h)...)
 	}
 	for _, p := range cands {
-		if fits(p) {
+		if at(p).In(inner) && !covers(p) {
 			return p, true
 		}
 	}
 	p := image.Pt(clampX((win.Dx()-size.X)/2), inner.Max.Y-size.Y)
-	if r := (image.Rectangle{Min: p, Max: p.Add(size)}); overlapsAny(r, holes) && target.Min.Y > win.Dy()/2 {
+	if covers(p) && target.Min.Y > win.Dy()/2 {
 		p.Y = inner.Min.Y
 	}
-	p = image.Pt(clampX(p.X), clampY(p.Y))
-	return p, !overlapsAny(image.Rectangle{Min: p, Max: p.Add(size)}, holes)
+	p.Y = clampY(p.Y)
+	return p, !covers(p)
 }
 
-// tutorialBox is the callout itself, at its own size within the width it is
-// given.
-func (a *App) tutorialBox(gtx C, st tutStep, step, total int) D {
+// tutorialBox is the callout, at its own size.
+func (a *App) tutorialBox(gtx C, st tutStep) D {
 	t := &a.tut
 	gtx.Constraints.Min = image.Point{}
 	nextLabel := "Next"
-	if step == total {
+	if t.step == len(t.steps) {
 		nextLabel = "Finish"
 	}
 	return hardShadow(gtx, func(gtx C) D {
@@ -800,7 +633,7 @@ func (a *App) tutorialBox(gtx C, st tutStep, step, total int) D {
 						layout.Rigid(func(gtx C) D {
 							return layout.Flex{Alignment: layout.Baseline}.Layout(gtx,
 								layout.Flexed(1, a.pixel(unit.Sp(8), "HOW TO PLAY", colMuted).Layout),
-								layout.Rigid(a.pixel(unit.Sp(8), fmt.Sprintf("%d / %d", step, total), colMuted).Layout),
+								layout.Rigid(a.pixel(unit.Sp(8), fmt.Sprintf("%d / %d", t.step, len(t.steps)), colMuted).Layout),
 							)
 						}),
 						layout.Rigid(spacer(8)),
@@ -818,7 +651,7 @@ func (a *App) tutorialBox(gtx C, st tutStep, step, total int) D {
 									})
 								}),
 								layout.Rigid(func(gtx C) D {
-									if step == 1 {
+									if t.step == 1 {
 										return D{}
 									}
 									return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
@@ -835,16 +668,9 @@ func (a *App) tutorialBox(gtx C, st tutStep, step, total int) D {
 	})
 }
 
-// --- the fixtures ---
-
-// tutorialLobby is the lobby the tour shows in place of the server's: three
-// games on offer, a lobby full of players, a history with a top game in it,
-// and a server log — every row the tour points at, whatever the server has.
-// The presence lists the player as Player 1, under their own ID.
+// tutorialLobby is the lobby's lists as the tour has them, the player as Player 1.
 func (a *App) tutorialLobby() (games map[string]lobby.GameListing, players map[string]lobby.PlayerPresence, archives []config.ArchiveRecord, log []config.LogEntry) {
-	t := &a.tut
-	at := t.at
-	me := t.me
+	at, me := a.tut.at, a.tut.me
 	games = map[string]lobby.GameListing{
 		"tour-open": {
 			GameID: "tour-open", Mode: config.ModeCooperative, Status: config.GameStatusCreated, PlayerCount: 3,
@@ -918,14 +744,11 @@ func (a *App) tutorialLobby() (games map[string]lobby.GameListing, players map[s
 	return games, players, archives, log
 }
 
-// tutorialHasReplay / tutorialTopRanked stand in for the lobby's HasReplay
-// and IsTopRanked over the tour's history: its top game has both.
+// The lobby's HasReplay and IsTopRanked over the tour's history.
 func tutorialHasReplay(id string) bool { return id == tutArchiveID }
 func tutorialTopRanked(id string) bool { return id == tutArchiveID }
 
-// tutorialPicker is the picker scene's roster: everyone else in the tour's
-// lobby, none of them invited — the game has one seat, and the player is
-// in it.
+// tutorialPicker is the picker's roster: the others in the tour's lobby.
 func tutorialPicker() map[string]*inviteChoice {
 	picker := map[string]*inviteChoice{}
 	for _, p := range []struct {
@@ -937,8 +760,6 @@ func tutorialPicker() map[string]*inviteChoice {
 	return picker
 }
 
-// tutorialPickerView is the picker as the tour draws it: the tour's game —
-// one seat, the player in it — over the tour's roster.
 func (a *App) tutorialPickerView() pickerView {
 	t := &a.tut
 	g := lobby.GameListing{
@@ -953,20 +774,16 @@ func (a *App) tutorialPickerView() pickerView {
 	}
 }
 
-// tutorialEngine is the game scene's engine: the tour's co-op game of one,
-// on modern rules — before its start, an empty board and an empty hold
-// slot; started, a while in: a stack with a well down one side, a T on its
-// way down, an I set aside in the hold slot.
+// tutorialEngine is the engine of the tour's game, before its start or a while in.
 func tutorialEngine(me string, started bool) *engine.Engine {
 	pf := game.NewPlayfieldWithHeight(config.StandardWidth, config.TotalRows)
-	if !started {
-		return engine.Offline(engine.OfflineGame{
-			GameID: tutGameID, PlayerID: me, Mode: config.ModeCooperative,
-			Board: pf, Rules: config.ModernRules(), Seed: 7,
-		})
+	g := engine.OfflineGame{
+		GameID: tutGameID, PlayerID: me, Mode: config.ModeCooperative,
+		Board: pf, Rules: config.ModernRules(), Seed: 7,
 	}
-	// The stack, bottom up, in piece letters; '.' is empty. Locked, all of
-	// them the player's own (player 0).
+	if !started {
+		return engine.Offline(g)
+	}
 	stack := []string{
 		"..OO......",
 		"..OOTTT...",
@@ -978,25 +795,23 @@ func tutorialEngine(me string, started bool) *engine.Engine {
 		"TTTOOSSTL.",
 		".TOOOOSSLL",
 	}
-	types := map[byte]game.PieceType{'I': game.PieceI, 'O': game.PieceO, 'T': game.PieceT, 'S': game.PieceS, 'Z': game.PieceZ, 'J': game.PieceJ, 'L': game.PieceL}
+	types := map[rune]game.PieceType{'I': game.PieceI, 'O': game.PieceO, 'T': game.PieceT, 'S': game.PieceS, 'Z': game.PieceZ, 'J': game.PieceJ, 'L': game.PieceL}
 	top := config.TotalRows - len(stack)
 	for i, line := range stack {
-		for c := 0; c < len(line) && c < pf.Width; c++ {
-			if pt, ok := types[line[c]]; ok {
-				pf.Rows[top+i].Cells[c] = game.Cell{Occupied: true, PieceType: pt, PlayerIdx: 0}
+		for c, letter := range line {
+			if pt, ok := types[letter]; ok {
+				pf.Rows[top+i].Cells[c] = game.Cell{Occupied: true, PieceType: pt}
 			}
 		}
 	}
-	pf.SetActivePieceForPlayer(game.Piece{Type: game.PieceT, Orientation: 0, Row: config.VisibleRowStart + 2, Col: 3}, 0)
+	pf.SetActivePieceForPlayer(game.Piece{Type: game.PieceT, Row: config.VisibleRowStart + 2, Col: 3}, 0)
 	held := game.PieceI
-	return engine.Offline(engine.OfflineGame{
-		GameID: tutGameID, PlayerID: me, Mode: config.ModeCooperative,
-		Board: pf, Rules: config.ModernRules(), Seed: 7, Held: &held,
-	})
+	g.Held = &held
+	return engine.Offline(g)
 }
 
-// tutorialStreamMsgs is the NATS messages panel's traffic for the tour's
-// game: two moves, each one atomic batch of cells, with the meta between.
+// tutorialStreamMsgs is the NATS panel's traffic: two moves, a batch of cells each,
+// and the meta between.
 func tutorialStreamMsgs() []streamMsg {
 	base := time.Now().Add(-2 * time.Second)
 	at := func(ms int) time.Time { return base.Add(time.Duration(ms) * time.Millisecond) }
@@ -1020,18 +835,13 @@ func tutorialStreamMsgs() []streamMsg {
 	}
 }
 
-// --- the steps ---
-
-// tutorialSteps is the tour, in order.
 func tutorialSteps() []tutStep {
-	// The lobby with every column up, on one tab.
 	lobbyOn := func(tab string) func(*App) {
 		return func(a *App) {
 			a.lobbyTab = tab
 			a.lobbyMenuShown, a.lobbyPlayersShown, a.lobbyChatShown = true, true, true
 		}
 	}
-	// The wizard on one step, with the tour's choices made.
 	wizard := func(step int) func(*App) {
 		return func(a *App) {
 			lobbyOn(lobbyTabGames)(a)
@@ -1049,20 +859,12 @@ func tutorialSteps() []tutStep {
 		lobbyOn(lobbyTabGames)(a)
 		a.inviteSelfSel.Value = true
 	}
-	// The game screen with every panel up, the NATS messages panel where the
-	// step is about it.
-	gameOn := func(msgs bool) func(*App) {
+	gameOn := func(preStart, msgs bool) func(*App) {
 		return func(a *App) {
 			a.hudShown, a.padShown, a.chatShown, a.oppShown = true, true, true, true
 			a.showMsgs.Value = msgs
-			a.tutorialGameState(false)
+			a.tutorialGameState(preStart)
 		}
-	}
-	// The game screen before the start: the READY bar over an empty board.
-	gameReady := func(a *App) {
-		a.hudShown, a.padShown, a.chatShown, a.oppShown = true, true, true, true
-		a.showMsgs.Value = false
-		a.tutorialGameState(true)
 	}
 	menuScroll := func(a *App) (*widget.List, string) { return &a.lobbyMenuList, tutLobbyMenu }
 	hudScroll := func(a *App) (*widget.List, string) { return &a.hudList, tutHUDColumn }
@@ -1070,19 +872,17 @@ func tutorialSteps() []tutStep {
 		return tutStep{scene: tutSceneLobby, title: title, body: body, targets: targets, prep: lobbyOn(lobbyTabGames)}
 	}
 	gameStep := func(title, body string, targets ...string) tutStep {
-		return tutStep{scene: tutSceneGame, title: title, body: body, targets: targets, prep: gameOn(false)}
+		return tutStep{scene: tutSceneGame, title: title, body: body, targets: targets, prep: gameOn(false, false)}
 	}
-	// A step on the game screen before the start: the bar's buttons, then
-	// the READY bar itself.
 	readyStep := func(title, body string, targets ...string) tutStep {
-		return tutStep{scene: tutSceneGame, title: title, body: body, targets: targets, prep: gameReady}
+		return tutStep{scene: tutSceneGame, title: title, body: body, targets: targets, prep: gameOn(true, false)}
 	}
 	hudStep := func(title, body string, targets ...string) tutStep {
 		s := gameStep(title, body, targets...)
 		s.scroll = hudScroll
 		return s
 	}
-	steps := []tutStep{
+	return []tutStep{
 		lobbyStep("WELCOME TO JETRIS",
 			"This tour walks through the lobby, creating a game, and the game screen. "+
 				"Next and Back move through it (or the ← → keys); Close, or Esc, leaves it at any point."),
@@ -1186,10 +986,9 @@ func tutorialSteps() []tutStep {
 		hudStep("SHOW NATS MESSAGES",
 			"Ticked, a panel opens along the bottom of the screen with the raw stream traffic: every cell written, as it happens. Let's turn it on.",
 			tutHUDMsgs),
-		{scene: tutSceneGame, title: "THE NATS MESSAGES", targets: []string{tutNatsPanel}, prep: gameOn(true),
+		{scene: tutSceneGame, title: "THE NATS MESSAGES", targets: []string{tutNatsPanel}, prep: gameOn(false, true),
 			body: "Each line is one message on the game's stream: its time, its subject and its JSON payload. The rows of one color are one atomic batch — a move, published and committed as a whole. This is the blackboard everyone plays on. Drag the bar over the panel to resize it."},
 		gameStep("THAT'S THE TOUR",
 			"Create a game, invite a friend or an agent, and play. The lobby's menu column keeps the controls legend, and every setting you saw is one tap away. Have fun!"),
 	}
-	return steps
 }

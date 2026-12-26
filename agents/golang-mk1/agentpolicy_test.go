@@ -6,10 +6,8 @@ import (
 	"time"
 )
 
-// TestAgentPolicyPerTeam: max_agents caps the agents of EACH team of a
-// teams game (guide §2) — a team whose agent seats are taken is full for an
-// agent while a seat stays free for a human, and pickTeam steers round it;
-// an invited join is exempt. Elsewhere the cap is on the whole game.
+// max_agents caps the agents of EACH team of a teams game (guide §2), and of
+// the whole game elsewhere; an invited join is exempt.
 func TestAgentPolicyPerTeam(t *testing.T) {
 	g := obj{}
 	g.set("mode", modeTeams)
@@ -46,7 +44,6 @@ func TestAgentPolicyPerTeam(t *testing.T) {
 	if joinable(g) {
 		t.Error("a game closed to agents is joinable")
 	}
-	// Elsewhere the cap is on the whole game.
 	coop := obj{}
 	coop.set("mode", modeCooperative)
 	coop.set("status", "created")
@@ -62,10 +59,7 @@ func TestAgentPolicyPerTeam(t *testing.T) {
 	}
 }
 
-// TestPauseWhileAlone: with the listing's agents_pause_alone, an agent left
-// as the only player on the roster waits between pieces, and plays on the
-// moment the roster holds someone else; the game ending releases it as a
-// stop; without the rule it never waits.
+// agents_pause_alone: alone on the roster, we wait between pieces.
 func TestPauseWhileAlone(t *testing.T) {
 	ctx := context.Background()
 	mk := func(pause bool) *Game {

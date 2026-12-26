@@ -7,8 +7,7 @@ import (
 	"time"
 )
 
-// leaveTestListing writes the game's lobby listing into a private bucket:
-// an in-progress game holding our seat and a crewmate's.
+// leaveTestListing lists our seat and a crewmate's in a private bucket.
 func leaveTestListing(t *testing.T, ctx context.Context, g *Game, inviteOnly bool) {
 	t.Helper()
 	a := g.a
@@ -37,12 +36,11 @@ func listingPlayers(t *testing.T, ctx context.Context, g *Game) []playerSummary 
 	return toObj(entry.Value()).players()
 }
 
-// Stopped mid-game in an OPEN game, the agent vacates its own piece before
-// freeing its seat: the board keeps no cell of ours, the listing no seat.
+// Leaving an OPEN game, no cell of ours stays, nor our seat.
 func TestLeaveRunningVacatesPieceAndFreesSeat(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	g := sharedTestGame(t, ctx, modeCooperative, 0, 2)
+	g := sharedTestGame(t, ctx, modeCooperative)
 	leaveTestListing(t, ctx, g, false)
 	g.mu.Lock()
 	if _, placed, topped := g.spawn(ctx); !placed || topped {
@@ -65,12 +63,11 @@ func TestLeaveRunningVacatesPieceAndFreesSeat(t *testing.T) {
 	}
 }
 
-// An invite game's seat is kept for the player to rejoin: the piece is
-// vacated, the seat stays.
+// An invite game's seat is kept for the player to rejoin.
 func TestLeaveRunningKeepsAnInviteSeat(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	g := sharedTestGame(t, ctx, modeCooperative, 0, 2)
+	g := sharedTestGame(t, ctx, modeCooperative)
 	leaveTestListing(t, ctx, g, true)
 	g.mu.Lock()
 	if _, placed, topped := g.spawn(ctx); !placed || topped {

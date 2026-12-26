@@ -116,9 +116,10 @@ board's other clients will not accept:
    PCG(mix(`seed`, ration), bag) — the game's seed mixed with the ration's 7-bit
    piece mask through splitmix64.
 
-`internal/rng` (`PieceSets`, `NewSet`) is the original; `agents/golang-mk1/rng.go`
-is the bit-exact port, pinned against it by `TestSplitParity` and by
-`--selftest`. A game without the field is the ordinary 7-bag, unchanged. The
+`internal/rng` (`PieceSets`, `NewBag`) is the original. `agents/golang-mk1/rng.go`
+deals the same pieces with Go's own `math/rand/v2`, pinned by `TestSplitParity` and
+`--selftest`; outside Go, `agents/python-mk2/python_mk2/rng.py` is the bit-exact
+port, PCG included. A game without the field is the ordinary 7-bag, unchanged. The
 rule is the gameplays doc's §5 "Split pieces".
 
 The reference agent pins this with a test (`agents/golang-mk1/preview_test.go`:
@@ -144,7 +145,7 @@ Under `split_pieces` (§1.2) the same rule applies to your ration: a double bag
 holds the ration twice (`2k` pieces), no bag picks uniformly from the ration,
 and the stream is the ration's mixed seed either way. Treat any other value as
 the 7-bag, as the game does (`config.Bag.Normalized`). `internal/rng.NewBag` is
-the original; `agents/golang-mk1/rng.go`'s `pieceAtBag` is the bit-exact port,
+the original; `agents/golang-mk1/rng.go`'s `pieceAtBag` deals the same pieces,
 pinned by `TestBagParity` and `--selftest`, and `example-python`'s `piece_at`
 takes the kind as its third argument. A game without the field is the 7-bag,
 unchanged.
@@ -420,7 +421,7 @@ cd agents/golang-mk1 && go build .
 ```
 
 Its reading order (see its [README](agents/golang-mk1/README.md)): `pieces.go` →
-`rng.go` (the bit-exact PCG + 7-bag port, the `bag` kinds, and the `split_pieces` deal) →
+`rng.go` (the game's PCG + 7-bag sequence, the `bag` kinds, and the `split_pieces` deal) →
 `engine.go` → `planner.go` →
 `difficulty.go` → `types.go` → `agent.go` (the lobby) → `game.go` (one game).
 
@@ -666,7 +667,7 @@ must be "all settled AND some non-`g` cell", not "all settled AND no `g` cell".
 
   `golang-mk1` (`footing`, `lockPiece`) is the plain form — a CAS batch, and
   any rejection re-plans; `golang-mk2` and `python-mk2` retry in place behind
-  those checks; the GUI's engine is `intentLocked` / `publishLockCells`
+  those checks; the GUI's engine is `intentLocked` / `publishMergeRetry`
   (`pieceIntent.stale`), which holds its merge-retried gravity steps to the
   same rule and never merges a write over a settled cell. The general lesson: an
   expectation guards the subjects a batch names — when a write is decided

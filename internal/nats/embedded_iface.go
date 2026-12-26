@@ -2,15 +2,12 @@ package nats
 
 import "net"
 
-// EmbeddedServer is what the app holds on to for the LAN party mode's
-// in-process nats-server: the subset of *natsserver.Server it needs. Being
-// an interface lets the browser (js/wasm) build, which cannot run a server,
-// compile without linking nats-server at all.
+// EmbeddedServer is the part of *natsserver.Server the app needs, so that the
+// browser build does not link nats-server.
 type EmbeddedServer interface {
 	Addr() net.Addr
-	// WebsocketURL is the WebSocket listener's "ws://host:port" — the port
-	// is what matters, the host being the bind address (port 0 when the
-	// server was started without a listener).
+	// WebsocketURL names the bind address and the WebSocket port, 0 if
+	// there is none.
 	WebsocketURL() string
 	ID() string
 	Shutdown()

@@ -7,7 +7,7 @@ import (
 	"jetris/internal/config"
 )
 
-// updateKinds drains e.Updates and counts what came out by kind.
+// updateKinds drains e.Updates and counts the updates by kind.
 func updateKinds(e *Engine) map[UpdateKind]int {
 	kinds := map[UpdateKind]int{}
 	for {
@@ -20,14 +20,8 @@ func updateKinds(e *Engine) map[UpdateKind]int {
 	}
 }
 
-// Every engine — a competitive player's, whose own score no rival's event
-// touches, and a spectator's, which has no score at all — folds every
-// sender's cumulative totals into the per-player scoreboard: its own echo, a
-// rival's clears, the rival's game_over with their last points. A rival's
-// news raises UpdatePlayerScores; a stale replay of an older total neither
-// moves the board nor raises anything; the own echo raises it too (the
-// screen reads that scoreboard row live, but the own tally is the fold's —
-// stats.go); and the engine's own score stays its own.
+// Every engine folds every sender's totals into the scoreboard, its own echo's too; a stale one
+// changes nothing, and a competitive player's own score stays theirs.
 func TestPlayerScoresFoldEverySender(t *testing.T) {
 	for _, mode := range []Mode{ModePlayer, ModeSpectator} {
 		e := New(nil, "g", "me", "", config.ModeCompetitive, mode, 0, 0, 0)
@@ -45,8 +39,7 @@ func TestPlayerScoresFoldEverySender(t *testing.T) {
 		if k := updateKinds(e); k[UpdatePlayerScores] != 0 {
 			t.Errorf("%v: a stale replay of an older total raised UpdatePlayerScores", mode)
 		}
-		// The rival's game_over folds like a clear — handleGameEvent's first
-		// move on one, before the elimination it announces.
+		// As handleGameEvent does first with a game_over.
 		e.foldTotals(GameEvent{Kind: EventGameOver, PlayerID: "them", Score: 700, Level: 1, TotalScore: 700, TotalLines: 3})
 		if k := updateKinds(e); k[UpdatePlayerScores] != 1 {
 			t.Errorf("%v: a rival's last points raised UpdatePlayerScores %d times, want once", mode, k[UpdatePlayerScores])

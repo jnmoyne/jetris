@@ -7,24 +7,20 @@ import (
 	"time"
 )
 
-// wedgedT is a T piece standing in orientation 3 in a slot none of its other
-// orientations fit in: the cell to its right is filled, which is in the way
-// of orientations 0, 1 and 2 at that anchor alike.
+// wedgedT is a T standing in orientation 3 in a slot no other orientation fits.
 func wedgedT(g *Game) active {
 	p := active{2, 3, 10, 4}
 	g.locked[cell{p.row + 1, p.col + 2}] = wireCell{O: true, T: 1}
 	return p
 }
 
-// A piece planned again where it stands has turned since its spawn: its
-// placements are counted from the orientation it is in. Counted from the
-// spawn orientation, a piece wedged in another one has none at all.
+// Counted from the spawn's orientation, a wedged piece has no placement.
 func TestEnumerateFromTheOrientationThePieceStandsIn(t *testing.T) {
 	g := newGame(&Agent{name: "me", stopCh: make(chan struct{})}, "g", 0)
 	g.w, g.h = 10, 24
 	p := wedgedT(g)
 	gr := g.toGrid()
-	if !gr.canPlace(pieceCells(p.pt, p.orient, p.row, p.col)) {
+	if !gr.canPlace(p.cells()) {
 		t.Fatal("the piece does not fit where the test stands it")
 	}
 	for o := 0; o < 3; o++ {
@@ -32,10 +28,10 @@ func TestEnumerateFromTheOrientationThePieceStandsIn(t *testing.T) {
 			t.Fatalf("orientation %d fits: the piece is not wedged", o)
 		}
 	}
-	if got := enumerate(gr, p.pt, p.row, p.col); len(got) != 0 {
+	if got := enumerate(nil, gr, p.pt, 0, p.row, p.col); len(got) != 0 {
 		t.Fatalf("from the spawn orientation: %d placement(s), want none (the test's premise)", len(got))
 	}
-	got := enumerateFrom(nil, gr, p.pt, p.orient, p.row, p.col)
+	got := enumerate(nil, gr, p.pt, p.orient, p.row, p.col)
 	if len(got) == 0 {
 		t.Fatal("from the orientation the piece stands in: no placement at all")
 	}
@@ -49,24 +45,9 @@ func TestEnumerateFromTheOrientationThePieceStandsIn(t *testing.T) {
 	if !here {
 		t.Error("the column the piece stands in is not among its placements")
 	}
-	// At its spawn a piece stands in orientation 0, and the two agree.
-	fresh := newGrid(24, 10)
-	for pt := 0; pt < 7; pt++ {
-		a, b := enumerate(fresh, pt, spawnRow, 3), enumerateFrom(nil, fresh, pt, 0, spawnRow, 3)
-		if len(a) != len(b) {
-			t.Fatalf("piece %d: %d placements from the spawn, %d from orientation 0", pt, len(a), len(b))
-		}
-		for i := range a {
-			if a[i].orient != b[i].orient || a[i].col != b[i].col || a[i].dropRow != b[i].dropRow {
-				t.Fatalf("piece %d placement %d: %+v against %+v", pt, i, a[i], b[i])
-			}
-		}
-	}
 }
 
-// A re-plan of a wedged piece finds somewhere to put it. With nothing to
-// choose from, plan reports a top-out, and playPieces ends the game on it —
-// for the whole crew, on a cooperative board, however low the stack.
+// With nothing to choose from, plan reports a top-out, however low the stack.
 func TestReplanOfAWedgedPieceIsNotATopOut(t *testing.T) {
 	g := newGame(&Agent{name: "me", stopCh: make(chan struct{})}, "g", 0)
 	g.w, g.h = 10, 24
@@ -80,16 +61,12 @@ func TestReplanOfAWedgedPieceIsNotATopOut(t *testing.T) {
 	}
 }
 
-// At a level whose rows come faster than the agent's turns do (level 12 on:
-// 28 ms a row against hard's 30 ms move step) every turn owes a fall. The
-// walk follows that fall in the same turn; left to a turn that owes none, it
-// never happens: the piece comes down its spawn columns onto the stack, and
-// whatever stands between it and its column there — a wall, here — keeps it
-// from its plan for good.
+// At a level whose rows come faster than the agent's turns every turn owes a
+// fall: the walk must follow it in the same turn, or it never happens.
 func TestTheWalkFollowsGravityInTheSameTurn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	g := sharedTestGame(t, ctx, modeCooperative, 0, 2)
+	g := sharedTestGame(t, ctx, modeCooperative)
 	g.a.tn = difficultyTuning("hard")
 	g.totalLines = (maxLevel - 1) * linesPerLevel
 	if step := g.gravityNow(); step >= g.a.tn.moveDelay {
@@ -102,9 +79,8 @@ func TestTheWalkFollowsGravityInTheSameTurn(t *testing.T) {
 		t.Fatalf("spawn: placed %v topped %v", placed, topped)
 	}
 	p := *g.piece
-	// A wall four rows high on the floor, a column clear of the piece's
-	// widest, and the plan beyond it: an easy walk up where the piece
-	// spawns, none along the floor.
+	// A wall on the floor and the plan beyond it: an easy walk at the spawn,
+	// none along the floor.
 	wall := p.col + 4
 	for r := g.h - 4; r < g.h; r++ {
 		at := cell{r, wall}
@@ -112,12 +88,12 @@ func TestTheWalkFollowsGravityInTheSameTurn(t *testing.T) {
 		g.foldCell(at, wc, publishCell(t, ctx, g, at, &wc))
 	}
 	to := active{p.pt, p.orient, p.row, wall + 1}
-	if !g.canPlace(pieceCells(to.pt, to.orient, to.row, to.col)) {
+	if !g.canPlace(to.cells()) {
 		g.mu.Unlock()
 		t.Fatalf("the plan's column %d is off the %d-column board", to.col, g.w)
 	}
 	to.row = g.dropRowShared(to)
-	plan := placement{orient: to.orient, col: to.col, dropRow: to.row, dest: pieceCells(to.pt, to.orient, to.row, to.col)}
+	plan := placement{orient: to.orient, col: to.col, dropRow: to.row, dest: to.cells()}
 	g.nextGravity = time.Now() // the first turn owes a row already
 	g.mu.Unlock()
 
@@ -142,15 +118,12 @@ func TestTheWalkFollowsGravityInTheSameTurn(t *testing.T) {
 	assertConverged(t, ctx, g)
 }
 
-// atLevel sets a cooperative crew's level.
 func atLevel(g *Game, level int) {
 	g.mode = modeCooperative
 	g.totalLines = (level - 1) * linesPerLevel
 }
 
-// Gravity does not wait for the think pause: the pause is the difficulty's
-// while the level leaves it that long, and no longer than a few rows take
-// once it does not.
+// The think pause is the difficulty's while the level leaves it that long.
 func TestThinkPauseFollowsGravity(t *testing.T) {
 	g := coordTestGame()
 	g.a.tn = difficultyTuning("hard")
@@ -171,9 +144,8 @@ func TestThinkPauseFollowsGravity(t *testing.T) {
 	}
 }
 
-// The walk starts where gravity will have taken the piece by the time it
-// moves, and the plan is priced from there: a column the stack walls off
-// from that depth is out of reach, however open the spawn row is.
+// A column walled off from where gravity will have the piece by the time it
+// moves is out of reach, however open the spawn row.
 func TestThePlanIsPricedFromWhereThePieceWillBe(t *testing.T) {
 	g := coordTestGame()
 	g.a.tn = difficultyTuning("hard")
@@ -181,7 +153,7 @@ func TestThePlanIsPricedFromWhereThePieceWillBe(t *testing.T) {
 	now := time.Now()
 	p := active{1 /*O*/, 0, spawnRow, g.spawnC}
 	wall := g.spawnC + 4
-	lockColumn(g, wall, 8) // a wall from row 8 down, a column clear of the piece
+	lockColumn(g, wall, 8) // a wall from row 8 down, clear of the piece
 	far := [2]int{0, wall + 1}
 
 	if got := g.fallenAt(p, now); got != p {
@@ -199,7 +171,7 @@ func TestThePlanIsPricedFromWhereThePieceWillBe(t *testing.T) {
 	}
 	g.gravityDebt = 0
 	floor := g.fallenAt(p, now.Add(time.Minute))
-	if g.canPlace(pieceCells(floor.pt, floor.orient, floor.row+1, floor.col)) || !g.canPlace(pieceCells(floor.pt, floor.orient, floor.row, floor.col)) {
+	if g.canPlace(pieceCells(floor.pt, floor.orient, floor.row+1, floor.col)) || !g.canPlace(floor.cells()) {
 		t.Errorf("a minute of gravity: the piece at row %d, not on the floor", floor.row)
 	}
 
@@ -219,10 +191,7 @@ func TestThePlanIsPricedFromWhereThePieceWillBe(t *testing.T) {
 	}
 }
 
-// A wait goes on while gravity does. It ends while the piece still has air
-// to walk in — a claim's estimate or the right of way is no use to a piece
-// on the stack — and is what it always was where the level leaves the time,
-// or the piece stands on something.
+// On a fast level a wait ends while the piece still has air to walk in.
 func TestWaitsEndWhileThePieceHasAir(t *testing.T) {
 	g := coordTestGame()
 	g.a.tn = difficultyTuning("hard")
@@ -259,7 +228,7 @@ func TestWaitsEndWhileThePieceHasAir(t *testing.T) {
 		t.Errorf("level 14, a silent piece: patience %v, want the %v of air", got, air)
 	}
 
-	// Standing on the floor, the piece is not sinking: the wait is the claim's.
+	// On the floor the piece is not sinking: the wait is the claim's.
 	g.nextGravity = now
 	rest := g.fallenAt(p, now.Add(time.Minute))
 	g.piece = &rest
@@ -268,8 +237,7 @@ func TestWaitsEndWhileThePieceHasAir(t *testing.T) {
 	}
 }
 
-// The lock delay is the time a crewmate's piece needs to fall out of the
-// way: half a second at most, and less at a level that drops it sooner.
+// The lock delay is half a second at most, less at a faster level.
 func TestLockDelayFollowsGravity(t *testing.T) {
 	g := coordTestGame()
 	g.a.tn = difficultyTuning("hard")

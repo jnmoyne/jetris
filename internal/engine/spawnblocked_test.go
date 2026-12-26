@@ -8,24 +8,15 @@ import (
 	"jetris/internal/game"
 )
 
-// TestDeferredSpawnVacatesStaleBlocker: a piece of seat 1's that nobody
-// plays — the cells a stale collapse stranded, a crashed crewmate's piece —
-// sits in a's spawn box while seat 1's live piece keeps moving elsewhere.
-// a's next spawn is deferred behind it, as behind any crewmate's piece
-// crossing the box; but these cells never move, and once they have blocked
-// for the threshold a vacates exactly them and spawns (deferSpawnLocked).
-// The live piece is untouched.
+// A piece nobody plays in a's spawn box: after the threshold a vacates exactly its cells and spawns,
+// and seat 1's live piece is untouched.
 func TestDeferredSpawnVacatesStaleBlocker(t *testing.T) {
 	a, js, gameID := setupEngineSeats(t, 2)
 	a.spawnBlockedAfter = 500 * time.Millisecond
-	if err := a.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer a.Stop()
+	start(t, a)
 	waitUntil(t, 3*time.Second, func() bool { return a.HasActivePiece() }, "a's first piece")
 
-	// a's piece out of its spawn box, to the right, so its drop passes the
-	// blocker by.
+	// To the right, so the drop passes the blocker by.
 	waitUntil(t, 5*time.Second, func() bool {
 		p := a.Playfield().ActivePieceForPlayer(0)
 		if p == nil {
@@ -38,7 +29,7 @@ func TestDeferredSpawnVacatesStaleBlocker(t *testing.T) {
 		return false
 	}, "a's piece to move right")
 
-	// A T at a's spawn point covers a cell of every piece's spawn cells.
+	// It covers a cell of every piece's spawn cells.
 	ghost := game.Piece{Type: game.PieceT, Row: 2, Col: 3}
 	publishSeatCells(t, js, gameID, ghost, 1)
 	ctx, cancel := context.WithCancel(context.Background())

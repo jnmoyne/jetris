@@ -1,19 +1,17 @@
-"""Games against a live JetStream server (JETRIS_NATS_URL), for the
-server-gated tests: a Game on its own private stream, with no consumers. A
-test publishes its peers' cells itself and folds them as the board consumer
-would (fold_peer_piece), which keeps it deterministic. Everything a ServerEnv
-creates (streams, buckets, the connection) goes when it exits.
-"""
+"""Games on a live server (JETRIS_NATS_URL): a Game on its own private stream, with
+no consumers. A test publishes its peers' cells and folds them itself, which keeps it
+deterministic."""
 
 import asyncio
+from contextlib import suppress
 
 import nats
 from conftest import NATS_URL
 from nats.js import api
 
 from python_mk2 import aio, jsx
-from python_mk2.agent import Agent, ConnChoice, rand_id
-from python_mk2.blackboard import PHASE_PLANNED, Coordinator, board_name, claim_key
+from python_mk2.agent import Agent, ConnChoice
+from python_mk2.blackboard import PHASE_PLANNED, Coordinator, board_name, claim_key, ensure_blackboard
 from python_mk2.consts import (MODE_COMPETITIVE, MODE_TEAMS, PUB_PESSIMISTIC, game_stream_name)
 from python_mk2.game import Game
 from python_mk2.path import Active
@@ -21,11 +19,11 @@ from python_mk2.pieces import SPAWN_COL, SPAWN_ROW, WIDTH, piece_cells
 from python_mk2.planner import Placement
 from python_mk2.rules import MIN_EXTRA_COLUMNS
 from python_mk2.shared import shared_height, shared_width
-from python_mk2.wire import WireCell, dumps, payload_bytes, player_summary
+from python_mk2.wire import WireCell, dumps, payload_bytes, player_summary, rand_id
 
 
 class ServerEnv:
-    """One test's corner of the server: `async with ServerEnv() as env`."""
+    """One test's corner of the server: what it creates goes when it exits."""
 
     async def __aenter__(self):
         self.nc = await nats.connect(NATS_URL)
@@ -41,16 +39,9 @@ class ServerEnv:
             await g.stop_consumers()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        for name in self.streams:
-            try:
+        for name in self.streams + [f"KV_{bucket}" for bucket in self.buckets]:
+            with suppress(Exception):
                 await self.js.delete_stream(name)
-            except Exception:
-                pass
-        for bucket in self.buckets:
-            try:
-                await self.js.delete_key_value(bucket)
-            except Exception:
-                pass
         await self.nc.close()
 
     def agent(self, name, pub=PUB_PESSIMISTIC):
@@ -60,8 +51,7 @@ class ServerEnv:
         return a
 
     async def stream(self, atomic=True):
-        """A private game stream with the game's own config; returns the
-        game id."""
+        """A private game stream with the game's own config; returns the game id."""
         gid = "test-" + rand_id(8)
         await self.js.add_stream(api.StreamConfig(
             name=game_stream_name(gid), subjects=[f"jetris.game.{gid}.>"], storage=api.StorageType.MEMORY,
@@ -70,8 +60,7 @@ class ServerEnv:
         return gid
 
     async def shared_test_game(self, mode, seat, seats):
-        """A Game on a shared board (the crew's, or team 0's) of `seats`
-        seats at the default extra columns."""
+        """A Game on a shared board, the crew's or team 0's."""
         gid = await self.stream()
         g = Game(self.agent("me"), gid, seat)
         g.mode, g.player_count, g.seats_on_pf, g.extra = mode, seats, seats, MIN_EXTRA_COLUMNS
@@ -85,9 +74,7 @@ class ServerEnv:
         return g
 
     def shared_test_peer(self, g0, seat):
-        """A second Game on g0's board (another seat, its own Agent on the
-        same connection) for tests of two agents on one stream and one
-        blackboard."""
+        """A second Game on g0's board: another seat, and its own Agent."""
         g = Game(self.agent(f"peer{seat}"), g0.id, seat)
         g.mode, g.player_count, g.seats_on_pf, g.extra = g0.mode, g0.player_count, g0.seats_on_pf, g0.extra
         g.team, g.team_count = g0.team, g0.team_count
@@ -101,8 +88,6 @@ class ServerEnv:
         return g
 
     async def pipeline_test_game(self, pub):
-        """A competitive game with the agent's own stream config: atomic
-        publish + direct get, the two features the pipeline rides on."""
         gid = await self.stream()
         g = Game(self.agent("me", pub=pub), gid, 0)
         g.mode, g.player_count, g.w, g.spawn_c = MODE_COMPETITIVE, 2, WIDTH, SPAWN_COL
@@ -110,22 +95,20 @@ class ServerEnv:
         return g
 
     async def with_blackboard(self, *games):
-        """Give the games a private blackboard bucket and their
-        coordinators, and start their claim watches (they end with the
-        env). Returns the bucket."""
+        """Give the games a private blackboard and start their claim watches. Returns the
+        bucket."""
         bucket = "JETRIS_BLACKBOARD_TEST_" + rand_id(6)
         self.buckets.append(bucket)
         for g in games:
             g.a.coordinate, g.a.bb_bucket = True, bucket
-            g.a.set_blackboard(await g.a.ensure_blackboard())
+            g.a.bb = await ensure_blackboard(g.a.js, bucket)
             b = board_name(g.mode, g.team, g.individual, g.seats_on_pf)
             g.coord = Coordinator(board=b, key=claim_key(g.id, b, g.idx), watch=f"{g.id}.{b}.*")
             aio.spawn(g.tasks, g.claim_watch())
         return bucket
 
     async def leave_test_listing(self, g, invite_only):
-        """Write the game's lobby listing into a private bucket: an
-        in-progress game holding our seat and a crewmate's."""
+        """List the game in a private lobby bucket, in progress with us and a crewmate."""
         a = g.a
         a.bucket = "JETRIS_LOBBY_TEST_" + rand_id(6)
         self.buckets.append(a.bucket)
@@ -138,17 +121,14 @@ class ServerEnv:
 
 
 async def publish_cell(g, at, wc):
-    """Write one cell of the board straight to the stream (a peer's write,
-    as far as the game under test is concerned) and return its sequence.
-    Nothing is folded: the caller decides what the game sees."""
+    """Write one cell as a peer would, without folding it; returns its sequence."""
     seq = await jsx.js_publish(g.a.nc, g.cell_subject(at), payload_bytes(wc))
     g.note_stream_seq(seq)
     return seq
 
 
 async def fold_peer_piece(g, pi, p):
-    """Publish a peer's falling piece (seat pi) and fold every cell as the
-    board consumer would deliver it; returns the cells' sequences. Caller
+    """Publish and fold a peer's falling piece; returns the cells' sequences. Caller
     holds g.mu."""
     seqs = {}
     wc = WireCell(t=p.pt, a=True, r=p.orient, ar=p.row, ac=p.col, pi=pi)
@@ -159,17 +139,9 @@ async def fold_peer_piece(g, pi, p):
     return seqs
 
 
-async def stream_cells(g):
-    """The board as the stream has it, for assertions: (r, c) → (seq,
-    WireCell)."""
-    return await g.fetch_board()
-
-
 async def assert_converged(g):
-    """The pipeline's invariant after a settle: the stream's committed truth
-    and the local replica agree. Every active cell on the stream belongs to
-    the adopted piece (no strays), the settled cells match, and every local
-    sequence is the cell's actual last stream sequence."""
+    """The stream and our view agree: no stray active cell, the same settled cells, and
+    every sequence the cell's actual last one."""
     snap = await g.fetch_board()
     own = set(g.piece.cells()) if g.piece is not None else set()
     for at, (seq, wc) in snap.items():

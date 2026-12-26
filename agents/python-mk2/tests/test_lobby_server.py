@@ -1,8 +1,7 @@
-"""The lobby side of a game's lifecycle against a live JetStream server
-(JETRIS_NATS_URL; skipped otherwise): hosting, joining, readying up, the
-meta's transitions and walking away, on a private lobby bucket."""
+"""The lobby side of a game's lifecycle, on a live server and a private bucket."""
 
 import asyncio
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 
 import nats
@@ -10,9 +9,9 @@ import pytest
 from conftest import NATS_URL, needs_server
 
 from python_mk2 import jsx
-from python_mk2.agent import Agent, ConnChoice, Hosting, rand_id
+from python_mk2.agent import Agent, ConnChoice, Hosting
 from python_mk2.consts import MODE_COOPERATIVE, MODE_TEAMS, game_stream_name
-from python_mk2.wire import dumps, now_rfc, o_bool, o_int, o_str, players_of, to_obj
+from python_mk2.wire import dumps, now_rfc, o_bool, o_int, o_str, players_of, rand_id, to_obj
 
 
 async def make_agent(bucket, stem="t"):
@@ -28,6 +27,14 @@ async def listing_of(a, gid):
     return to_obj((await a.kv.get("games." + gid)).value)
 
 
+async def clean_up(bucket, gid, *agents):
+    for step in (agents[0].js.delete_stream(game_stream_name(gid)), agents[0].js.delete_key_value(bucket)):
+        with suppress(Exception):
+            await step
+    for a in agents:
+        await a.nc.close()
+
+
 @needs_server
 async def test_host_join_ready_and_leave():
     bucket = "JETRIS_LOBBY_TEST_" + rand_id(6)
@@ -41,16 +48,16 @@ async def test_host_join_ready_and_leave():
         meta, seq = await host.fetch_meta(gid)
         assert seq == 1 and meta["seed"] == 42 and meta["status"] == "created" and meta["line_goal"] == 20
         assert meta["extra_columns"] == 4 and meta["player_count"] == 2 and meta["creator_id"] == host.name
-        info = await host.stream(gid)
+        info = await host.js.stream_info(game_stream_name(gid))
         assert info.config.allow_atomic and info.config.allow_direct
         g = await listing_of(host, gid)
         assert g["max_agents"] == 2 and g["players"] == [] and not o_bool(g, "invite_only")
 
-        # The name is the claim: a second game of the same name is refused.
+        # The name is the claim.
         with pytest.raises(RuntimeError, match="already exists"):
             await peer.create_game(Hosting(game_name=gid, mode=MODE_COOPERATIVE, players=2))
 
-        # Lowest free seats, in order; joining twice is the same seat.
+        # Joining twice is the same seat.
         assert await host.join_game(gid, False) == 0
         assert await peer.join_game(gid, False) == 1
         assert await peer.join_game(gid, False) == 1
@@ -62,20 +69,19 @@ async def test_host_join_ready_and_leave():
         presence = to_obj((await peer.kv.get("players." + peer.name)).value)
         assert presence["game_id"] == gid and presence["status"] == 1 and presence["agent"] is True
 
-        # An open game starts on the first ready player: that toggle is
-        # elected to run the countdown, the next one is not.
+        # The toggle that readies an open game is elected to run the countdown.
         assert await host.toggle_ready(gid) is True
         assert o_str(await listing_of(host, gid), "status") == "starting"
         assert await peer.toggle_ready(gid) is False
 
-        # The peer walks away before the start: its seat and roster entry go.
+        # Walking away frees the seat and the roster entry.
         await peer.unjoin_game(gid)
         g = await listing_of(host, gid)
         assert [p["player_id"] for p in players_of(g)] == [host.name]
         with pytest.raises(jsx.NotFoundError):
             await jsx.get_last_msg(host.js, game_stream_name(gid), f"jetris.game.{gid}.roster.{peer.name}")
 
-        # The meta's transitions: forward only, never out of a finished game.
+        # Forward only, never out of a finished game.
         assert await host.transition_meta(gid, "in_progress")
         meta, _ = await host.fetch_meta(gid)
         assert meta["status"] == "in_progress" and "started_at" in meta and meta["seed"] == 42
@@ -84,20 +90,10 @@ async def test_host_join_ready_and_leave():
         assert await host.transition_meta(gid, "finished")
         assert not await host.transition_meta(gid, "in_progress")
         assert await host.transition_meta(gid, "archived")
-        # A game that is over takes nobody, whatever its listing still says.
+        # Whatever its listing still says.
         assert await peer.join_game(gid, False) == -1
     finally:
-        for a in (host, peer):
-            try:
-                await a.js.delete_stream(game_stream_name(gid))
-            except Exception:
-                pass
-        try:
-            await host.js.delete_key_value(bucket)
-        except Exception:
-            pass
-        await host.nc.close()
-        await peer.nc.close()
+        await clean_up(bucket, gid, host, peer)
 
 
 @needs_server
@@ -109,52 +105,41 @@ async def test_teams_join_and_agent_policy():
         await agents[0].create_game(Hosting(game_name=gid, mode=MODE_TEAMS, players=2, teams=2, max_agents=1))
         g = await listing_of(agents[0], gid)
         assert o_int(g, "player_count") == 4 and o_int(g, "team_size") == 2 and g["team_names"] == ["Green", "Blue"]
-        # One agent seat per team: the first two agents take a team each, the
-        # third finds every team's agent seat taken.
+        # One agent seat per team: the third agent finds none.
         seats = [await a.join_game(gid, False) for a in agents]
         assert seats == [0, 2, -1]
         ps = players_of(await listing_of(agents[0], gid))
         assert [(p["team"], p["team_slot"]) for p in ps] == [(0, 0), (1, 0)]
-        # An invitation is the permission.
         agents[2].invite_team = 1
         assert await agents[2].join_game(gid, True) == 3
     finally:
-        try:
-            await agents[0].js.delete_stream(game_stream_name(gid))
-            await agents[0].js.delete_key_value(bucket)
-        except Exception:
-            pass
-        for a in agents:
-            await a.nc.close()
+        await clean_up(bucket, gid, *agents)
 
 
 @needs_server
 async def test_run_selects_and_stops():
-    """The whole lobby loop against the server's real resources, without a
-    game: connect, presence, the lobby mirror, then a clean stop."""
+    """The whole lobby loop without a game: connect, presence, a clean stop."""
     a = Agent(ConnChoice(server=NATS_URL), "t", "hard")
     a.bucket = "JETRIS_LOBBY_TEST_" + rand_id(6)
     a.bb_bucket = "JETRIS_BLACKBOARD_TEST_" + rand_id(6)
     task = asyncio.create_task(a.run())
     try:
         for _ in range(100):
-            if a.kv is not None and a.nc is not None and a.nc.is_connected:
-                try:
+            if a.kv is not None:
+                with suppress(jsx.NotFoundError):
                     await a.kv.get("players." + a.name)
                     break
-                except Exception:
-                    pass
             await asyncio.sleep(0.1)
         else:
             pytest.fail("presence never appeared")
-        assert a.coordinate and a.blackboard() is not None
+        assert a.coordinate and a.bb is not None
         nc = await nats.connect(NATS_URL)
         js = nc.jetstream()
         a.stop()
         await asyncio.wait_for(task, timeout=10.0)
         kv = await js.key_value(a.bucket)
-        with pytest.raises(Exception):
-            await kv.get("players." + a.name)  # the clean exit deleted it
+        with pytest.raises(jsx.NotFoundError):
+            await kv.get("players." + a.name)
         await js.delete_key_value(a.bucket)
         await js.delete_key_value(a.bb_bucket)
         await nc.close()
@@ -164,9 +149,8 @@ async def test_run_selects_and_stops():
 
 @needs_server
 async def test_invitations():
-    """An invitation to a game the lobby lists is taken (and its key deleted
-    on the join); one to a game that is gone is dropped; a declined one is
-    rewritten for the inviter to see."""
+    """An invitation to a listed game is taken, one to a game that is gone is dropped,
+    and a declined one is marked for the inviter to see."""
     bucket = "JETRIS_LOBBY_TEST_" + rand_id(6)
     a = await make_agent(bucket, "inv")
     gid = "t-" + rand_id(8)
@@ -176,7 +160,7 @@ async def test_invitations():
         try:
             await a.kv.get(key)
             return False
-        except Exception:
+        except jsx.NotFoundError:
             return True
 
     try:
@@ -190,11 +174,11 @@ async def test_invitations():
                "team": 1, "created_at": now_rfc()}
         await a.kv.put(f"invites.{a.name}.{gid}", dumps(inv))
         await a.kv.put(f"invites.{a.name}.gone", dumps({**inv, "game_id": "gone", "created_at": "2020-01-01T00:00:00Z"}))
-        # Fresh, older than ours (so it is looked at first), its game gone.
+        # Fresh, looked at first, its game gone.
         earlier = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
         await a.kv.put(f"invites.{a.name}.ghost", dumps({**inv, "game_id": "ghost", "created_at": earlier}))
 
-        for _ in range(100):  # the mirror has them all, and the game
+        for _ in range(100):
             if len(a.invites) == 3 and gid in a.listings:
                 break
             await asyncio.sleep(0.05)
@@ -202,8 +186,7 @@ async def test_invitations():
         got = await asyncio.wait_for(a.select_game(), timeout=10.0)
         assert got == (gid, True) and a.invite_team == 1
         assert await key_gone(f"invites.{a.name}.ghost"), "an invitation to a game that is gone was kept"
-        # Uninvited, an invite game takes nobody but its creator; invited,
-        # the team the invitation names.
+        # An invite game takes nobody uninvited, and the invited on the team named.
         stranger = await make_agent(bucket, "stranger")
         assert await stranger.join_game(gid, False) == -1
         await stranger.nc.close()
@@ -213,7 +196,6 @@ async def test_invitations():
         mine = [p for p in ps if p["player_id"] == a.name][0]
         assert (mine["team"], mine["team_slot"], mine["seat"]) == (1, 0, 1)
 
-        # Declining rewrites the key.
         await a.kv.put(f"invites.{a.name}.other", dumps({**inv, "game_id": "other"}))
         for _ in range(50):
             if "other" in a.invites:
@@ -225,9 +207,4 @@ async def test_invitations():
     finally:
         a.stop()
         await asyncio.gather(watch, return_exceptions=True)
-        try:
-            await a.js.delete_stream(game_stream_name(gid))
-            await a.js.delete_key_value(bucket)
-        except Exception:
-            pass
-        await a.nc.close()
+        await clean_up(bucket, gid, a)

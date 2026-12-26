@@ -1,64 +1,56 @@
 package game
 
-// The Guideline scoring and garbage tables (tetris.wiki/Scoring,
-// "Recent guideline compatible games"; tetris.wiki/Garbage, "General
-// Garbage System in Guideline Games"). Every mode scores by them; the
-// garbage table applies to games created with the guideline-garbage rule.
+import "slices"
 
-// Clear is one lock's line clear — or the lack of one — with everything the
-// Guideline values it by: how many lines, the spin that made it (a T-spin,
-// or a 180 spin, which scores as a full T-spin), whether it extends a
-// Back-to-Back chain, its place in a combo, and whether it left the board
-// empty. A lock that cleared nothing is a Clear with Lines 0: a spin that
-// clears nothing still scores (and keeps a Back-to-Back chain).
+// The Guideline's scoring and garbage tables (tetris.wiki/Scoring, "Recent
+// guideline compatible games"; tetris.wiki/Garbage).
+
+// Clear is what one lock did: the lines it cleared, possibly none, and all
+// the Guideline values it by.
 type Clear struct {
 	Lines      int
 	Spin       TSpin
-	BackToBack bool // a difficult clear right after another difficult clear (no plain single, double or triple in between)
-	Combo      int  // consecutive line-clearing locks before this one: 0 for the first clear of a run, 1 for the next…
-	Perfect    bool // the clear left no locked cell on the board (garbage included)
+	BackToBack bool // a difficult clear with no plain single, double or triple since the last one
+	Combo      int  // consecutive line-clearing locks before this one
+	Perfect    bool // no locked cell left on the board, garbage included
 }
 
-// Difficult reports whether the clear is one the Guideline calls difficult
-// — a quad, or any T-spin that cleared lines — the clears that start and
-// extend a Back-to-Back chain. Only a plain single, double or triple breaks
-// the chain; a lock that clears nothing leaves it as it was.
+// Difficult reports whether the clear starts or extends a Back-to-Back chain:
+// a quad, or any spin that cleared lines. Other clears break the chain; a
+// lock that clears nothing leaves it alone.
 func (c Clear) Difficult() bool {
 	return c.Lines == 4 || (c.Spin != TSpinNone && c.Lines > 0)
 }
 
-// lines is the clear's line count clamped to the tables' range.
+// lines is the line count clamped to the tables' range.
 func (c Clear) lines() int {
 	return min(max(c.Lines, 0), 4)
 }
 
-// spin is the spin the tables know: a spin's table stops at three lines (a
-// four-line clear is a quad, whatever turned the piece), and a three-line
-// T-spin is always a full T-spin triple (there is no Mini one).
+// spin is the spin the tables know: a quad has none, and a Mini triple is a
+// full one.
 func (c Clear) spin() TSpin {
-	if c.Spin == TSpinMini && c.Lines >= 3 {
-		return TSpinFull
-	}
-	if c.Spin != TSpinNone && c.Lines >= 4 {
+	switch {
+	case c.Lines >= 4:
 		return TSpinNone
+	case c.Lines == 3 && c.Spin == TSpinMini:
+		return TSpinFull
 	}
 	return c.Spin
 }
 
-// basePoints is the action's row of the scoring table, before the
-// Back-to-Back multiplier, the combo and the perfect-clear bonus.
 func (c Clear) basePoints() int {
 	n := c.lines()
 	switch c.spin() {
 	case TSpinFull, TSpin180:
-		return [4]int{400, 800, 1200, 1600}[n] // T-Spin no lines, Single, Double, Triple; a 180 spin the same
+		return [4]int{400, 800, 1200, 1600}[n]
 	case TSpinMini:
-		return [3]int{100, 200, 400}[n] // Mini T-Spin no lines, Single, Double
+		return [3]int{100, 200, 400}[n]
 	}
-	return [5]int{0, 100, 300, 500, 800}[n] // nothing, Single, Double, Triple, quad
+	return [5]int{0, 100, 300, 500, 800}[n]
 }
 
-// perfectPoints is the perfect-clear bonus, added on top of the clear.
+// perfectPoints is the bonus on top of the clear's own points.
 func (c Clear) perfectPoints() int {
 	n := c.lines()
 	if !c.Perfect || n == 0 {
@@ -70,13 +62,9 @@ func (c Clear) perfectPoints() int {
 	return [5]int{0, 800, 1200, 1800, 2000}[n]
 }
 
-// Points is what the clear scores at level (the Guideline's 1-based level,
-// the level BEFORE the clear): the action's points — one and a half times
-// for a Back-to-Back difficult clear — plus 50 per combo count, plus the
-// perfect-clear bonus, all multiplied by the level. Drop points are not part
-// of it (DropPoints): they are neither multiplied nor doubled.
+// Points is what the clear scores at level, the 1-based level before it.
+// DropPoints come on top.
 func (c Clear) Points(level int) int {
-	level = max(level, 1)
 	pts := c.basePoints()
 	if c.BackToBack && c.Difficult() {
 		pts = pts * 3 / 2
@@ -84,17 +72,16 @@ func (c Clear) Points(level int) int {
 	if c.Lines > 0 && c.Combo > 0 {
 		pts += 50 * c.Combo
 	}
-	pts += c.perfectPoints()
-	return pts * level
+	return (pts + c.perfectPoints()) * max(level, 1)
 }
 
-// AttackRows is the garbage the clear sends the opponents. Without the
-// guideline rule every cleared line sends one row (T-spins and perfect
-// clears count for nothing extra). With it, the Guideline table: a single
-// sends nothing, a double 1, a triple 2, a quad 4; a Mini T-Spin single
-// nothing and a Mini double 1; a T-Spin single 2, double 4, triple 6; a
-// Back-to-Back difficult clear adds 1 (Mini single/double, T-Spin single),
-// 2 (T-Spin double, quad) or 3 (T-Spin triple); a perfect clear adds 10.
+// AttackRows is Clear.AttackRows for that many lines and nothing special.
+func AttackRows(lines int, guideline bool) int {
+	return Clear{Lines: lines}.AttackRows(guideline)
+}
+
+// AttackRows is how many garbage rows the clear sends: one per line, or by the
+// Guideline's table.
 func (c Clear) AttackRows(guideline bool) int {
 	if c.Lines <= 0 {
 		return 0
@@ -124,9 +111,8 @@ func (c Clear) AttackRows(guideline bool) int {
 	return rows
 }
 
-// Name is the clear's name — "QUAD", "T-SPIN DOUBLE",
-// "MINI T-SPIN SINGLE", "180 SPIN TRIPLE", "T-SPIN" for a T-spin that
-// cleared nothing — and "" for a lock that neither cleared nor spun.
+// Name is the clear's name, such as "MINI T-SPIN SINGLE", "QUAD" or, for a
+// spin that cleared nothing, "T-SPIN"; "" when there is nothing to name.
 func (c Clear) Name() string {
 	n := c.lines()
 	spin := c.spin().String()
@@ -140,23 +126,18 @@ func (c Clear) Name() string {
 	return spin + " " + name
 }
 
-// DropPoints is what the piece earned on its way down: one point per cell
-// soft-dropped, two per cell hard-dropped. Unlike a clear's points they are
-// not multiplied by the level.
+// DropPoints is one point per cell soft-dropped and two per cell
+// hard-dropped, whatever the level.
 func DropPoints(softCells, hardCells int) int {
 	return max(softCells, 0) + 2*max(hardCells, 0)
 }
 
-// IsPerfectClear reports whether the board holds no locked cell — a
-// player's or a garbage row's — once a clear has collapsed it (rows is the
-// projected board). Falling pieces do not count: on a shared board the
-// other players' pieces are still in the air.
+// IsPerfectClear reports whether the rows hold no locked cell, a player's or
+// garbage.
 func IsPerfectClear(rows []Row) bool {
 	for _, r := range rows {
-		for _, c := range r.Cells {
-			if c.Occupied && !c.Active {
-				return false
-			}
+		if slices.ContainsFunc(r.Cells, Cell.locked) {
+			return false
 		}
 	}
 	return true

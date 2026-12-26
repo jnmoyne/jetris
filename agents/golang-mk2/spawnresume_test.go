@@ -5,13 +5,8 @@ import (
 	"testing"
 )
 
-// TestSpawnResumesAdoptedPiece pins the rule that spawn NEVER creates a new
-// piece while we already own a live one. A piece can be handed back to us
-// between cycles — adopted off the wire when a committed transform (garbage
-// lift, clear shift) moved it, or re-adopted by a resync — and the old
-// behavior of spawning over it orphaned its cells on the stream as a frozen
-// ghost no client ever vacates (the teams-mode frozen-agent bug). The caller
-// must instead re-plan the piece we already hold.
+// A live piece handed to us between cycles is resumed: a spawn over it would
+// orphan its cells.
 func TestSpawnResumesAdoptedPiece(t *testing.T) {
 	adopted := active{pt: 1, orient: 0, row: 5, col: 4}
 	p := adopted

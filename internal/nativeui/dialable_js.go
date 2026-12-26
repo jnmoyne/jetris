@@ -4,14 +4,12 @@ package nativeui
 
 import natspkg "jetris/internal/nats"
 
-// The browser build's wording for URLs it cannot dial (see dialable). It
-// depends on how the page was served: over http a browser can open ws:// and
-// wss:// sockets; over https (the GitHub Pages site) only wss://, as the
-// browser refuses plain ws:// from a secure page (mixed content).
+// The wording for URLs the browser cannot dial. A page served over https can
+// open only wss:// sockets (mixed content), one served over http ws:// too.
 var (
-	addURLHint     = "ws://host:4223"                               // the add-favorite form's URL placeholder
+	addURLHint     = "ws://host:4223"                               // the add form's placeholder
 	undialableHint = "needs ws:// or wss://"                        // the greyed row's readout
-	undialableErr  = "a browser can only dial ws:// or wss:// URLs" // why a selection or an added URL was refused
+	undialableErr  = "a browser can only dial ws:// or wss:// URLs" // why a URL was refused
 )
 
 func init() {

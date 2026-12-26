@@ -9,15 +9,14 @@ import (
 	"jetris/internal/lobby"
 )
 
-// A crew that tops out before its line goal has lost: the game screen
-// crowns nobody, and the game-over box says so.
+// A crew that tops out before its line goal has lost, and nobody is crowned.
 func TestCoopGoalTopOutCrownsNobody(t *testing.T) {
 	a := newTestApp()
 	eng := engine.New(nil, "g1", "alice", "", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
 	eng.SetLineGoalForTest(100)
 	players := []lobby.PlayerSummary{{PlayerID: "alice", Name: "alice"}, {PlayerID: "bob", Name: "bob", Seat: 1}}
 	eng.SetRoster([]engine.Seat{{PlayerID: "alice"}, {PlayerID: "bob", Seat: 1}})
-	// bob tops out at 12 of 100 lines: his game_over reaches alice's engine.
+	// bob tops out at 12 of 100 lines.
 	eng.HandleGameEventForTest(engine.GameEvent{Kind: engine.EventGameOver, PlayerID: "bob", TotalLines: 12})
 
 	view := gameView{gameOver: true, players: players, status: string(config.GameStatusFinished)}
@@ -30,9 +29,6 @@ func TestCoopGoalTopOutCrownsNobody(t *testing.T) {
 	}
 }
 
-// The game-over box's verdict line: the crew's missed goal is a loss, its
-// reached goal and its classic run (no goal) say nothing beyond the score;
-// the other modes' lines are unchanged.
 func TestGameOverVerdictLine(t *testing.T) {
 	cases := []struct {
 		name                 string

@@ -1,10 +1,8 @@
 package nativeui
 
-// A phone reaches every one of these screens now that the lobby fits one, and
-// a Gio Flex does not complain when it runs out of room — it squeezes its
-// flexed child to nothing, wraps a label into stacked syllables, or reports a
-// baseline-aligned row as one line tall and draws three. These pin the places
-// that were doing exactly that.
+// The screens at a phone's size. Where a Gio Flex runs out of room it does not
+// complain: it squeezes its flexed child to nothing, wraps a label into stacked
+// syllables, or reports less height than it draws.
 
 import (
 	"image"
@@ -18,10 +16,7 @@ import (
 	"jetris/internal/prefs"
 )
 
-// TestModalWidthFitsTheScreen: a dialog asks for the width it was designed
-// for and gets the screen's, less a margin, when the screen is smaller.
-// Pinning Max.X to the design width alone laid a 480 dp wizard out 480 dp
-// wide on a 390 dp phone, hanging its Next button off the edge.
+// A dialog gets the width it asks for, or the screen's less a margin.
 func TestModalWidthFitsTheScreen(t *testing.T) {
 	if got, want := modalW(looseCtx(1280, 820), 480), 480; got != want {
 		t.Errorf("modalW on a desktop = %d, want the %d it asked for", got, want)
@@ -37,11 +32,8 @@ func TestModalWidthFitsTheScreen(t *testing.T) {
 	}
 }
 
-// TestInviteNameCellStacks: a picker row's name and status run along one line
-// where the column holds them and stack where it does not — and the stacked
-// cell REPORTS the height it draws. The bug was a baseline-aligned Flex that
-// wrapped the status into three lines, reported one, and let the row draw
-// over the text beneath it.
+// A picker row's name and status share a line where they fit and stack where
+// they do not, and the cell reports the height it draws.
 func TestInviteNameCellStacks(t *testing.T) {
 	a := newTestApp()
 	const name, status = "You (tester)", "spectating when the game starts"
@@ -50,11 +42,7 @@ func TestInviteNameCellStacks(t *testing.T) {
 	if wide := cell(looseCtx(600, 200)); wide.Size.Y > line {
 		t.Errorf("the cell took %d dp in a 600 dp column, past the one line (%d dp) it fits on", wide.Size.Y, line)
 	}
-	// In a phone's column the two stack, and the cell must report every dp it
-	// draws: what the pair take on their own lines at this width. The
-	// baseline-aligned Flex it replaced reported one line fewer than the
-	// wrapped status actually filled, and the picker drew the difference over
-	// the text beneath the row.
+	// Reporting less would draw the cell over the row beneath it.
 	const narrowW = 185
 	narrow := looseCtx(narrowW, 200)
 	want := a.body(name, colFg)(narrow).Size.Y + a.body(status, colMuted)(narrow).Size.Y
@@ -130,7 +118,6 @@ func TestPhoneOverlaysLayout(t *testing.T) {
 			return a.layoutReplay
 		}},
 		{"replay-player", func(a *App) layout.Widget {
-			// The transport splits its row on a phone: keys over speeds.
 			a.replayView, a.screen = loadedReplay(rec), screenReplay
 			return a.layoutReplay
 		}},
@@ -153,10 +140,8 @@ func TestPhoneOverlaysLayout(t *testing.T) {
 	}
 }
 
-// TestArchiveColumnsFit: the boards are what the archive viewer is FOR, and a
-// Flex squeezes its flexed child first — between a 190 dp roster and a 320 dp
-// chat panel they came out nothing wide on a phone. The three stand side by
-// side only where what is left over is still a board area worth the name.
+// The archive's roster and chat stand beside the boards only where the boards
+// keep a usable width.
 func TestArchiveColumnsFit(t *testing.T) {
 	for _, c := range []struct {
 		w    int
@@ -169,10 +154,8 @@ func TestArchiveColumnsFit(t *testing.T) {
 	}
 }
 
-// TestBrowserRowKeepsItsName: a server row's probe readout is a pixel-face
-// line 200 dp long, and as a rigid child beside the flexed name it took the
-// row's width first — "Jetris EU central" came out one letter per line down
-// the list. The readout gives way instead, under the name.
+// A server row's probe readout goes under the name where they do not fit side
+// by side, rather than squeeze the name to one letter per line.
 func TestBrowserRowKeepsItsName(t *testing.T) {
 	a := NewWithPicker(config.Config{}, nil, "", prefs.DefaultFavorites())
 	a.th = newTestApp().th
@@ -186,14 +169,12 @@ func TestBrowserRowKeepsItsName(t *testing.T) {
 		if sel {
 			a.connSel = e.key
 		}
-		// A phone's list, and a desktop's for contrast.
 		narrow := a.entryRow(e, probes, map[string]bool{})(looseCtx(300, 400))
 		wide := a.entryRow(e, probes, map[string]bool{})(looseCtx(900, 400))
 		if wide.Size.Y > 3*line {
 			t.Errorf("selected=%v: the row took %d dp at 900 dp wide, past the name over its URL", sel, wide.Size.Y)
 		}
-		// Name, URL and the readout under them — three lines and their
-		// padding, nothing like a name set vertically.
+		// Three lines and their padding.
 		if limit := 6 * line; narrow.Size.Y > limit {
 			t.Errorf("selected=%v: the row took %d dp at 300 dp wide, past the %d dp of its three lines: the name is being set one letter at a time",
 				sel, narrow.Size.Y, limit)
@@ -201,11 +182,8 @@ func TestBrowserRowKeepsItsName(t *testing.T) {
 	}
 }
 
-// TestLobbyPlayersMoveUnderThePanel: the players stand in a column beside the
-// panel only while the panel keeps a width worth reading. Below that they go
-// where the chat goes — a strip above it — because the column's quarter of a
-// phone's width is the difference between the history table's MODE column and
-// a stack of one-letter lines.
+// The players' column stands beside the panel only while the panel keeps a
+// readable width. Below that it becomes a strip over the chat.
 func TestLobbyPlayersMoveUnderThePanel(t *testing.T) {
 	a := newTestApp()
 	for _, c := range []struct {
@@ -219,9 +197,7 @@ func TestLobbyPlayersMoveUnderThePanel(t *testing.T) {
 	}
 }
 
-// TestLoginTaglineWraps: the branding line breaks after "made with" rather
-// than letting its last rigid child be squeezed and split "JetStream" across
-// two lines mid-word.
+// The tagline breaks after "made with", never inside "JetStream".
 func TestLoginTaglineWraps(t *testing.T) {
 	a := newTestApp()
 	wide := a.loginTagline(looseCtx(900, 200))
@@ -232,8 +208,7 @@ func TestLoginTaglineWraps(t *testing.T) {
 	if narrow.Size.Y <= wide.Size.Y {
 		t.Errorf("the tagline is %d dp tall at 340 dp and %d at 900: it did not break", narrow.Size.Y, wide.Size.Y)
 	}
-	// Two lines and the gap between them, and no more: squeezed onto one, its
-	// last run wrapped mid-word and the line came out three deep.
+	// Two lines and the gap between them.
 	if limit := 2 * wide.Size.Y; narrow.Size.Y > limit {
 		t.Errorf("the tagline is %d dp tall at 340 dp, past the %d dp of the two lines it breaks into: a word is being split",
 			narrow.Size.Y, limit)
@@ -243,13 +218,8 @@ func TestLoginTaglineWraps(t *testing.T) {
 	}
 }
 
-// TestGameRowFitsAPhone: a lobby game row in a phone's column. The row's info
-// line was a horizontal Flex of four labels (the game, its status, its
-// settings, the abandoned tag) with the action buttons rigid beside them —
-// and where Gio ran out of room it squeezed each of them into a column a
-// letter wide, printing the settings string DOWN the screen. The line packs
-// and wraps now, and the buttons take a line of their own under it rather
-// than leaving it a column too narrow to lay a word out in.
+// On a phone, a game row's info line wraps like words, and the buttons get a
+// line of their own under it.
 func TestGameRowFitsAPhone(t *testing.T) {
 	a := newTestApp()
 	a.lobby = lobby.New(nil, nil, "tester", "tester")
@@ -260,8 +230,7 @@ func TestGameRowFitsAPhone(t *testing.T) {
 		PlayerCount: 6,
 		CreatedAt:   time.Now(),
 	}
-	// A phone's screen, and the narrower columns the panel leaves a row
-	// inside it — a lobby with the menu or the players beside the panel.
+	// A phone's screen, and the narrower widths the panel leaves a row.
 	for _, w := range []int{390, 340, 300, 260} {
 		gtx := looseCtx(w, 844)
 		line := a.body("x", colFg)(gtx).Size.Y
@@ -274,8 +243,8 @@ func TestGameRowFitsAPhone(t *testing.T) {
 				got.Size.Y, w, limit)
 		}
 	}
-	// A desktop keeps the buttons beside the line: one row of them, so the
-	// row is no taller than the info column on its own.
+	// A desktop keeps the buttons beside the info, so the row is no taller than
+	// the info alone.
 	wide := looseCtx(1200, 844)
 	if got, line := a.gameRow(wide, g, false), a.body("x", colFg)(wide).Size.Y; got.Size.Y > 4*line {
 		t.Errorf("the row is %d dp tall in a 1200 dp column: the buttons dropped below the game's line", got.Size.Y)

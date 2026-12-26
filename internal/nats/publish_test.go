@@ -12,8 +12,7 @@ import (
 	"jetris/internal/game"
 )
 
-// lastSeqFor returns the last message sequence for a subject, or 0 if the
-// subject has never been written.
+// lastSeqFor returns 0 for a subject never written.
 func lastSeqFor(t *testing.T, js jetstream.JetStream, gameID, subject string) uint64 {
 	t.Helper()
 	s, err := js.Stream(context.Background(), config.GameStream(gameID))
@@ -30,16 +29,13 @@ func lastSeqFor(t *testing.T, js jetstream.JetStream, gameID, subject string) ui
 	return msg.Sequence
 }
 
-// TestGatedBatchMixedExpectations covers the gated-transform batch shape: one
-// register message with per-subject CAS (the gate) plus NoCAS cell overwrites.
-// A stale gate must reject the WHOLE batch atomically (nothing stored), and a
-// committed batch must assign contiguous sequences so the write-through math
-// (message i of N -> commitSeq-(N-1-i)) holds.
+// One register with a CAS and cells without: a stale register rejects the
+// whole batch, and a committed batch gets consecutive sequences.
 func TestGatedBatchMixedExpectations(t *testing.T) {
 	js := setupJS(t)
 	ctx := context.Background()
 	gameID := "test-gated-batch"
-	if err := EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -48,7 +44,6 @@ func TestGatedBatchMixedExpectations(t *testing.T) {
 	cellB := config.CompetitiveCellSubject(gameID, "p1", 5, 1)
 	cellC := config.CompetitiveCellSubject(gameID, "p1", 5, 2)
 
-	// Seed the gate register (expect 0: never written).
 	seedSeq, err := PublishMoveAtomically(ctx, js, []CellUpdate{
 		{Subject: txn, Payload: []byte(`{"applied":0}`), ExpectLastSeq: 0},
 	})
@@ -56,7 +51,6 @@ func TestGatedBatchMixedExpectations(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Gated batch: txn CAS + two NoCAS cells. Must commit.
 	occupied, _ := game.Cell{Occupied: true, PieceType: game.PieceT}.Marshal()
 	commitSeq, err := PublishMoveAtomically(ctx, js, []CellUpdate{
 		{Subject: txn, Payload: []byte(`{"applied":1}`), ExpectLastSeq: seedSeq},
@@ -67,7 +61,6 @@ func TestGatedBatchMixedExpectations(t *testing.T) {
 		t.Fatalf("gated batch should commit: %v", err)
 	}
 
-	// Contiguous sequences: message i of N sits at commitSeq-(N-1-i).
 	wants := map[string]uint64{txn: commitSeq - 2, cellA: commitSeq - 1, cellB: commitSeq}
 	for subj, want := range wants {
 		if got := lastSeqFor(t, js, gameID, subj); got != want {
@@ -75,9 +68,6 @@ func TestGatedBatchMixedExpectations(t *testing.T) {
 		}
 	}
 
-	// Stale gate: reuse the seed sequence after the register moved. The whole
-	// batch — including the write to the never-written cellC — must be
-	// rejected atomically.
 	_, err = PublishMoveAtomically(ctx, js, []CellUpdate{
 		{Subject: txn, Payload: []byte(`{"applied":2}`), ExpectLastSeq: seedSeq},
 		{Subject: cellC, Payload: occupied, Expect: ExpectNone},
@@ -93,19 +83,16 @@ func TestGatedBatchMixedExpectations(t *testing.T) {
 	}
 }
 
-// TestForSubjectExpectationGuardsForeignCell covers the teams stale-piece
-// guard: a batch message carrying an expectation about ANOTHER subject (a
-// teammate's piece cell the batch does not rewrite) must reject the whole
-// batch when that subject moved.
+// An expectation about a subject the batch does not write guards the batch.
 func TestForSubjectExpectationGuardsForeignCell(t *testing.T) {
 	js := setupJS(t)
 	ctx := context.Background()
 	gameID := "test-forsubject"
-	if err := EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 
-	foreign := config.CompetitiveCellSubject(gameID, "p2", 8, 3) // teammate's piece cell
+	foreign := config.CompetitiveCellSubject(gameID, "p2", 8, 3)
 	cellA := config.CompetitiveCellSubject(gameID, "p1", 5, 0)
 	cellB := config.CompetitiveCellSubject(gameID, "p1", 5, 1)
 
@@ -115,7 +102,6 @@ func TestForSubjectExpectationGuardsForeignCell(t *testing.T) {
 	}
 	foreignSeq := lastSeqFor(t, js, gameID, foreign)
 
-	// Carrier with the current foreign seq: commits.
 	if _, err := PublishMoveAtomically(ctx, js, []CellUpdate{
 		{Subject: cellA, Payload: occupied, Expect: ExpectForSubject, ExpectSubject: foreign, ExpectLastSeq: foreignSeq},
 		{Subject: cellB, Payload: occupied, Expect: ExpectNone},
@@ -124,12 +110,10 @@ func TestForSubjectExpectationGuardsForeignCell(t *testing.T) {
 	}
 	seqA := lastSeqFor(t, js, gameID, cellA)
 
-	// The teammate "moves": foreign subject advances.
 	if _, err := PublishCellsAtomicallyNoCAS(ctx, js, []CellUpdate{{Subject: foreign, Payload: occupied}}); err != nil {
 		t.Fatal(err)
 	}
 
-	// Stale carrier: whole batch rejected, cellA untouched.
 	_, err := PublishMoveAtomically(ctx, js, []CellUpdate{
 		{Subject: cellA, Payload: []byte(`{}`), Expect: ExpectForSubject, ExpectSubject: foreign, ExpectLastSeq: foreignSeq},
 		{Subject: cellB, Payload: []byte(`{}`), Expect: ExpectNone},
@@ -142,15 +126,13 @@ func TestForSubjectExpectationGuardsForeignCell(t *testing.T) {
 	}
 }
 
-// TestExpectationAfterInBatchWriteRejected pins the server-side ordering rule:
-// an expectation about a subject the SAME batch already wrote is rejected
-// (error 10164, classified as a CAS failure). Gated-transform batches must
-// therefore order expectation carriers before any write to their subject.
+// The server's ordering rule: an expectation about a subject the batch
+// already wrote is rejected.
 func TestExpectationAfterInBatchWriteRejected(t *testing.T) {
 	js := setupJS(t)
 	ctx := context.Background()
 	gameID := "test-inbatch-order"
-	if err := EnsureGameStream(ctx, js, gameID); err != nil {
+	if err := CreateGameStream(ctx, js, gameID); err != nil {
 		t.Fatal(err)
 	}
 

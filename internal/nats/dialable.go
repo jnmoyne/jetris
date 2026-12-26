@@ -2,12 +2,9 @@ package nats
 
 import "strings"
 
-// browserDialable reports whether the browser build can dial rawURL. A
-// browser has only the WebSocket API, so ws:// and wss:// are the only
-// schemes it can speak; and a page served over https (securePage) is barred
-// by the browser from opening plain ws:// sockets (mixed content), which
-// leaves wss:// alone. The GitHub Pages site is such a page. Kept free of
-// syscall/js so it can be unit-tested on the desktop.
+// browserDialable reports whether a browser can dial rawURL: over a WebSocket
+// only, and from an https page (securePage) only over TLS (mixed content). It
+// is not in transport_js.go so that it can be tested.
 func browserDialable(securePage bool, rawURL string) bool {
 	s := strings.ToLower(strings.TrimSpace(rawURL))
 	if strings.HasPrefix(s, "wss://") {

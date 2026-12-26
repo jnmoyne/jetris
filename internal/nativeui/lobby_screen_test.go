@@ -1,9 +1,10 @@
 package nativeui
 
-// The lobby screen's chrome (lobby.go): the bar's three switches, the panel's
-// two tabs, and the shapes they can put the screen in.
+// The lobby screen: the bar's switches, the panel's tabs, and the shapes they
+// put the screen in.
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"testing"
@@ -21,8 +22,8 @@ import (
 	"jetris/internal/voice"
 )
 
-// lobbyRig drives a whole lobby screen through a real Gio router, so the
-// bar's buttons are hit-tested exactly where the screen draws them.
+// lobbyRig drives the lobby through a real Gio router, so taps hit what the
+// screen draws.
 type lobbyRig struct {
 	a  *App
 	r  *input.Router
@@ -65,12 +66,9 @@ func (g *lobbyRig) tap(x, y float32) {
 	g.frame()
 }
 
-// barY is the middle of the lobby bar, which rides under the brand banner —
-// measured rather than assumed, since the banner is one line on a phone and a
-// sentence on a desktop. The x positions are the game bar's own (barMenuX and
-// friends, gamescreen_test.go): the lobby's bar is built out of the same
-// buttons at the same size, the menu leftmost and, right to left, the chat
-// strip's switch and the players column's.
+// barY is the middle of the lobby bar, measured because the banner above it
+// differs by device. The bar's x positions are the game bar's (barMenuX and
+// friends, gamescreen_test.go).
 func (g *lobbyRig) barY() float32 {
 	var ops op.Ops
 	gtx := layout.Context{
@@ -83,10 +81,8 @@ func (g *lobbyRig) barY() float32 {
 
 func lobbyPlayersBtnX(w int) float32 { return barPadX(w) }
 
-// TestLobbyBarSwitches: a desktop lobby opens with the players and the chat
-// up and the menu away, and each bar button hides exactly the one it shows —
-// nothing else moves, and the button that showed a column is the only thing
-// that puts it away.
+// A desktop lobby opens with the players and the chat up and the menu away, and
+// each bar button flips its own panel only.
 func TestLobbyBarSwitches(t *testing.T) {
 	const w, h = 1280, 820
 	g := newLobbyRig(t, image.Pt(w, h), deviceDesktop)
@@ -128,12 +124,8 @@ func TestLobbyBarSwitches(t *testing.T) {
 	}
 }
 
-// TestLobbyCompactOpensWhole: a phone's lobby opens with the same switches
-// on as every screen — the players and the chat, the menu away — and what a
-// phone changes is only where they go, the menu being drawn OVER the panel
-// rather than beside it, because what is left of a 390 dp screen after a menu
-// column is no games list. And the switch is still the player's: pressing it
-// brings the menu up, and pressing it again puts it away.
+// A phone's lobby opens with the same switches on. The menu is drawn over the
+// panel, and its button still works.
 func TestLobbyCompactOpensWhole(t *testing.T) {
 	const w, h = 390, 844
 	g := newLobbyRig(t, image.Pt(w, h), devicePhone)
@@ -158,9 +150,8 @@ func TestLobbyCompactOpensWhole(t *testing.T) {
 	}
 }
 
-// TestLobbySwitchesUnderAModal: a press that lands on the bar while the
-// create wizard is up is spent there and answered by nothing — neither that
-// frame nor the one after the wizard closes.
+// A press on the bar while the wizard is up does nothing, then or after the
+// wizard closes.
 func TestLobbySwitchesUnderAModal(t *testing.T) {
 	const w, h = 1280, 820
 	g := newLobbyRig(t, image.Pt(w, h), deviceDesktop)
@@ -180,8 +171,6 @@ func TestLobbySwitchesUnderAModal(t *testing.T) {
 	}
 }
 
-// TestLobbyTabs: the panel opens on the games, and the chips move it between
-// the two lists.
 func TestLobbyTabs(t *testing.T) {
 	g := newLobbyRig(t, image.Pt(1280, 820), deviceDesktop)
 	if g.a.lobbyTab != lobbyTabGames {
@@ -200,10 +189,7 @@ func TestLobbyTabs(t *testing.T) {
 	}
 }
 
-// TestLobbyPanelShapes lays the panel out on both tabs, with games and
-// finished games in it and with neither, at the widths the columns leave it:
-// a desktop window with both columns up, a window with none, and a phone's.
-// A zero size means nothing was drawn.
+// The panel, on both tabs, full and empty, at the widths the columns leave it.
 func TestLobbyPanelShapes(t *testing.T) {
 	a := newTestApp()
 	a.lobby = lobby.New(nil, nil, "tester", "tester")
@@ -227,8 +213,8 @@ func TestLobbyPanelShapes(t *testing.T) {
 	}
 }
 
-// TestLobbyScreenShapes renders the whole screen in each of the eight states
-// its three switches can be in, at a desktop window and a phone's.
+// The whole screen in each of the eight states of its switches, on a desktop
+// and a phone.
 func TestLobbyScreenShapes(t *testing.T) {
 	for _, sz := range []image.Point{{X: 1280, Y: 820}, {X: 390, Y: 844}} {
 		for _, switches := range [][3]bool{
@@ -255,11 +241,8 @@ func TestLobbyScreenShapes(t *testing.T) {
 	}
 }
 
-// sampleLobbyGames / sampleLobbyArchives are the lobby panel's stand-in
-// contents, shared by the layout test above and the panel snapshots
-// (screens_snapshot_test.go): an open game with an agent seat, a teams game
-// already running, and an abandoned one; a competitive result and a teams
-// one, so both roster shapes are drawn.
+// sampleLobbyGames and sampleLobbyArchives also feed the panel snapshots
+// (screens_snapshot_test.go).
 func sampleLobbyGames() []lobby.GameListing {
 	now := time.Now()
 	return []lobby.GameListing{
@@ -286,15 +269,12 @@ func sampleLobbyArchives() []config.ArchiveRecord {
 	}
 }
 
-// The history tab has to survive a panel far narrower than a desktop's, now
-// that a phone reaches it. Each of these pins one way a Gio Flex fails at
-// that width rather than complaining: a rigid child handed one glyph of room
-// prints its text DOWN the side, and a checkbox handed less than its label
-// wants breaks the label into stacked syllables.
+// The history tab at a phone's width. A Gio Flex without enough room does not
+// complain: a rigid child prints its text a letter per line, and a checkbox
+// breaks its label into syllables.
 
-// TestHistoryTableFoldsOnANarrowPanel: under histRowW the rows fold onto two
-// lines — the columns over the roster — and the header stops labelling a
-// PLAYERS column that is no longer beside them.
+// Under histRowW the rows fold onto two lines, and the header drops its PLAYERS
+// column.
 func TestHistoryTableFoldsOnANarrowPanel(t *testing.T) {
 	a := newTestApp()
 	rec := sampleLobbyArchives()[0]
@@ -315,8 +295,7 @@ func TestHistoryTableFoldsOnANarrowPanel(t *testing.T) {
 		t.Errorf("the folded row is %d dp tall and the one-line row %d: it did not fold",
 			folded.Size.Y, oneLine.Size.Y)
 	}
-	// The roster and the actions are on that second line and both got room:
-	// the bug was a PLAYERS column squeezed to nothing by the fixed ones.
+	// The roster and the actions both got room on the second line.
 	if min := 3 * a.body("x", colFg)(looseCtx(340, 500)).Size.Y; folded.Size.Y < min {
 		t.Errorf("the folded row is only %d dp tall, under the %d dp its two lines need", folded.Size.Y, min)
 	}
@@ -325,20 +304,17 @@ func TestHistoryTableFoldsOnANarrowPanel(t *testing.T) {
 	}
 }
 
-// TestHistoryControlsStackWhenTheyMust: the sort selector and the crew filters
-// run on one line where they fit, drop to two where they do not, and take a
-// line each rather than let a checkbox wrap its own label. The two failures
-// are told apart by height: four filters on lines of their own are SHORTER
-// than four squeezed side by side with one of their labels broken into
-// stacked syllables, which is what a phone was drawing.
+// The sort order and the filters share a line where they fit, else take two,
+// else a line per filter. Four stacked filters are shorter than four squeezed
+// onto one line, so height tells them apart.
 func TestHistoryControlsStackWhenTheyMust(t *testing.T) {
 	a := newTestApp()
-	box := a.histFilterBox(&a.histHumansCb, "Players only")(looseCtx(400, 200)).Size.Y
+	box := a.checkBox(&a.histHumansCb, "Players only")(looseCtx(400, 200)).Size.Y
 	stacked := layout.Flex{Axis: layout.Vertical}.Layout(looseCtx(340, 400),
-		layout.Rigid(a.histFilterBox(&a.histHumansCb, "Players only")),
-		layout.Rigid(a.histFilterBox(&a.histMixedCb, "Agents and players")),
-		layout.Rigid(a.histFilterBox(&a.histAgentsOnlyCb, "Agents only")),
-		layout.Rigid(a.histFilterBox(&a.histPinnedCb, "Pinned only")),
+		layout.Rigid(a.checkBox(&a.histHumansCb, "Players only")),
+		layout.Rigid(a.checkBox(&a.histMixedCb, "Agents and players")),
+		layout.Rigid(a.checkBox(&a.histAgentsOnlyCb, "Agents only")),
+		layout.Rigid(a.checkBox(&a.histPinnedCb, "Pinned only")),
 	).Size.Y
 	if wide := a.historyControls(looseCtx(1200, 200)); wide.Size.Y > box {
 		t.Errorf("the controls took %d dp at 1200 dp wide, past the one line (%d dp) they fit on", wide.Size.Y, box)
@@ -357,9 +333,7 @@ func TestHistoryControlsStackWhenTheyMust(t *testing.T) {
 	}
 }
 
-// TestTeamStandingsLineWraps: the all-time scoreboard stacks where it will not
-// fit on one line — squeezed into a Flex it printed TEAM B's totals one letter
-// wide down the edge of the table, 250 dp tall.
+// The standings stack where they do not fit on one line.
 func TestTeamStandingsLineWraps(t *testing.T) {
 	a := newTestApp()
 	recs := []config.ArchiveRecord{}
@@ -388,9 +362,7 @@ func TestTeamStandingsLineWraps(t *testing.T) {
 	}
 }
 
-// TestCompactVersionPlate: on a phone the corner plate shares its row with the
-// brand banner, so it says the short thing — and once a newer release is
-// known, only that.
+// On a phone the version plate shares its row with the banner, so it is short.
 func TestCompactVersionPlate(t *testing.T) {
 	old := version
 	version = "0.11.1-13-gf206014-dirty"
@@ -406,8 +378,7 @@ func TestCompactVersionPlate(t *testing.T) {
 	}
 }
 
-// presence builds n lobby players, the first few short-named and the rest
-// agents with the long generated names agents actually carry.
+// presence is n lobby players, most of them agents with long names.
 func presence(n int) []lobby.PlayerPresence {
 	base := []lobby.PlayerPresence{
 		{PlayerID: "JNM", Name: "JNM"},
@@ -429,11 +400,8 @@ func presence(n int) []lobby.PlayerPresence {
 	return out
 }
 
-// TestPlayersStripWrapsAndCaps: the strip packs the players along each line
-// and breaks onto the next only when the one after will not fit — more of
-// them per line the wider it is — and stops growing at
-// lobbyPlayersStripRows, scrolling past that. A strip that grew with the
-// lobby would push the games off a phone the moment a few agents logged in.
+// The strip packs the players onto lines, more per line the wider it is, and
+// stops growing at lobbyPlayersStripRows.
 func TestPlayersStripWrapsAndCaps(t *testing.T) {
 	a := newTestApp()
 	wide := len(a.lobbyPlayersFlow(looseCtx(820, 300), presence(6), voice.Snapshot{Muted: true}))
@@ -447,8 +415,7 @@ func TestPlayersStripWrapsAndCaps(t *testing.T) {
 	if wide < 1 || narrow < 1 {
 		t.Fatalf("the flow produced no lines: %d wide, %d narrow", wide, narrow)
 	}
-	// Capped: two lobbies well past the cap are the same height, and that
-	// height is three lines of it and not thirty.
+	// Past the cap the height is three lines, however many players.
 	h12 := a.lobbyPlayersStrip(looseCtx(390, 600), presence(12), voice.Snapshot{Muted: true}).Size.Y
 	h30 := a.lobbyPlayersStrip(looseCtx(390, 600), presence(30), voice.Snapshot{Muted: true}).Size.Y
 	if h12 != h30 {
@@ -461,14 +428,54 @@ func TestPlayersStripWrapsAndCaps(t *testing.T) {
 	}
 }
 
-// A game its creator named is called that on the lobby row — a name IS the
-// game's ID (config.GameName), so it stands where a generated ID's first
-// group would, and it stands whole.
+// A named game's row shows the name whole.
 func TestShortIDKeepsNames(t *testing.T) {
 	if got := shortID("Friday-night"); got != "Friday-night" {
 		t.Errorf("shortID(name) = %q, want it whole", got)
 	}
 	if got := shortID("550e8400-e29b-41d4-a716-446655440000"); got != "550e8400" {
 		t.Errorf("shortID(uuid) = %q, want 550e8400", got)
+	}
+}
+
+// buttonAt is the middle of the button labelled text in the last frame.
+func (g *lobbyRig) buttonAt(t *testing.T, text string) (x, y float32) {
+	t.Helper()
+	for _, n := range g.r.AppendSemantics(nil) {
+		for _, label := range n.Children {
+			if label.Desc.Label == text {
+				c := n.Desc.Bounds.Min.Add(n.Desc.Bounds.Max).Div(2)
+				return float32(c.X), float32(c.Y)
+			}
+		}
+	}
+	t.Fatalf("no %q button on screen", text)
+	return 0, 0
+}
+
+// A press on a game row's button under a modal's scrim is swallowed.
+func TestLobbyRowButtonsUnderAModal(t *testing.T) {
+	_, creator := linkedGameServer(t)
+	id, err := creator.CreateGame(context.Background(), config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, InviteOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the game's listing", func() bool { _, ok := creator.Games()[id]; return ok })
+	g := newLobbyRig(t, image.Pt(1280, 820), deviceDesktop)
+	g.a.lobby = creator
+	g.frame()
+	x, y := g.buttonAt(t, "Invite")
+
+	g.a.createWizStep = wizStepType
+	g.frame()
+	g.tap(x, y)
+	if g.a.invitePickerGameID != "" {
+		t.Error("a press on the row's Invite button went through the wizard's scrim")
+	}
+	g.a.invitePickerGameID, g.a.createWizStep = "", 0
+	g.frame()
+	g.tap(x, y)
+	if g.a.invitePickerGameID != id {
+		t.Error("the row's Invite button did not open the picker once the wizard closed")
 	}
 }

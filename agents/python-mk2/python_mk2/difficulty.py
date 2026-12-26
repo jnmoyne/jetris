@@ -2,19 +2,15 @@
 
 from dataclasses import dataclass
 
-# The game's maximum piece-preview depth (jetris-gameplays.md); "hard" plans
-# with the full revealed preview, whatever a given game exposes.
+# The game's deepest piece preview (jetris-gameplays.md).
 MAX_NEXT_COUNT = 6
 
 
 @dataclass(frozen=True)
 class Tuning:
-    """The per-difficulty knobs. piece_delay is the "think" pause after a new
-    piece appears; move_delay paces the walks (a whole path to the planned
-    column goes out as one batch); the blunder knobs model weaker play;
-    lookahead caps how many revealed preview pieces the planner uses (further
-    bounded by what the game actually reveals: a no-preview game yields none
-    at any level). Delays are in seconds."""
+    """The per-difficulty knobs, delays in seconds: piece_delay is the think
+    pause after a piece appears, move_delay paces the walks, and lookahead caps
+    how many of the revealed preview pieces the planner uses."""
 
     piece_delay: float
     move_delay: float
@@ -24,7 +20,6 @@ class Tuning:
 
 
 def difficulty_tuning(d):
-    """The standard knobs for "easy"/"medium"/"hard"."""
     if d == "easy":
         return Tuning(1.5, 0.3, 0.30, 4, 0)
     if d == "medium":
@@ -33,7 +28,6 @@ def difficulty_tuning(d):
 
 
 def valid_difficulty(s):
-    """Normalize and validate a difficulty label."""
     d = s.lower()
     if d in ("easy", "medium", "hard"):
         return d

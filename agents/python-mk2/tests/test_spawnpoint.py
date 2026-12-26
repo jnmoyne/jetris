@@ -5,11 +5,8 @@ from python_mk2.pieces import SPAWN_COL
 
 
 async def test_spawn_column_follows_seats_present():
-    # The spawn point follows the seats present: ranked in slot order, one
-    # extra-columns step apart, the group centred on the board; alone in the
-    # middle, a full house at slot x extra + SPAWN_COL. Refreshed by every
-    # roster push.
-    # Seat 2 of a three-seat crew on an 18-wide board (extra 4).
+    # The seats present, in slot order, one extra-columns step apart and the group centred:
+    # seat 2 of a crew of three on an 18-wide board.
     g = make_game(mode=MODE_COOPERATIVE, idx=2, seats_on_pf=3, extra=4)
     for what, roster, want in [
         ("alone", [seat("me", 2)], 7),
@@ -37,8 +34,7 @@ async def test_spawn_column_follows_seats_present():
 
 
 async def test_on_roster_is_folded_from_the_lobby_watch():
-    # on_roster is what the lobby watch calls: the fold runs as a task that
-    # waits its turn on mu.
+    # The fold runs as a task that waits its turn on mu.
     import asyncio
 
     g = make_game(mode=MODE_COOPERATIVE, idx=2, seats_on_pf=3, extra=4)

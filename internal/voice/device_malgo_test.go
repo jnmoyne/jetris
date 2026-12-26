@@ -6,13 +6,26 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"github.com/gen2brain/malgo"
 )
 
-// TestMalgoSpeakers opens the machine's real speakers through miniaudio and
-// pulls frames from a render callback for a moment — the one test that
-// touches audio hardware, so it runs only when asked (JETRIS_AUDIO_TEST=1):
-// a CI runner has no sound device, and a laptop's should not be opened by
-// every `go test`. It never opens the microphone (no permission prompt).
+// A machine without a sound library: Open fails, and a mute still answers.
+func TestMalgoNoBackend(t *testing.T) {
+	defer func(b []malgo.Backend) { malgoBackends = b }(malgoBackends)
+	malgoBackends = []malgo.Backend{malgo.BackendCustom}
+	dev, answers := NewDevice(), 0
+	if err := dev.Open(DeviceIO{CaptureState: func(bool, error) { answers++ }}); err == nil {
+		t.Fatal("opened without a backend")
+	}
+	dev.SetCapture(false)
+	dev.Close()
+	if answers != 1 {
+		t.Fatalf("%d answers to a mute, want 1", answers)
+	}
+}
+
+// TestMalgoSpeakers opens the machine's real speakers, so only when asked.
 func TestMalgoSpeakers(t *testing.T) {
 	if os.Getenv("JETRIS_AUDIO_TEST") == "" {
 		t.Skip("set JETRIS_AUDIO_TEST=1 to open the real speakers")

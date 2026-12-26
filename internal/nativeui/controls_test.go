@@ -9,14 +9,11 @@ import (
 	"gioui.org/op"
 	"gioui.org/unit"
 
-	"jetris/internal/config"
 	"jetris/internal/engine"
 	"jetris/internal/game"
-	"jetris/internal/lobby"
 )
 
-// testCtx builds a manual frame context of the given size (zero input.Source —
-// disabled, safe headless).
+// testCtx is a frame context of the given size whose input is disabled.
 func testCtx(w, h int) C {
 	var ops op.Ops
 	return layout.Context{
@@ -26,15 +23,14 @@ func testCtx(w, h int) C {
 	}
 }
 
-// TestGlyphBitmaps pins the pad/chip bitmaps: rectangular (every row the same
-// width) and drawn only with '.' and 'X'.
+// Every bitmap is rectangular and drawn with '.' and 'X' only.
 func TestGlyphBitmaps(t *testing.T) {
 	for name, bm := range map[string][]string{
 		"left": glyphLeft, "right": glyphRight, "down": glyphDown, "drop": glyphDrop,
 		"cw": glyphCW, "ccw": glyphCCW, "half": glyph180, "hold": glyphHold,
 		"menu": glyphMenu, "chat": glyphChat, "pad": glyphPad,
-		"boards": glyphBoards, "trophy": glyphTrophy,
-		"speaker": glyphSpeaker,
+		"boards": glyphBoards, "trophy": glyphTrophy, "players": glyphPlayers,
+		"speaker": glyphSpeaker, "sad": glyphSad, "happy": glyphHappy,
 	} {
 		if len(bm) == 0 {
 			t.Fatalf("%s: empty bitmap", name)
@@ -53,8 +49,8 @@ func TestGlyphBitmaps(t *testing.T) {
 	}
 }
 
-// TestFitCellPx pins the reactive cell sizing: it grows with the window, is
-// clamped at both ends, and splits width across multiple boards.
+// The cell grows with the window, is clamped at both ends, and shares the width
+// between boards.
 func TestFitCellPx(t *testing.T) {
 	const cols, rows = 10, 16
 	small := fitCellPx(testCtx(400, 300), cols, rows, 1, 0, 0, 8, 56)
@@ -73,15 +69,13 @@ func TestFitCellPx(t *testing.T) {
 	if four >= one {
 		t.Fatalf("four boards must share the width: one=%d four=%d", one, four)
 	}
-	// Degenerate inputs fall back to the minimum instead of dividing by zero.
+	// Degenerate inputs do not divide by zero.
 	if got := fitCellPx(testCtx(1200, 800), 0, 0, 0, 0, 0, 8, 56); got != 8 {
 		t.Fatalf("degenerate dims should return the minimum, got %d", got)
 	}
 }
 
-// TestBufferedMovesStrip renders the strip empty, part-filled, and overflowing
-// (the high-TTL-server case) — the overflowing strip must not be narrower than
-// the filled one (slots plus the +N marker).
+// The strip never narrows, or changes height, as the queue fills.
 func TestBufferedMovesStrip(t *testing.T) {
 	a := newTestApp()
 	empty := a.bufferedMovesStrip(testCtx(1200, 820), nil, 0)
@@ -99,15 +93,11 @@ func TestBufferedMovesStrip(t *testing.T) {
 	if full.Size.X < few.Size.X {
 		t.Fatalf("overflowing strip (%d px) narrower than part-filled (%d px)", full.Size.X, few.Size.X)
 	}
-	// The slot row keeps a constant footprint as it fills, so the board above
-	// it never jumps.
 	if empty.Size.Y != few.Size.Y {
 		t.Fatalf("strip height changed when moves queued: empty=%d filled=%d", empty.Size.Y, few.Size.Y)
 	}
 }
 
-// TestMoveGlyphAllMoves renders every move's chip glyph (and an unknown move)
-// without panicking.
 func TestMoveGlyphAllMoves(t *testing.T) {
 	a := newTestApp()
 	for _, m := range []engine.MoveType{
@@ -128,12 +118,8 @@ func looseCtx(w, h int) C {
 	return gtx
 }
 
-// TestControlPad renders the pad at both metrics, enabled and disabled, with
-// and without the HOLD bar — which is only there in a game with the hold
-// rule, and adds a row to the face cluster when it is — and checks its
-// geometry: the D-pad is a square of three arms, the touch pad's arms are
-// thumb-sized (bigger than a move-buffer chip and past the 44 dp tap floor),
-// and HOLD makes the pad taller, never wider.
+// The pad's geometry at both metrics: a square D-pad, touch arms past the 44 dp
+// tap floor, and a HOLD bar that makes it taller, never wider.
 func TestControlPad(t *testing.T) {
 	a := newTestApp()
 	for _, m := range []padMetrics{padMouse, padTouch} {
@@ -164,16 +150,11 @@ func TestControlPad(t *testing.T) {
 	}
 }
 
-// TestFitBoardAndPad exercises the pad's placement: a wide, short (landscape)
-// column flanks the playfield with the pad and keeps the board's cell bigger
-// than stacking would; a tall, narrow (portrait) column stacks it under the
-// board; a narrow column shrinks the pad, floored, never clipping; no pad —
-// a spectator, the game over — leaves the cell to the board alone; and the
-// touch pad's arms stay thumb-sized wherever an iPad's columns put them.
+// The pad stands beside the playfield in a wide column and under it in a narrow
+// one, shrunk to a floor rather than clipped.
 func TestFitBoardAndPad(t *testing.T) {
-	const cols, rows = 10, 20 // every board is 20 visible rows tall
+	const cols, rows = 10, 20
 	a := newTestApp()
-	// The HOLD box and the NEXT well flank the playfield.
 	wells := sideWells{hold: true, next: true}
 	landscape := a.fitBoardAndPad(looseCtx(1000, 560), cols, rows, wells, true, true, true)
 	if !landscape.beside {
@@ -193,9 +174,8 @@ func TestFitBoardAndPad(t *testing.T) {
 	if portrait.scale != 1 {
 		t.Fatalf("portrait column: pad scaled to %v, want its natural size", portrait.scale)
 	}
-	// Columns narrower than the pad's natural row: the pad scales down,
-	// floored, and its row still fits the column (a playfield at its cell
-	// floor is fitCellPx's own business).
+	// Narrower than the pad's natural row (a playfield at its cell floor is
+	// fitCellPx's business).
 	for _, sz := range []image.Point{{X: 200, Y: 900}, {X: 240, Y: 900}} {
 		gtx := looseCtx(sz.X, sz.Y)
 		plan := a.fitBoardAndPad(gtx, cols, rows, wells, true, true, true)
@@ -206,9 +186,7 @@ func TestFitBoardAndPad(t *testing.T) {
 			t.Fatalf("%v column: %+v is %d px wide", sz, plan, plan.width)
 		}
 	}
-	// The minimum window's competitive column (the opponent column beside
-	// it): the pad shrinks to leave a minimum-cell playfield its rows, and
-	// nothing sticks out.
+	// The minimum window's competitive column.
 	minGtx := looseCtx(387, 506)
 	minPlan := a.fitBoardAndPad(minGtx, cols, rows, wells, true, true, true)
 	if minPlan.width > 387 {
@@ -220,13 +198,8 @@ func TestFitBoardAndPad(t *testing.T) {
 	if minPlan.scale < padMinScaleY {
 		t.Fatalf("minimum window: pad scale %v, under its floor %v", minPlan.scale, padMinScaleY)
 	}
-	// The desktop's board column — the default window's, a 2560×1440
-	// window's and a 4K window's, the menu column and the bar taken off —
-	// the playfield grows with the window: the cell strictly larger each
-	// time and past the 56 dp the design window used to cap it at, the pad
-	// flanking it throughout: at its natural size where there is width to
-	// spare, and no smaller than padSideScale in the default window, whose
-	// row the wells and the pads share.
+	// The board's column in the default, a 2560×1440 and a 4K window: the cell
+	// keeps growing, and only the default window shrinks the pad beside it.
 	last := 0
 	for i, sz := range []image.Point{{X: 782, Y: 668}, {X: 1892, Y: 1288}, {X: 3172, Y: 2008}} {
 		gtx := looseCtx(sz.X, sz.Y)
@@ -249,11 +222,8 @@ func TestFitBoardAndPad(t *testing.T) {
 	if last <= 56 {
 		t.Fatalf("a 4K window's column: cell %d px, want past the 56 dp cap the default window's playfield used to stop at", last)
 	}
-	// Touch: an iPad's board column — landscape competitive games (20 rows,
-	// the opponent column beside them, the browser's toolbar over them: an
-	// 11" and a 10.2") and portrait — the row fits, and the arms, which share
-	// its width with the wells beside the playfield, stay past the 44 dp
-	// tap-target floor.
+	// An iPad's board columns, landscape (11" and 10.2") and portrait: the arms
+	// stay past the 44 dp tap floor.
 	a.touchUI = true
 	for _, c := range []struct {
 		sz   image.Point
@@ -270,10 +240,8 @@ func TestFitBoardAndPad(t *testing.T) {
 	}
 }
 
-// TestFlankGeom pins the flanked row: the wells next to the playfield, the
-// pads outside them, a pad straight beside the playfield where its side has no
-// well; and the tops, centered on the playfield's height, a pad at its foot
-// where the thumbs are.
+// The wells stand next to the playfield and the pads outside them, all centered
+// on its height.
 func TestFlankGeom(t *testing.T) {
 	gaps := flankGaps{padWell: 12, well: 10, pad: 24}
 	for _, c := range []struct{ padW, wellW, want int }{
@@ -304,9 +272,8 @@ func TestFlankGeom(t *testing.T) {
 	}
 }
 
-// TestHoldWell renders the HOLD box in each of its states — empty, holding a
-// piece, and holding a spent (dimmed) piece — at the well's footprint: every
-// state keeps the same size, so the box never moves off the playfield's middle.
+// The box is the same size in every state, so it never moves off the
+// playfield's middle.
 func TestHoldWell(t *testing.T) {
 	a := newTestApp()
 	empty := a.holdWell(looseCtx(400, 400), game.PieceI, false, false, 24)
@@ -320,31 +287,19 @@ func TestHoldWell(t *testing.T) {
 			}
 		}
 	}
-	// The box is as wide as the NEXT well across the playfield, at the same
-	// cell size.
+	// As wide as the NEXT well across the playfield.
 	next := a.nextWell(looseCtx(400, 400), []game.PieceType{game.PieceT}, 24)
 	if next.Size.X != empty.Size.X {
 		t.Fatalf("HOLD box width %d, want the NEXT well's %d", empty.Size.X, next.Size.X)
 	}
 }
 
-// TestGameScreenReactive lays out the full in-progress player game screen —
-// control pad and move-buffer strip included — at a small and a large window,
-// exercising the window-reactive sizing paths end to end. The frame is laid
-// out at the display's metric whatever the window's size: a 2560×1440 window
-// is 2560×1440 dp of room, never a stretched 1280×820.
+// The whole game screen lays out at any window size, at the display's own
+// metric.
 func TestGameScreenReactive(t *testing.T) {
-	players := []lobby.PlayerSummary{
-		{PlayerID: "alice", Name: "alice", Ready: true},
-		{PlayerID: "bob", Name: "bob"},
-	}
 	for _, sz := range []image.Point{{X: 640, Y: 480}, {X: 1200, Y: 820}, {X: 2560, Y: 1440}} {
 		a := newTestApp()
-		a.eng = engine.New(nil, "g1", "alice", "bob", config.ModeCooperative, engine.ModePlayer, 0, 0, 0)
-		a.gamePlayers = players
-		a.readyPlayers = players
-		a.screen = screenGame
-		a.gameStatus = string(config.GameStatusInProgress)
+		enterGame(a, queuedEngine(), seatAlice, seatBob)
 		gtx := testCtx(sz.X, sz.Y)
 		if d := a.layout(gtx); d.Size.X == 0 || d.Size.Y == 0 {
 			t.Fatalf("game screen at %v rendered zero-size", sz)
@@ -355,22 +310,16 @@ func TestGameScreenReactive(t *testing.T) {
 	}
 }
 
-// TestBufferedMovesStripCaptionKeepsHeight: the queue filling and draining
-// must not change the strip's height — the board is centered over it, and a
-// two-pixel change re-centers the whole playfield on every key press. (An
-// empty pixel label is taller than a real one, which is exactly what used to
-// happen when the caption dropped a run.) Checked at 1× and 2× (a HiDPI
-// window).
+// The board is centered over the strip, so a change of its height would move
+// the playfield on every key press. (An empty pixel label is taller than a real
+// one.)
 func TestBufferedMovesStripCaptionKeepsHeight(t *testing.T) {
 	a := newTestApp()
 	for _, scale := range []float32{1, 2} {
 		ctx := func() C {
-			var ops op.Ops
-			return layout.Context{
-				Ops:         &ops,
-				Metric:      unit.Metric{PxPerDp: scale, PxPerSp: scale},
-				Constraints: layout.Constraints{Max: image.Pt(1200, 820)},
-			}
+			gtx := looseCtx(1200, 820)
+			gtx.Metric = unit.Metric{PxPerDp: scale, PxPerSp: scale}
+			return gtx
 		}
 		few := [][]engine.MoveType{{engine.MoveLeft}, {engine.MoveDown}}
 		grouped := [][]engine.MoveType{{engine.MoveLeft, engine.MoveDown, engine.RotateCW}, {engine.MoveHardDrop}, {engine.MoveDown, engine.MoveDown}}
@@ -390,13 +339,8 @@ func TestBufferedMovesStripCaptionKeepsHeight(t *testing.T) {
 	}
 }
 
-// TestBufferedCaption: the caption is the same label plus the plain count for
-// every queue depth — "0" when empty, never a word that comes and goes. It
-// used to read EMPTY against "3 QUEUED" with an IN FLIGHT tail behind them,
-// re-centering the line on every key press. The label is what the strip
-// centres, and the count hangs off its right, so a three-digit queue must
-// still land inside the narrowest strip (the compact screen's) — the strip is
-// only ever as wide as its slot row.
+// Only the count changes with the queue, and a three-digit one still fits
+// inside the compact screen's strip.
 func TestBufferedCaption(t *testing.T) {
 	head, empty := bufferedCaption(0)
 	if empty != "0" {
@@ -416,7 +360,7 @@ func TestBufferedCaption(t *testing.T) {
 	gtx := testCtx(390, 780)
 	strip := a.stripWidth(gtx)
 	headW := a.pixelWidth(gtx, unit.Sp(8), head)
-	lead := (strip - headW) / 2 // where the centred label starts
+	lead := (strip - headW) / 2
 	if lead < 0 {
 		t.Fatalf("compact label %d px wide, past the %d px strip it sits on", headW, strip)
 	}
@@ -425,32 +369,21 @@ func TestBufferedCaption(t *testing.T) {
 	}
 }
 
-// TestBufferedMovesStripWidthIsConstant: the strip is exactly the slot row
-// wide whatever it shows — empty, a few moves, grouped batches with an
-// in-flight count, a queue running past the slots — because the board is
-// centered on it and a wider caption or overflow marker used to shift the
-// whole playfield with every queued move.
+// The strip is as wide as its slot row whatever it shows: the board is centered
+// on it.
 func TestBufferedMovesStripWidthIsConstant(t *testing.T) {
 	a := newTestApp()
-	ctx := func() C {
-		var ops op.Ops
-		return layout.Context{
-			Ops:         &ops,
-			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
-			Constraints: layout.Constraints{Max: image.Pt(1200, 820)},
-		}
-	}
 	many := make([][]engine.MoveType, 12)
 	for i := range many {
 		many[i] = []engine.MoveType{engine.MoveDown}
 	}
 	grouped := [][]engine.MoveType{{engine.MoveDown, engine.MoveDown, engine.MoveDown}, {engine.MoveLeft, engine.MoveLeft}, {engine.MoveDown}}
-	want := a.stripWidth(ctx())
+	want := a.stripWidth(looseCtx(1200, 820))
 	for _, c := range []struct {
 		name    string
 		batches [][]engine.MoveType
 	}{{"empty", nil}, {"few", grouped[:1]}, {"grouped", grouped}, {"overflowing", many}} {
-		if w := a.bufferedMovesStrip(ctx(), c.batches, 3).Size.X; w != want {
+		if w := a.bufferedMovesStrip(looseCtx(1200, 820), c.batches, 3).Size.X; w != want {
 			t.Fatalf("%s: strip width %d px, want the slot row's %d — the board over it would shift", c.name, w, want)
 		}
 	}

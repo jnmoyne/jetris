@@ -15,24 +15,17 @@ import (
 	"jetris/internal/game"
 )
 
-// The create-game wizard: three steps, one choice at a time — the game's
-// name and type (a single playfield everyone shares, scored together or each
-// on their own, or several playfields with a team on each), its rules (how
-// long it runs, and the Modern preset or every rule by hand), and its
-// players (by invitation, or open to anyone at any time, agents included).
-// Every step reads into one config.GameSpec (wizardSpec), which the create
-// paths normalize and store.
+// The create-game wizard's three steps. All of them read into one
+// config.GameSpec (wizardSpec).
 const (
-	wizStepType    = 1 // game type: one playfield or several, and the seats
-	wizStepRules   = 2 // the game's length, and the play rules: the Modern preset, or custom
-	wizStepPlayers = 3 // invite-only or open (with the agent policy)
+	wizStepType    = 1 // name, playfields and seats
+	wizStepRules   = 2 // length, and the Modern preset or custom rules
+	wizStepPlayers = 3 // invite-only, or open with an agent policy
 	wizStepCount   = 3
 )
 
-// handleCreateWizard drives the create-game wizard each frame: Cancel closes
-// it, Back returns one step, and Next advances — on the last step it reads
-// the widgets and launches the game. Returns true while the wizard is open
-// (so the caller draws the modal and suppresses background clicks).
+// handleCreateWizard dispatches the wizard's buttons and reports whether it is
+// open.
 func (a *App) handleCreateWizard(gtx C) bool {
 	if a.createWizStep == 0 {
 		a.wizNameErr = ""
@@ -42,9 +35,7 @@ func (a *App) handleCreateWizard(gtx C) bool {
 		a.createWizStep = 0
 		return false
 	}
-	// A name this game cannot have — one another game holds, or the lobby's
-	// own — is read once a frame here, both to say so under the editor and
-	// to hold the wizard on the step until the creator picks another.
+	// A name the game cannot have holds the wizard on the step.
 	a.wizNameErr = a.wizardNameErr(a.wizardName())
 	if a.wizBackBtn.Clicked(gtx) && a.createWizStep > wizStepType {
 		a.createWizStep--
@@ -59,20 +50,15 @@ func (a *App) handleCreateWizard(gtx C) bool {
 	return a.createWizStep != 0
 }
 
-// wizardName reads step 1's name editor as the game would take it: what a
-// game called this would be named, and be identified by everywhere
-// (config.GameName). Blank — nothing typed, or nothing usable typed — is a
-// game that goes by a generated ID.
+// wizardName is what a game with the typed name would be called, "" for one
+// that goes by a generated ID.
 func (a *App) wizardName() string {
 	return config.GameName(a.gameNameEd.Text())
 }
 
-// wizardNameErr is why a game cannot be called name, in the words the
-// creator reads under the editor: the lobby keeps "lobby" for its own chat
-// and voice, and a name another game already holds is not free — a name is
-// the game's ID, so no two games share one. Blank means the name is this
-// game's for the taking. (The check is the lobby as this client sees it; the
-// create itself is the arbiter, and says the same thing if it loses a race.)
+// wizardNameErr is why a game cannot be called name, or "". A name is the
+// game's ID, so no two games share one. This checks the lobby as this client
+// sees it; the create itself is the arbiter.
 func (a *App) wizardNameErr(name string) string {
 	if name == "" {
 		return ""
@@ -90,75 +76,61 @@ func (a *App) wizardNameErr(name string) string {
 	return ""
 }
 
-// wizardMultiple reports whether step 1 has several playfields picked.
 func (a *App) wizardMultiple() bool { return a.boardsEnum.Value == "multiple" }
 
-// wizardIndividual reports whether step 1 has the single playfield scored
-// per seat (its "Competitive" kind) — a choice only a board with company
-// offers: one player on one playfield is a solo game, scored as itself.
+// wizardIndividual reports a single playfield scored per seat. One player alone
+// is a solo game, scored as itself.
 func (a *App) wizardIndividual() bool {
 	return !a.wizardMultiple() && a.wizardCount() > 1 && a.singleKindEnum.Value == "competitive"
 }
 
-// wizardCount reads step 1's seat-count editor: players PER PLAYFIELD when
-// there are several, the total player count on a single one. Blank, junk or
-// less than one falls back to one — a solo run on a single playfield, a
-// board of their own per playfield — so the step's live readouts and the
-// create itself always agree.
-func (a *App) wizardCount() int {
-	count, err := strconv.Atoi(strings.TrimSpace(a.countEd.Text()))
-	if err != nil || count < 1 {
-		return 1
+// wizardCount is the number of players per playfield.
+func (a *App) wizardCount() int { return max(1, editorInt(&a.countEd, 1)) }
+
+// editorInt is the number in the editor, or def if it is blank or junk.
+func editorInt(ed *widget.Editor, def int) int {
+	n, err := strconv.Atoi(strings.TrimSpace(ed.Text()))
+	if err != nil {
+		return def
 	}
-	return count
+	return n
 }
 
-// wizardTeamNames reads step 3's team-name editors for n teams: each trimmed
-// and capped (config.NormalizeTeamNames), a blank one the team's default
-// piece colour.
+// wizardTeamNames reads the team-name editors; a blank one gets its default.
 func (a *App) wizardTeamNames(n int) []string {
 	names := make([]string, 0, n)
-	for t := 0; t < n && t < len(a.teamNameEds); t++ {
+	for t := range min(n, len(a.teamNameEds)) {
 		names = append(names, a.teamNameEds[t].Text())
 	}
 	return config.NormalizeTeamNames(names, n)
 }
 
-// extraColsRange maps the board-width slider's 0..1 position to the whole
-// number of columns one seat adds, and back to that column's detent.
 var extraColsRange = knobRange{config.MinExtraColumns, config.MaxExtraColumns, 1}
 
-// setExtraColumns sets the board-width knob — how many columns a shared
-// board gains per seat beyond the first — and mirrors it onto its slider.
+// setExtraColumns sets how many columns a shared board gains per seat beyond
+// the first, and mirrors it onto the slider.
 func (a *App) setExtraColumns(v int) {
 	a.extraCols = min(max(v, config.MinExtraColumns), config.MaxExtraColumns)
 	a.extraColsFloat.Value = extraColsRange.pos(a.extraCols)
 }
 
-// extraRowsRange maps the board-height slider's 0..1 position to the whole
-// number of rows one seat adds, and back to that row's detent.
 var extraRowsRange = knobRange{config.MinExtraRows, config.MaxExtraRows, 1}
 
-// setExtraRows sets the board-height knob — how many rows a shared board
-// gains per seat beyond the first — and mirrors it onto its slider.
+// setExtraRows is setExtraColumns for the board's rows.
 func (a *App) setExtraRows(v int) {
 	a.extraRows = config.ExtraRowsPerPlayer(v)
 	a.extraRowsFloat.Value = extraRowsRange.pos(a.extraRows)
 }
 
-// playfieldsRange maps the playfield-count slider's 0..1 position to the
-// whole number of playfields a multi-playfield game has, and back.
 var playfieldsRange = knobRange{config.MinTeamCount, config.MaxTeamCount, 1}
 
-// setPlayfieldCount sets the playfield-count knob — how many boards a
-// multi-playfield game is played on — and mirrors it onto its slider.
+// setPlayfieldCount sets how many boards a multi-playfield game has, and
+// mirrors it onto the slider.
 func (a *App) setPlayfieldCount(v int) {
 	a.playfieldCount = config.NormalizeTeamCount(v)
 	a.playfieldsFloat.Value = playfieldsRange.pos(a.playfieldCount)
 }
 
-// wizardPlayfieldCount reads step 1's playfield-count knob: how many boards
-// a multi-playfield game is played on, and 1 for a single playfield.
 func (a *App) wizardPlayfieldCount() int {
 	if !a.wizardMultiple() {
 		return 1
@@ -166,10 +138,8 @@ func (a *App) wizardPlayfieldCount() int {
 	return config.NormalizeTeamCount(a.playfieldCount)
 }
 
-// wizardSurvival reads step 2's game-length choice as the rising floor: the
-// tier radio's choice when the length is "survival" on a single playfield,
-// none otherwise — several playfields raise garbage at each other, so the
-// choice is never offered there and a stale one is ignored.
+// wizardSurvival is the chosen survival tier. Several playfields raise garbage
+// at each other, so a stale choice is ignored there.
 func (a *App) wizardSurvival() config.Survival {
 	if a.wizardMultiple() || a.lengthEnum.Value != "survival" {
 		return config.SurvivalNone
@@ -181,29 +151,22 @@ func (a *App) wizardSurvival() config.Survival {
 	return tier
 }
 
-// wizardLineGoal reads step 2's game-length choice: 0 for "until top out"
-// and for the rising floor, else the lines editor's number — blank or junk
-// is the classic forty.
+// wizardLineGoal is the chosen number of lines, 0 for the other game lengths.
 func (a *App) wizardLineGoal() int {
 	if a.lengthEnum.Value != "lines" {
 		return 0
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(a.lineGoalEd.Text()))
-	if err != nil || n < 1 {
+	n := editorInt(&a.lineGoalEd, 0)
+	if n < 1 {
 		n = config.DefaultLineGoal
 	}
 	return config.NormalizeLineGoal(n)
 }
 
-// wizardSpec reads every step into the game's creation spec, normalized —
-// the one read-out the create paths, the step readouts and the tests all
-// share. The name is passed as typed and cut by the normalization
-// (config.GameName): what comes out is the game's name AND its ID, or
-// nothing at all, in which case the game is dealt a generated one. The game types map onto the modes like this: a single playfield is
-// a cooperative-mode board (scored together, or per seat — Scoring), several
-// playfields with one player each are competitive (a board each, the last
-// standing wins), with more a teams game. The Modern preset keeps the
-// board's growth and the deal at their defaults; custom rules set them.
+// wizardSpec reads every step into the normalized creation spec. A single
+// playfield is a cooperative-mode board, scored together or per seat. Several
+// playfields are a competitive game with one player each, a teams game with
+// more.
 func (a *App) wizardSpec() config.GameSpec {
 	spec := config.GameSpec{
 		Name:       a.gameNameEd.Text(),
@@ -233,26 +196,17 @@ func (a *App) wizardSpec() config.GameSpec {
 		spec.Rules = config.ModernRules()
 		spec.ExtraColumns, spec.ExtraRows, spec.SplitPieces = config.DefaultExtraColumns, config.DefaultExtraRows, false
 	}
-	// Agent policy (open games): how many seats idle agent players may take
-	// — on each team of a teams game, in the whole game elsewhere — and
-	// whether an agent left as the only player waits for company. Unchecked
-	// = 0 = agents may not join; the count is clamped to the seats it counts
-	// over by the normalization. An invite-only game's policy is per
-	// invitation.
+	// An open game's agent cap: per team in a teams game, per game elsewhere, 0
+	// for no agents. An invite-only game decides per invitation.
 	if !spec.InviteOnly && a.allowAgentsCb.Value {
-		n, err := strconv.Atoi(strings.TrimSpace(a.maxAgentsEd.Text()))
-		if err != nil || n < 1 {
-			n = 1
-		}
-		spec.MaxAgents = n
+		spec.MaxAgents = max(1, editorInt(&a.maxAgentsEd, 1))
 		spec.AgentsPauseAlone = a.pauseAgentsCb.Value
 	}
 	return spec.Normalized()
 }
 
-// finishCreateWizard reads the wizard's widgets into the spec, closes the
-// wizard, and launches the game: an invite-only game is created and hands
-// off to the invitee picker, an open game is created directly.
+// finishCreateWizard launches the game, through the invitee picker if it is
+// invite-only.
 func (a *App) finishCreateWizard() {
 	spec := a.wizardSpec()
 	a.createWizStep = 0
@@ -260,12 +214,10 @@ func (a *App) finishCreateWizard() {
 		go a.openInvitePicker(spec)
 		return
 	}
-	go func() { a.createGame(spec) }()
+	go a.createGame(spec)
 }
 
-// setCustomRules loads the wizard's custom-rules widgets from a rules bundle
-// — the Modern preset at startup (App.New), so custom rules begin as the
-// preset and the creator changes only what they mean to change.
+// setCustomRules loads the custom-rules widgets from r.
 func (a *App) setCustomRules(r config.GameRules) {
 	a.nextCountEd.SetText(strconv.Itoa(r.NextCount))
 	a.ghostCb.Value = r.Ghost
@@ -277,8 +229,7 @@ func (a *App) setCustomRules(r config.GameRules) {
 	a.attackTableCb.Value = r.GuidelineGarbage
 }
 
-// bagRadio is the piece-bag radio's value for a bag kind (wizardBag read
-// backwards).
+// bagRadio is wizardBag's inverse.
 func bagRadio(bag config.Bag) string {
 	switch bag.Normalized() {
 	case config.BagDouble:
@@ -290,42 +241,22 @@ func bagRadio(bag config.Bag) string {
 	}
 }
 
-// customRules reads the wizard's custom-rules widgets. The upcoming-piece
-// preview is how many next pieces the game reveals to everyone (players,
-// spectators, agents): blank or junk falls back to the Modern preset's
-// count. The ghost, the hold and the hidden rows are per-game rules like the
-// preview — the creator's checkboxes decide them for every seat — and so is
-// the bag the pieces are dealt from (wizardBag). Garbage holes are how many
-// empty cells every garbage row is raised with in the games that raise
-// garbage (blank or junk: the preset's one hole), with the random-positions
-// and modern-attack-table checkboxes beside it. Ranges are clamped by
-// GameRules.Normalized.
+// customRules reads the custom-rules widgets. A blank or junk number gets the
+// preset's; GameRules.Normalized clamps the ranges.
 func (a *App) customRules() config.GameRules {
 	preset := config.ModernRules()
-	nextCount, err := strconv.Atoi(strings.TrimSpace(a.nextCountEd.Text()))
-	if err != nil {
-		nextCount = preset.NextCount
-	}
-	holes, err := strconv.Atoi(strings.TrimSpace(a.holesEd.Text()))
-	if err != nil {
-		holes = preset.GarbageHoles
-	}
 	return config.GameRules{
-		NextCount:          nextCount,
+		NextCount:          editorInt(&a.nextCountEd, preset.NextCount),
 		Ghost:              a.ghostCb.Value,
 		Hold:               a.holdCb.Value,
 		Bag:                a.wizardBag(),
 		ShowHeadroom:       a.headroomCb.Value,
-		GarbageHoles:       holes,
+		GarbageHoles:       editorInt(&a.holesEd, preset.GarbageHoles),
 		RandomGarbageHoles: a.randomHolesCb.Value,
 		GuidelineGarbage:   a.attackTableCb.Value,
 	}
 }
 
-// wizardBag reads step 2's piece-bag radio (custom rules): the randomizer
-// every seat's sequence is dealt with — the standard 7-bag unless the creator
-// picked the double bag or no bag at all (config.Bag). The Modern preset
-// never asks: the modern randomizer is the 7-bag.
 func (a *App) wizardBag() config.Bag {
 	switch a.bagEnum.Value {
 	case "double":
@@ -337,9 +268,7 @@ func (a *App) wizardBag() config.Bag {
 	}
 }
 
-// bagHint describes the bag the radio has picked in the terms a player feels
-// it: whether two of a kind can come back to back, and how long a drought of
-// one type can last.
+// bagHint says what the bag means for repeats and droughts.
 func bagHint(bag config.Bag) string {
 	switch bag {
 	case config.BagDouble:
@@ -351,25 +280,17 @@ func bagHint(bag config.Bag) string {
 	}
 }
 
-// createWizardOverlay renders the modal create-game wizard. All actions are
-// dispatched by handleCreateWizard; this only draws.
 func (a *App) createWizardOverlay(gtx C) D {
 	step := a.createWizStep
 	if step == 0 {
 		return D{}
 	}
-	stepTitle := ""
-	var body layout.Widget
+	stepTitle, body := "PLAYERS", a.wizardPlayersStep
 	switch step {
 	case wizStepType:
-		stepTitle = "GAME TYPE"
-		body = a.wizardTypeStep
+		stepTitle, body = "GAME TYPE", a.wizardTypeStep
 	case wizStepRules:
-		stepTitle = "GAME RULES"
-		body = a.wizardRulesStep
-	default:
-		stepTitle = "PLAYERS"
-		body = a.wizardPlayersStep
+		stepTitle, body = "GAME RULES", a.wizardRulesStep
 	}
 	nextLabel := "Next"
 	if step == wizStepPlayers {
@@ -379,96 +300,69 @@ func (a *App) createWizardOverlay(gtx C) D {
 		}
 	}
 
-	// The body scrolls when the step is taller than the window leaves it
-	// (the custom rules step at the minimum window height): the window
-	// height less the modal's header, footer and chrome is what it may take
-	// before scrolling.
+	// The body scrolls when it is taller than the window leaves after the
+	// modal's header, footer and chrome.
 	bodyMaxY := max(gtx.Constraints.Max.Y-gtx.Dp(200), gtx.Dp(120))
+	box := func(gtx C) D {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(a.pixel(unit.Sp(13), "CREATE A NEW GAME", colFg).Layout),
+			layout.Rigid(spacer(6)),
+			layout.Rigid(a.pixel(unit.Sp(9), fmt.Sprintf("STEP %d OF %d — %s", step, wizStepCount, stepTitle), colAccent).Layout),
+			layout.Rigid(spacer(14)),
+			layout.Rigid(func(gtx C) D {
+				gtx.Constraints.Min.Y = 0
+				gtx.Constraints.Max.Y = min(gtx.Constraints.Max.Y, bodyMaxY)
+				return material.List(a.th, &a.wizList).Layout(gtx, 1, func(gtx C, _ int) D { return body(gtx) })
+			}),
+			layout.Rigid(spacer(18)),
+			layout.Rigid(func(gtx C) D {
+				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx C) D { return a.dangerButton(gtx, &a.wizCancelBtn, "Cancel") }),
+					layout.Flexed(1, func(gtx C) D { return D{Size: gtx.Constraints.Min} }),
+					layout.Rigid(func(gtx C) D {
+						if step == wizStepType {
+							return D{}
+						}
+						return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
+							return a.secondaryButton(gtx, &a.wizBackBtn, "Back")
+						})
+					}),
+					layout.Rigid(func(gtx C) D { return a.primaryButton(gtx, &a.wizNextBtn, nextLabel) }),
+				)
+			}),
+		)
+	}
 	return layout.Center.Layout(gtx, func(gtx C) D {
 		gtx.Constraints.Max.X = modalW(gtx, 480)
-		return a.tutMark(gtx, tutWizard, func(gtx C) D {
-			return a.createWizardBox(gtx, step, wizStepCount, stepTitle, nextLabel, bodyMaxY, body)
-		})
+		return a.tutMark(gtx, tutWizard, func(gtx C) D { return framedBox(gtx, 20, colAccent, box) })
 	})
 }
 
-// createWizardBox is the wizard's dialog: the title, the step line, the
-// step's body in its scrolling slot, and the buttons under it.
-func (a *App) createWizardBox(gtx C, step, total int, stepTitle, nextLabel string, bodyMaxY int, body layout.Widget) D {
-	return hardShadow(gtx, func(gtx C) D {
-		return widget.Border{Color: colAccent, Width: unit.Dp(3)}.Layout(gtx, func(gtx C) D {
-			return background(gtx, colBg, func(gtx C) D {
-				return layout.UniformInset(unit.Dp(20)).Layout(gtx, func(gtx C) D {
-					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-						layout.Rigid(a.pixel(unit.Sp(13), "CREATE A NEW GAME", colFg).Layout),
-						layout.Rigid(spacer(6)),
-						layout.Rigid(a.pixel(unit.Sp(9), fmt.Sprintf("STEP %d OF %d — %s", step, total, stepTitle), colAccent).Layout),
-						layout.Rigid(spacer(14)),
-						layout.Rigid(func(gtx C) D {
-							gtx.Constraints.Min.Y = 0
-							gtx.Constraints.Max.Y = min(gtx.Constraints.Max.Y, bodyMaxY)
-							return material.List(a.th, &a.wizList).Layout(gtx, 1, func(gtx C, _ int) D { return body(gtx) })
-						}),
-						layout.Rigid(spacer(18)),
-						layout.Rigid(func(gtx C) D {
-							return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-								layout.Rigid(func(gtx C) D { return a.dangerButton(gtx, &a.wizCancelBtn, "Cancel") }),
-								layout.Flexed(1, func(gtx C) D { return D{Size: gtx.Constraints.Min} }),
-								layout.Rigid(func(gtx C) D {
-									if step == wizStepType {
-										return D{}
-									}
-									return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, func(gtx C) D {
-										return a.secondaryButton(gtx, &a.wizBackBtn, "Back")
-									})
-								}),
-								layout.Rigid(func(gtx C) D { return a.primaryButton(gtx, &a.wizNextBtn, nextLabel) }),
-							)
-						}),
-					)
-				})
-			})
-		})
-	})
-}
-
-// wizardRadio is one full-width wizard choice: a radio button whose label
-// carries the choice and a short dash description.
 func (a *App) wizardRadio(enum *widget.Enum, value, label string) layout.Widget {
 	return func(gtx C) D {
-		rb := material.RadioButton(a.th, enum, value, label)
-		rb.Color = colFg
-		return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3)}.Layout(gtx, rb.Layout)
+		return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3)}.Layout(gtx, a.radio(enum, value, label))
 	}
 }
 
-// wizardSubRadio is a wizardRadio indented under the choice it refines.
 func (a *App) wizardSubRadio(enum *widget.Enum, value, label string) layout.Widget {
 	return func(gtx C) D {
 		return layout.Inset{Left: unit.Dp(24)}.Layout(gtx, a.wizardRadio(enum, value, label))
 	}
 }
 
-// wizardCheckBox is one wizard setting: a checkbox and, under it, the line
-// that says what it does in the terms a player feels it.
+// wizardCheckBox is a checkbox over a line on what it does.
 func (a *App) wizardCheckBox(cb *widget.Bool, label, hint string) layout.Widget {
 	return func(gtx C) D {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-			layout.Rigid(func(gtx C) D {
-				c := material.CheckBox(a.th, cb, label)
-				c.Color = colFg
-				c.IconColor = colAccent
-				return c.Layout(gtx)
-			}),
+			layout.Rigid(a.checkBox(cb, label)),
 			layout.Rigid(spacer(4)),
 			layout.Rigid(a.body(hint, colMuted)),
 		)
 	}
 }
 
-// wizardSlider is one wizard knob: its label, the slider snapped to the
-// range's whole-number detents (the value mirrored into v), the value beside
-// it, and under them the line that says what the value means.
+// wizardSlider is a labelled slider over a line on what it means. It snaps to
+// whole numbers, mirrored into v.
 func (a *App) wizardSlider(label string, f *widget.Float, rng knobRange, v *int, hint string) layout.Widget {
 	return func(gtx C) D {
 		if f.Update(gtx) {
@@ -496,33 +390,22 @@ func (a *App) wizardSlider(label string, f *widget.Float, rng knobRange, v *int,
 	}
 }
 
-// wizardNumber is one wizard number: its label and a short editor beside it,
-// the hint what a blank editor means.
+// wizardNumber is a labelled short editor. note, if any, goes after it.
 func (a *App) wizardNumber(label string, ed *widget.Editor, hint string, note layout.Widget) layout.Widget {
 	return func(gtx C) D {
 		kids := []layout.FlexChild{
 			layout.Rigid(a.body(label, colMuted)),
 			layout.Rigid(hSpacer(6)),
-			layout.Rigid(func(gtx C) D {
-				gtx.Constraints.Max.X = gtx.Dp(48)
-				gtx.Constraints.Min.X = gtx.Dp(48)
-				return a.editorBox(gtx, ed, hint)
-			}),
+			layout.Rigid(a.fixedEditor(48, ed, hint)),
 		}
 		if note != nil {
-			kids = append(kids, layout.Rigid(func(gtx C) D {
-				return layout.Inset{Left: unit.Dp(10)}.Layout(gtx, note)
-			}))
+			kids = append(kids, layout.Rigid(hSpacer(10)), layout.Rigid(note))
 		}
 		return layout.Flex{Alignment: layout.Middle}.Layout(gtx, kids...)
 	}
 }
 
-// wizardTypeStep is step 1: what the game is called, then one playfield
-// everyone shares — how many players, and with company whether they score
-// together (co-op) or each seat on its own (competitive); one player alone
-// is a solo game — or several playfields, a team on each: how many
-// playfields and how many players on each.
+// wizardTypeStep is step 1: the name, then one shared playfield or several.
 func (a *App) wizardTypeStep(gtx C) D {
 	multiple := a.wizardMultiple()
 	spec := a.wizardSpec()
@@ -541,9 +424,6 @@ func (a *App) wizardTypeStep(gtx C) D {
 						if spec.PlayerCount != 1 {
 							return D{}
 						}
-						// A crew of one: the shared board and score are
-						// theirs alone, and the game is a run at the solo
-						// high score — nothing to score together or apart.
 						return a.body("(solo — you play for the high score)", colMuted)(gtx)
 					})),
 					layout.Rigid(func(gtx C) D {
@@ -589,13 +469,8 @@ func (a *App) wizardTypeStep(gtx C) D {
 	)
 }
 
-// wizardNameField is step 1's name: the editor, and under it what the name
-// does — the game's ID, so the lobby lists it by name, its link carries the
-// name and its stream is JETRIS_GAME_<name>. What a game called this would
-// actually be named is spelt out as it is typed (config.GameName cuts a name
-// to what a stream name, a subject and a KV key all take), and a name this
-// game cannot have (wizardNameErr) is said in red — the wizard holds the
-// step until it is changed.
+// wizardNameField is the name editor over what the name does, or why the game
+// cannot have it.
 func (a *App) wizardNameField(gtx C) D {
 	name := a.wizardName()
 	hint, col := "Unnamed: the game is listed and shared by an ID of its own.", colMuted
@@ -606,32 +481,19 @@ func (a *App) wizardNameField(gtx C) D {
 		hint, col = a.wizNameErr, colErr
 	}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-		layout.Rigid(func(gtx C) D {
-			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-				layout.Rigid(a.body("Name:", colMuted)),
-				layout.Rigid(hSpacer(6)),
-				layout.Flexed(1, func(gtx C) D {
-					return a.editorBox(gtx, &a.gameNameEd, "optional")
-				}),
-			)
-		}),
+		layout.Rigid(a.labeledEditor("Name:", colMuted, &a.gameNameEd, "optional")),
 		layout.Rigid(spacer(4)),
 		layout.Rigid(a.body(hint, col)),
 	)
 }
 
-// wizardRulesStep is step 2: how long the game runs — until someone tops
-// out, until a playfield has cleared a number of lines, or, on a single
-// playfield, until the rising floor wins (survival, with its tier) — and
-// the play rules, fixed at creation, one setting for every seat: a single
-// radio picks the Modern preset (every rule at the setting closest to modern
-// play, listed read-only) or custom rules, each its own control.
+// wizardRulesStep is step 2: how long the game runs, then the Modern preset or
+// each rule by hand.
 func (a *App) wizardRulesStep(gtx C) D {
 	custom := a.rulesEnum.Value == "custom"
 	if a.wizardMultiple() && a.lengthEnum.Value == "survival" {
-		// The floor rises on a single playfield only: several playfields
-		// raise garbage at each other. A choice made for one board falls
-		// back to the classic length when the creator goes back for more.
+		// The floor rises on a single playfield only: drop a choice made before
+		// going back for more.
 		a.lengthEnum.Value = "topout"
 	}
 	spec := a.wizardSpec()
@@ -649,17 +511,10 @@ func (a *App) wizardRulesStep(gtx C) D {
 	kids := []layout.FlexChild{
 		layout.Rigid(a.body("Game length:", colMuted)),
 		layout.Rigid(a.wizardRadio(&a.lengthEnum, "topout", "Until top out")),
-		layout.Rigid(func(gtx C) D {
-			return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-				layout.Rigid(a.wizardRadio(&a.lengthEnum, "lines", "A number of lines:")),
-				layout.Rigid(hSpacer(6)),
-				layout.Rigid(func(gtx C) D {
-					gtx.Constraints.Max.X = gtx.Dp(56)
-					gtx.Constraints.Min.X = gtx.Dp(56)
-					return a.editorBox(gtx, &a.lineGoalEd, strconv.Itoa(config.DefaultLineGoal))
-				}),
-			)
-		}),
+		layout.Rigid(hRow(6,
+			a.wizardRadio(&a.lengthEnum, "lines", "A number of lines:"),
+			a.fixedEditor(56, &a.lineGoalEd, strconv.Itoa(config.DefaultLineGoal)),
+		)),
 	}
 	if !a.wizardMultiple() {
 		kids = append(kids, layout.Rigid(a.wizardRadio(&a.lengthEnum, "survival", "Survival — the floor rises until you top out")))
@@ -686,9 +541,7 @@ func (a *App) wizardRulesStep(gtx C) D {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 }
 
-// survivalTierLabel is a tier's radio line: its name and its pace — how
-// often the floor rises at level 1 and by level 15, and by how many rows
-// (game.SurvivalPaceOf).
+// survivalTierLabel is a tier's name and pace.
 func survivalTierLabel(tier config.Survival) string {
 	p := game.SurvivalPaceOf(tier)
 	rows := "one row"
@@ -701,14 +554,12 @@ func survivalTierLabel(tier config.Survival) string {
 	return fmt.Sprintf("%s — %s every %s at level 1, every %s by level 15", tier, rows, secondsLabel(p.Start), secondsLabel(p.End))
 }
 
-// secondsLabel is a duration in seconds for a wizard line: "2.5 s", "3 s".
+// secondsLabel renders "2.5 s" or "3 s".
 func secondsLabel(d time.Duration) string {
 	return strings.TrimSuffix(strings.TrimSuffix(fmt.Sprintf("%.1f", d.Seconds()), "0"), ".") + " s"
 }
 
-// wizardModernRules is the read-only view of the Modern preset
-// (config.ModernRules) for the game being created: one line per rule, so
-// the creator sees exactly what the game will play by.
+// wizardModernRules lists the preset's rules, read-only.
 func (a *App) wizardModernRules(gtx C, spec config.GameSpec) D {
 	kids := []layout.FlexChild{
 		layout.Rigid(a.body("The modern preset, as close as this game can offer:", colMuted)),
@@ -731,10 +582,7 @@ func (a *App) wizardModernRules(gtx C, spec config.GameSpec) D {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 }
 
-// modernSummary lists the Modern preset's rules as (rule, setting)
-// pairs for the game being created — the board and the deal for a shared
-// playfield with company, the garbage rules only where several playfields
-// raise garbage at each other, or where the floor rises.
+// modernSummary lists the preset's (rule, setting) pairs that apply to spec.
 func modernSummary(spec config.GameSpec) [][2]string {
 	r := config.ModernRules().Normalized(spec.Mode, spec.Survival)
 	rows := [][2]string{
@@ -765,11 +613,7 @@ func modernSummary(spec config.GameSpec) [][2]string {
 	return rows
 }
 
-// wizardCustomRules is the custom half of step 2: every rule as its own
-// control — the shared board's growth per player and the deal where a
-// playfield has company, the garbage rules where several playfields raise
-// garbage at each other (the holes alone where the floor rises: nothing
-// attacks anybody there).
+// wizardCustomRules is one control per rule that applies to spec.
 func (a *App) wizardCustomRules(gtx C, spec config.GameSpec) D {
 	seats := spec.SeatsPerPlayfield()
 	garbage := spec.Playfields() > 1
@@ -837,11 +681,8 @@ func (a *App) wizardCustomRules(gtx C, spec config.GameSpec) D {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, kids...)
 }
 
-// wizardPlayersStep is step 3: for a multi-playfield game with teams, what
-// each team is called (the piece colours unless renamed); then invite-only,
-// or open — and for an open game, whether idle agent players may take seats,
-// at most how many (on each team, where there are teams), and whether an
-// agent left as the only player waits for company.
+// wizardPlayersStep is step 3: the team names, then invite-only or open with an
+// agent policy.
 func (a *App) wizardPlayersStep(gtx C) D {
 	open := a.createJoinEnum.Value == "open"
 	hint := "Next you'll pick the players to invite; the game starts once every seat is filled and ready."
@@ -898,10 +739,6 @@ func (a *App) wizardPlayersStep(gtx C) D {
 	)
 }
 
-// wizardTeamNameEditors is step 3's team-name editors, one per playfield of
-// a teams game: each team is called after a piece colour — Cyan, Yellow,
-// Purple, Green, Red, Blue — unless the creator types another name (up to
-// config.MaxTeamNameLen letters; a blank one keeps the colour).
 func (a *App) wizardTeamNameEditors(gtx C, spec config.GameSpec) D {
 	n := spec.TeamCount
 	kids := []layout.FlexChild{
@@ -909,23 +746,14 @@ func (a *App) wizardTeamNameEditors(gtx C, spec config.GameSpec) D {
 		layout.Rigid(spacer(4)),
 	}
 	defaults := config.DefaultTeamNames(n)
-	for t := 0; t < n && t < len(a.teamNameEds); t++ {
-		t := t
+	for t := range min(n, len(a.teamNameEds)) {
+		label := func(gtx C) D {
+			gtx.Constraints.Min.X = gtx.Dp(90)
+			return a.body(fmt.Sprintf("Playfield %d:", t+1), colMuted)(gtx)
+		}
 		kids = append(kids, layout.Rigid(func(gtx C) D {
-			return layout.Inset{Top: unit.Dp(2), Bottom: unit.Dp(2)}.Layout(gtx, func(gtx C) D {
-				return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
-					layout.Rigid(func(gtx C) D {
-						gtx.Constraints.Min.X = gtx.Dp(90)
-						return a.body(fmt.Sprintf("Playfield %d:", t+1), colMuted)(gtx)
-					}),
-					layout.Rigid(hSpacer(6)),
-					layout.Rigid(func(gtx C) D {
-						gtx.Constraints.Max.X = gtx.Dp(160)
-						gtx.Constraints.Min.X = gtx.Dp(160)
-						return a.editorBox(gtx, &a.teamNameEds[t], defaults[t])
-					}),
-				)
-			})
+			return layout.Inset{Top: unit.Dp(2), Bottom: unit.Dp(2)}.Layout(gtx,
+				hRow(6, label, a.fixedEditor(160, &a.teamNameEds[t], defaults[t])))
 		}))
 	}
 	kids = append(kids,

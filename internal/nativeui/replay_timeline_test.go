@@ -11,8 +11,8 @@ import (
 	"jetris/internal/game"
 )
 
-// replayFeed builds a timeline the way the loader does: messages in stream
-// order, each with the original time it was recorded at.
+// replayFeed builds a timeline as the loader does, from messages in stream order
+// with the times they were recorded at.
 type replayFeed struct {
 	b  *replayBuilder
 	t0 time.Time
@@ -26,7 +26,7 @@ func (f *replayFeed) at(off time.Duration, subject string, v any) {
 	f.batch(off, subject, v, "")
 }
 
-// batch is at for a message the copy marks as committed in an atomic batch.
+// batch is at for a message of an atomic batch.
 func (f *replayFeed) batch(off time.Duration, subject string, v any, id string) {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -37,10 +37,7 @@ func (f *replayFeed) batch(off time.Duration, subject string, v any, id string) 
 
 func lockedCell() game.Cell { return game.Cell{Occupied: true, PieceType: game.PieceL} }
 
-// The timeline's clock starts at the countdown — the game as the stream
-// recorded it — so the lobby wait before it never reaches the playhead, the
-// numbers land a second apart, and the meta that starts the game is where the
-// countdown stops being shown.
+// The timeline starts at the countdown, not in the lobby wait before it.
 func TestReplayTimelineBuild(t *testing.T) {
 	const id = "g1"
 	rec := config.ArchiveRecord{GameID: id, Mode: config.ModeCompetitive, PlayerCount: 2,
@@ -48,18 +45,17 @@ func TestReplayTimelineBuild(t *testing.T) {
 	t0 := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 	f := newReplayFeed(rec, t0)
 
-	// Four minutes of lobby before anything: created, a join, a readying up.
+	// Four minutes in the lobby, then the countdown, the start, and two cells.
 	f.at(-4*time.Minute, replayMetaSubject(id), config.GameMeta{GameID: id, Status: config.GameStatusCreated})
 	f.at(-3*time.Minute, config.ReplayCopySubject(id, config.RosterSubject(id, "alice")), map[string]string{"player_id": "alice"})
 	f.at(-time.Minute, replayMetaSubject(id), config.GameMeta{GameID: id, Status: config.GameStatusStarting})
-	// The countdown, then the start, then two cells a second apart.
 	for i, n := range []int{3, 2, 1, 0} {
 		f.at(time.Duration(i)*time.Second, replayCountdownSubject(id), map[string]int{"seconds": n})
 	}
 	f.at(4700*time.Millisecond, replayMetaSubject(id), config.GameMeta{GameID: id, Status: config.GameStatusInProgress})
 	f.at(5*time.Second, config.ReplayCopySubject(id, config.CompetitiveCellSubject(id, "alice", 6, 2)), lockedCell())
 	f.at(6*time.Second, config.ReplayCopySubject(id, config.CompetitiveCellSubject(id, "bob", 7, 3)), lockedCell())
-	// A garbage register write is not a cell and never reaches a board.
+	// A garbage register is not a cell.
 	f.at(7*time.Second, config.ReplayCopySubject(id, config.CompetitiveGarbageSubject(id, "alice")), map[string]int{"rows": 2})
 	tl := f.b.finish()
 
@@ -85,8 +81,6 @@ func TestReplayTimelineBuild(t *testing.T) {
 		t.Errorf("duration = %v, want %v (the last cell)", got, want)
 	}
 
-	// The countdown as a function of the playhead: the last number recorded
-	// at or before it, and nothing at all once the game has started.
 	for _, tc := range []struct {
 		head time.Duration
 		n    int
@@ -107,8 +101,7 @@ func TestReplayTimelineBuild(t *testing.T) {
 	}
 }
 
-// A recording with no in_progress meta (an older copy, or one whose start was
-// trimmed) still stops counting down: the first cell write is the game.
+// Without an in_progress meta, as in an old copy, the first cell starts the game.
 func TestReplayTimelineStartsAtFirstCell(t *testing.T) {
 	const id = "g2"
 	rec := config.ArchiveRecord{GameID: id, Mode: config.ModeCooperative, PlayerCount: 2}
@@ -125,16 +118,12 @@ func TestReplayTimelineStartsAtFirstCell(t *testing.T) {
 	}
 }
 
-// Seeking is the whole player: forwards walks the cells on, backwards rebuilds
-// from empty, and either way the boards hold exactly what the recording had at
-// the playhead.
 func TestReplaySeek(t *testing.T) {
 	const id = "g3"
 	rec := config.ArchiveRecord{GameID: id, Mode: config.ModeCooperative, PlayerCount: 2}
 	f := newReplayFeed(rec, time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC))
 	f.at(0, replayCountdownSubject(id), map[string]int{"seconds": 0})
 	cellSubj := func(r, c int) string { return config.ReplayCopySubject(id, config.CoopCellSubject(id, r, c)) }
-	// A cell written at 1s, vacated at 3s; a second cell written at 2s.
 	f.at(time.Second, cellSubj(10, 4), lockedCell())
 	f.at(2*time.Second, cellSubj(11, 5), lockedCell())
 	f.at(3*time.Second, cellSubj(10, 4), game.Cell{})
@@ -152,9 +141,9 @@ func TestReplaySeek(t *testing.T) {
 		{1500 * time.Millisecond, true, false, 1},
 		{2500 * time.Millisecond, true, true, 2},
 		{4 * time.Second, false, true, 3},         // forwards over the vacate
-		{1500 * time.Millisecond, true, false, 1}, // backwards: rebuilt from empty
+		{1500 * time.Millisecond, true, false, 1}, // backwards
 		{0, false, false, 0},
-		{time.Hour, false, true, 3}, // past the end: everything applied
+		{time.Hour, false, true, 3}, // past the end
 	} {
 		rv.seek(tc.head)
 		if occupied(10, 4) != tc.a || occupied(11, 5) != tc.b || rv.cursor != tc.wantCursor {
@@ -164,10 +153,8 @@ func TestReplaySeek(t *testing.T) {
 	}
 }
 
-// An atomic batch is painted whole: its messages were recorded a little
-// apart, and a playhead that falls between them shows the board from before
-// the batch or after it, never a part of it — by the batch's id, and for a
-// recording copied without ids by the pace of its cell writes.
+// The playhead never shows a part of an atomic batch, whose messages were recorded
+// a little apart: told by its id or, in a copy without ids, by their pace.
 func TestReplaySeekPaintsABatchWhole(t *testing.T) {
 	for _, ids := range []bool{true, false} {
 		const id = "g3"
@@ -181,9 +168,8 @@ func TestReplaySeekPaintsABatchWhole(t *testing.T) {
 			}
 			return ""
 		}
-		// A lock of three cells at 1s, its messages 100 µs apart; then the
-		// clear a millisecond behind it: the row vacated, a cell written
-		// below, again 100 µs apart.
+		// A lock of three cells, and a millisecond later the clear: a cell
+		// written below, the row vacated.
 		const step = 100 * time.Microsecond
 		for c := 0; c < 3; c++ {
 			f.batch(time.Second+time.Duration(c)*step, cellSubj(10, c), lockedCell(), batchID("lock"))
@@ -229,8 +215,7 @@ func TestReplaySeekPaintsABatchWhole(t *testing.T) {
 	}
 }
 
-// The shared boards publish a line_clear event per clear, so their markers are
-// read straight off it: when, how many lines, and whose color.
+// A line_clear event marks when, how many lines, and whose color.
 func TestReplayClearMarksFromEvents(t *testing.T) {
 	const id = "g4"
 	rec := config.ArchiveRecord{GameID: id, Mode: config.ModeCooperative, PlayerCount: 2}
@@ -244,7 +229,7 @@ func TestReplayClearMarksFromEvents(t *testing.T) {
 	}
 	f.at(10*time.Second, subj("alice"), ev("alice", 0, 2))
 	f.at(20*time.Second, subj("bob"), ev("bob", 1, 4))
-	// A game_over event on the same events subtree is not a clear.
+	// Not a clear.
 	f.at(30*time.Second, config.ReplayCopySubject(id, config.EventKindSubject(id, string(engine.EventGameOver), "bob")),
 		engine.GameEvent{Kind: engine.EventGameOver, PlayerID: "bob"})
 	tl := f.b.finish()
@@ -260,9 +245,8 @@ func TestReplayClearMarksFromEvents(t *testing.T) {
 	}
 }
 
-// A competitive recording from before its boards announced their clears has
-// its markers read off the boards: locked cells only ever vanish a row at a
-// time, and only a clear can take them.
+// The clears of an old competitive recording, which has no line_clear events, are
+// read off its boards.
 func TestDetectClearsFromBoards(t *testing.T) {
 	board := newReplayBoard("p1", 0, config.StandardWidth, 8, 0)
 	var cells []replayCell
@@ -273,11 +257,11 @@ func TestDetectClearsFromBoards(t *testing.T) {
 	active := game.Cell{Occupied: true, Active: true, PieceType: game.PieceI}
 	garbage := game.Cell{Occupied: true, Adversarial: true}
 
-	// t=1s: the row fills, nine cells locked — no clear yet.
+	// t=1s: nine cells lock.
 	for c := 0; c < 9; c++ {
 		at(time.Second, 7, c, locked)
 	}
-	// t=5s: a piece is falling (active cells move about, locking nothing).
+	// t=5s: a piece is falling.
 	at(5*time.Second, 3, 4, active)
 	at(5100*time.Millisecond, 3, 4, game.Cell{})
 	at(5200*time.Millisecond, 3, 5, active)
@@ -287,14 +271,13 @@ func TestDetectClearsFromBoards(t *testing.T) {
 	for c := 0; c < config.StandardWidth; c++ {
 		at(10020*time.Millisecond, 7, c, game.Cell{})
 	}
-	// t=20s: the row fills again and clears again — and a garbage raise lands
-	// on the board a batch later, adding a solid row and pushing the cell at
-	// the top off the board. Cells lost, but not to a clear: the raise must
-	// not swallow the clear it arrives beside, nor pass for one itself.
+	// t=20s: it fills and clears again, and a batch later garbage rises and
+	// pushes a cell off the top. That is no clear, nor may it hide the one
+	// beside it.
 	for c := 0; c < config.StandardWidth; c++ {
 		at(20*time.Second, 7, c, locked)
 	}
-	at(20500*time.Millisecond, 0, 3, locked) // something at the ceiling to lose
+	at(20500*time.Millisecond, 0, 3, locked)
 	for c := 0; c < config.StandardWidth; c++ {
 		at(21*time.Second, 7, c, game.Cell{}) // the clear
 	}
@@ -320,12 +303,9 @@ func TestDetectClearsFromBoards(t *testing.T) {
 	}
 }
 
-// Every seat's announced totals — a line_clear's, a scoring lock's with no
-// lines, a game_over's last points — make the timeline's score marks, each
-// on the sender's board (their own in competitive, the boards standing in
-// sorted-name order; their team's in teams); a competitive clear's marker
-// wears that board's color too; and the last totals count at the end of the
-// recording.
+// Every seat's announced totals make a score mark on its board (its team's, in
+// teams), and count at the end of the recording. A clear's marker has that
+// board's color.
 func TestReplayScoreMarksFromEvents(t *testing.T) {
 	const id = "g5"
 	t0 := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
@@ -360,7 +340,6 @@ func TestReplayScoreMarksFromEvents(t *testing.T) {
 		t.Errorf("dur = %v, want the game_over's 9s", tl.dur)
 	}
 
-	// Teams: the sender's team's board and color.
 	teams := config.ArchiveRecord{GameID: id, Mode: config.ModeTeams, PlayerCount: 2, TeamCount: 2, TeamSize: 1,
 		Players: []config.PlayerResult{{PlayerID: "alice"}, {PlayerID: "bob", Team: 1}}}
 	f = newReplayFeed(teams, t0)
@@ -372,7 +351,7 @@ func TestReplayScoreMarksFromEvents(t *testing.T) {
 		t.Errorf("teams: scores = %+v, marks = %+v, want bob's on team B's board (1)", tl.scores, tl.marks)
 	}
 
-	// A recording from before events carried totals leaves no score marks.
+	// An old recording's events have no totals.
 	old := newReplayFeed(rec, t0)
 	old.at(0, replayCountdownSubject(id), map[string]int{"seconds": 0})
 	old.at(time.Second, evSubj(engine.EventLineClear, "alice"), engine.GameEvent{Kind: engine.EventLineClear, PlayerID: "alice", LinesCleared: 1})
@@ -381,9 +360,7 @@ func TestReplayScoreMarksFromEvents(t *testing.T) {
 	}
 }
 
-// The scoreboard follows the playhead the way the boards do: forwards a
-// seat's row is its last announced totals, backwards it is rebuilt from
-// nothing — a seek back across a score event with no cell beside it included.
+// Seeking back over a score event with no cell beside it takes it back too.
 func TestReplaySeekFollowsScores(t *testing.T) {
 	rec := config.ArchiveRecord{GameID: "g6", Mode: config.ModeCompetitive, PlayerCount: 2,
 		Players: []config.PlayerResult{{PlayerID: "alice"}, {PlayerID: "bob"}}}
@@ -400,7 +377,7 @@ func TestReplaySeekFollowsScores(t *testing.T) {
 	}{
 		{3 * time.Second, 300, 0, false},
 		{9 * time.Second, 340, 40, true},
-		{5 * time.Second, 300, 40, true}, // backwards: rebuilt from nothing
+		{5 * time.Second, 300, 40, true}, // backwards
 		{time.Second, 0, 0, false},
 		{10 * time.Second, 340, 40, true},
 	} {
@@ -412,10 +389,8 @@ func TestReplaySeekFollowsScores(t *testing.T) {
 	}
 }
 
-// A competitive recording's markers come from its line_clear events where a
-// board announced them, and off the board where it did not — so a recording
-// from before competitive boards published them plays back as it did, and a
-// newer one is never marked twice for the one clear.
+// A competitive board's clears come from its line_clear events if it announced
+// any, else off the board: never both.
 func TestCompetitiveClearMarksPreferEvents(t *testing.T) {
 	const id = "g7"
 	t0 := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
@@ -424,8 +399,7 @@ func TestCompetitiveClearMarksPreferEvents(t *testing.T) {
 	cell := func(pid string, r, c int) string {
 		return config.ReplayCopySubject(id, config.CompetitiveCellSubject(id, pid, r, c))
 	}
-	// On both boards a row fills at 1s and goes at 2s: a clear detectClears
-	// reads off either board.
+	// On both boards a row fills at 1s and goes at 2s; only alice's announces it.
 	feed := func(announce bool) *replayTimeline {
 		f := newReplayFeed(rec, t0)
 		f.at(0, replayCountdownSubject(id), map[string]int{"seconds": 0})
@@ -438,7 +412,6 @@ func TestCompetitiveClearMarksPreferEvents(t *testing.T) {
 			}
 		}
 		if announce {
-			// Only alice's board announced its clear.
 			f.at(2*time.Second+time.Millisecond, config.ReplayCopySubject(id, config.EventKindSubject(id, string(engine.EventLineClear), "alice")),
 				engine.GameEvent{Kind: engine.EventLineClear, PlayerID: "alice", Score: 100, LinesCleared: 1, TotalScore: 100, TotalLines: 1})
 		}
@@ -465,10 +438,8 @@ func TestCompetitiveClearMarksPreferEvents(t *testing.T) {
 	}
 }
 
-// Every message of the recording is kept, and cut into transactions. A copy
-// that carries the batch ids is cut on them: a batch's cells are one
-// transaction whatever their pace, and a meta or an event stands alone even
-// when it was recorded on a batch's heels.
+// A copy with batch ids is cut into transactions by them; a meta or an event is
+// one of its own, however close behind a batch.
 func TestReplayTransactionsFromBatchIDs(t *testing.T) {
 	const id = "g1"
 	rec := config.ArchiveRecord{GameID: id, Mode: config.ModeCompetitive, PlayerCount: 2,
@@ -480,14 +451,11 @@ func TestReplayTransactionsFromBatchIDs(t *testing.T) {
 	}
 	f.at(0, replayCountdownSubject(id), map[string]int{"seconds": 0})
 	f.at(time.Second, replayMetaSubject(id), config.GameMeta{GameID: id, Status: config.GameStatusInProgress})
-	// A lock: four cells in one batch, then the event announcing it 50 µs
-	// behind — inside the pace rule's gap, but its own publish.
 	for c := 0; c < 4; c++ {
 		f.batch(2*time.Second+time.Duration(c)*time.Microsecond, cell(10, c), lockedCell(), "batch-1")
 	}
 	f.at(2*time.Second+50*time.Microsecond, config.ReplayCopySubject(id, config.EventKindSubject(id, string(engine.EventLineClear), "alice")),
 		engine.GameEvent{PlayerID: "alice", LinesCleared: 1, TotalScore: 100, TotalLines: 1})
-	// Another lock a second on, seven cells (a step: four set, three vacated).
 	for c := 0; c < 7; c++ {
 		f.batch(3*time.Second+time.Duration(c)*time.Microsecond, cell(11, c), lockedCell(), "batch-2")
 	}
@@ -517,12 +485,7 @@ func TestReplayTransactionsFromBatchIDs(t *testing.T) {
 	if tl.txns[2].batch != "batch-1" || tl.txns[4].batch != "batch-2" || tl.txns[3].batch != "" {
 		t.Errorf("batch ids = %q %q %q, want batch-1, none, batch-2", tl.txns[2].batch, tl.txns[3].batch, tl.txns[4].batch)
 	}
-	if tl.origin != t0 {
-		t.Errorf("origin = %v, want the countdown's %v", tl.origin, t0)
-	}
 
-	// The window around a playhead: the last n at or before it, the first n
-	// after, either side as short as the recording leaves it.
 	before, after := tl.txnsAround(2*time.Second+10*time.Microsecond, 5)
 	if got, want := sizes(before), []int{1, 1, 4}; !slices.Equal(got, want) {
 		t.Errorf("before the playhead: %v, want %v", got, want)
@@ -542,10 +505,7 @@ func TestReplayTransactionsFromBatchIDs(t *testing.T) {
 	}
 }
 
-// A recording copied before the copy carried the batch ids is cut on the
-// recorded pace: cell writes microseconds apart are one transaction, cells a
-// batch gap or more apart are the next, and a meta or an event is never
-// grouped with the cells around it.
+// A copy without batch ids is cut by the pace of its cells.
 func TestReplayTransactionsFromThePace(t *testing.T) {
 	const id = "g1"
 	rec := config.ArchiveRecord{GameID: id, Mode: config.ModeCooperative, PlayerCount: 1,

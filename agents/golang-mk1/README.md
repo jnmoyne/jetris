@@ -28,7 +28,7 @@ strong **Dellacherie** brain and its `easy`/`medium`/`hard` difficulties.
   fatal close (an authorization failure on reconnect, say) ends it, with an error.
 - Carries every peer responsibility itself: presence heartbeat, the join CAS on the lobby
   KV, the roster announcement, the ready toggle and (when its toggle completes the set) the
-  5→0 countdown, its own engine — a bit-exact port of the game's PCG + 7-bag piece RNG
+  5→0 countdown, its own engine — the game's piece sequence off its seed (PCG + 7-bag)
   (the double bag and no bag a game's `bag` may ask for included),
   spawning, gravity (the Tetris Worlds curve at the level in every mode — its own lines'
   in competitive — the rows a deadline owes moved as one batch, and a lost batch's rows
@@ -169,7 +169,7 @@ GUI and create a game with agents allowed — or let one instance host for anoth
 ## Reading order
 
 - `pieces.go` — tetromino geometry.
-- `rng.go` — the PCG + 7-bag piece RNG, the double bag and no-bag kinds a game's
+- `rng.go` — the piece sequence (`math/rand/v2`'s PCG + 7-bag), the double bag and no-bag kinds a game's
   meta `bag` may ask for, and the teams-mode piece split it deals when the meta
   says `split_pieces` (all bit-exact with the game).
 - `engine.go` — the settled-board model (collision, drop, completed rows, collapse).

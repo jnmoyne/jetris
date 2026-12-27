@@ -523,20 +523,19 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         it. Caller holds mu."""
         return not any(c in self.locked or c in self.others_act for c in dest) and self.rests(dest)
 
-    async def lock_piece(self, dest):
+    async def lock_piece(self, dest, drop=0):
         """Settle the piece at dest, and run the lock's consequences.
 
         A competitive board's lock carries no CAS: nobody else writes there. On a
         shared one a rejected batch is retried on the refetched board while the
         landing still stands; otherwise the lock is DROPPED (False) and the caller
-        re-plans. Caller holds mu."""
+        re-plans. drop is the points of the moves that share the batch. Caller holds mu."""
         gated = self.gated()
         if gated and self.transform_in_part():
             # Not a board to settle on, and the txn register the lock would assert is
             # in already.
             return False
         before = self.piece
-        fell = max(dest.row - before.row - self.soft_dropped, 0) if before is not None else 0
         txn = self.txn_seq  # the transforms the landing was decided after
         dest_cells = dest.cells()
         if not self.landable(dest_cells):
@@ -599,9 +598,9 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
             self.end_dep_wait(time.monotonic())
         done = self.completed_rows_shared()
         if done:
-            await self.clear_rows(done, fell)
+            await self.clear_rows(done, drop)
         else:
-            await self.score_lock(0, fell, None)
+            await self.score_lock(0, drop, None)
         self.piece_idx += 1
         if self.mode == MODE_COMPETITIVE:
             await self.bump_meta_piece_idx()  # on a shared board the field stays the creator's
@@ -617,13 +616,13 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
                 out.append(r)
         return out
 
-    async def clear_rows(self, rows, fell):
+    async def clear_rows(self, rows, drop):
         """Collapse the completed rows, then score the clear, announce it and route
         the attack. Caller holds mu."""
         cleared = await self.collapse_rows(rows)
         if cleared == 0:
             return
-        c = await self.score_lock(cleared, fell, rows)
+        c = await self.score_lock(cleared, drop, rows)
         owed = c.attack_rows(self.guideline)
         if owed > 0 and self.mode == MODE_COMPETITIVE:
             await self.bump_victim_ledgers(owed)
@@ -631,10 +630,10 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
             # ONE opposing team, so that an attack weighs the same however many there are.
             await self._bump_ledger(self.team_garbage_subject(self.next_garbage_target()), owed, "team ledger bump")
 
-    async def score_lock(self, lines, fell, cleared_rows):
+    async def score_lock(self, lines, drop, cleared_rows):
         """Score the lock that just settled, a clear of `lines` rows or none
         (gameplays § Scoring): the clear's points at the level before it, plus the
-        drop's (fell: the rows it hard-dropped). On a shared board every lock that
+        drop's (drop: those of its last batch). On a shared board every lock that
         scored is announced, so that every peer's shared score converges; in
         competitive only a clear is. Caller holds mu."""
         level = self.level()  # before the clear
@@ -646,7 +645,7 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
             self.b2b_chain = c.difficult()
         else:
             self.combo_run = 0
-        pts = c.points(level) + drop_points(self.soft_dropped, fell)
+        pts = c.points(level) + drop_points(self.soft_dropped, 0) + drop
         self.soft_dropped = 0
         if self.mode == MODE_COOPERATIVE:
             self.shared_score += pts
@@ -1355,7 +1354,7 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         if (not again.reached or again.end != res.end or self.drop_clear_at(again.end) != (dr, True)
                 or self.deps_pending()):
             return _CONTINUE
-        return await self._lock_turn(ex, res.end._replace(row=dr), now, res.downs)
+        return await self._lock_turn(ex, res.end._replace(row=dr), now, drop_points(res.downs, dr - res.end.row))
 
     async def _drop_turn(self, ex, p, now):
         """The turn of a piece at its column: drop it and lock it."""
@@ -1387,7 +1386,7 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
             await self._soft_step(p)
             self._end_walk_wait(ex, now)
             return _CONTINUE
-        return await self._lock_turn(ex, landing, now)
+        return await self._lock_turn(ex, landing, now, drop_points(0, dr - p.row))
 
     async def _walk(self, res):
         await self.publish_piece_move(res.end)
@@ -1411,11 +1410,10 @@ class Game(SharedMixin, PipelineMixin, BlackboardMixin, CoordMixin, SweepMixin, 
         self._note_walk_wait(ex, now)
         return _CONTINUE
 
-    async def _lock_turn(self, ex, landing, now, downs=0):
+    async def _lock_turn(self, ex, landing, now, drop):
         if self.spoils(landing):
             return self._replan(REPLAN_HOLES)
-        self.soft_dropped += downs
-        if not await self.lock_piece(landing):
+        if not await self.lock_piece(landing, drop):
             return self._replan(REPLAN_LOCK_DROPPED)
         self._end_walk_wait(ex, now)
         return _LOCKED

@@ -463,7 +463,7 @@ func (a *App) loginNormalContent(gtx C, loggingIn bool, loginErr string) D {
 			return a.editorBox(gtx, &a.loginEd, "Enter your name")
 		}),
 		layout.Rigid(spacer(4)),
-		layout.Rigid(a.body("No spaces, dots, or wildcards; max 32 characters. Blank gets you a random one.", colMuted)),
+		layout.Rigid(a.body("Only a-z, A-Z, 0-9, - and _; max 32 characters. Blank gets you a random one.", colMuted)),
 		layout.Rigid(spacer(14)),
 		layout.Rigid(func(gtx C) D {
 			if a.pickerActive() {

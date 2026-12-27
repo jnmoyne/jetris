@@ -473,11 +473,17 @@ func (g *Game) winningTeam() int {
 	return alive
 }
 
-// nextGarbageTarget rotates our attacks over the opposing teams, as the GUI's
-// engine does (internal/engine/ledger.go). Caller holds mu.
-func (g *Game) nextGarbageTarget() int {
-	t := (g.team + 1 + g.attackRotor%(g.teams()-1)) % g.teams()
-	g.attackRotor++
+// nextGarbageTarget rotates our attacks over the opposing teams still standing,
+// as the GUI's engine does (internal/engine/ledger.go). Caller holds mu.
+func (g *Game) nextGarbageTarget() (t int) {
+	n := g.teams()
+	for range n - 1 {
+		t = (g.team + 1 + g.attackRotor%(n-1)) % n
+		g.attackRotor++
+		if !g.teamDead(t) {
+			break
+		}
+	}
 	return t
 }
 

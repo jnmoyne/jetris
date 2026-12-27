@@ -146,3 +146,34 @@ func TestLANServersStartedTwiceAtOnce(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// In an invite game nobody's ready state changes during the countdown, unless the
+// client running it is gone; an open game goes on taking ready players.
+func TestReadyDuringTheCountdown(t *testing.T) {
+	a, _ := lobbyApp(t)
+	for _, tc := range []struct {
+		name       string
+		inviteOnly bool
+		lastNumber time.Duration // ago
+		want       bool
+	}{
+		{"invite game", true, 0, false},
+		{"invite game, countdown abandoned", true, time.Minute, true},
+		{"open game", false, 0, true},
+	} {
+		id := a.createGame(config.GameSpec{Mode: config.ModeCompetitive, PlayerCount: 2, InviteOnly: tc.inviteOnly})
+		waitFor(t, "the game's listing", func() bool { _, ok := a.getLobby().Games()[id]; return ok })
+		if err := a.joinGame(id, 0); err != nil {
+			t.Fatal(err)
+		}
+		a.mu.Lock()
+		a.countdown, a.countdownAt = 3, time.Now().Add(-tc.lastNumber)
+		a.mu.Unlock()
+		a.toggleReady()
+		a.mu.Lock()
+		if a.myReady != tc.want {
+			t.Errorf("%s: ready %v after the click, want %v", tc.name, a.myReady, tc.want)
+		}
+		a.mu.Unlock()
+	}
+}

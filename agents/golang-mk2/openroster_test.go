@@ -117,3 +117,15 @@ func TestJoinableInProgress(t *testing.T) {
 		t.Error("a game nobody else ever joined was won")
 	}
 }
+
+// Our attacks take turns over the opposing teams still standing.
+func TestGarbageSkipsTeamsOut(t *testing.T) {
+	g := &Game{mode: modeTeams, teamCount: 4, eliminated: map[string]bool{"c": true}, roster: []playerSummary{
+		{PlayerID: "me"}, {PlayerID: "b", Team: 1}, {PlayerID: "c", Team: 2}, {PlayerID: "d", Team: 3},
+	}}
+	for i, want := range []int{1, 3, 1, 3} {
+		if got := g.nextGarbageTarget(); got != want {
+			t.Fatalf("attack %d hit team %d, want %d", i, got, want)
+		}
+	}
+}

@@ -140,11 +140,8 @@
       // The rule of config.ValidatePlayerName (32 is in bytes).
       function nameProblem(name) {
         if (new TextEncoder().encode(name).length > 32) return "That name is too long (32 characters at most).";
-        for (const c of name) {
-          if (".* >\t\n\r\0".includes(c)) {
-            return `Your name can't contain ${c === " " ? "spaces" : `“${c}”`}.`;
-          }
-        }
+        const bad = name.match(/[^A-Za-z0-9_/=-]/u);
+        if (bad) return `Your name can't contain ${bad[0] === " " ? "spaces" : `“${bad[0]}”`}: use only a-z, A-Z, 0-9, - and _.`;
         return "";
       }
 

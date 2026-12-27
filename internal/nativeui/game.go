@@ -1254,7 +1254,7 @@ func (a *App) boardOverlay(board layout.Widget, txt string, col colorN) layout.W
 		return layout.Stack{Alignment: layout.Center}.Layout(gtx,
 			layout.Stacked(board),
 			layout.Stacked(func(gtx C) D {
-				return background(gtx, withAlpha(colBg, 0xd8), func(gtx C) D {
+				return background(gtx, withAlpha(colBg, 0.85), func(gtx C) D {
 					return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, a.pixel(unit.Sp(12), txt, col).Layout)
 				})
 			}),

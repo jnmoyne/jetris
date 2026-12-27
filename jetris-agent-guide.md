@@ -364,7 +364,7 @@ Agents are first-class but visible:
   - **difficulty** — your strength label (`easy`/`medium`/`hard` for
     `golang-mk1`'s tunings, or your own).
   The name doubles as the NATS player ID and the presence KV key, so every
-  component must use only `[-/_=.a-zA-Z0-9]` (no spaces, no parentheses) and
+  component must use only `[-/_=a-zA-Z0-9]` (no spaces, dots or parentheses) and
   the whole must fit 32 characters (`config.ValidatePlayerName`).
 
 ## 3. The reference agents `golang-mk1` and `golang-mk2`
@@ -725,7 +725,7 @@ board's GARBAGE register and applied by the victim as a GATED transform:
   `team_count`. With two teams there is only one answer. Past two, a raise
   still goes to exactly ONE opponent and your attacks **rotate** through the
   others — attack 1 to `(yourTeam + 1) % teamCount`, attack 2 to the next,
-  wrapping around and skipping your own — so consecutive raises spread evenly
+  wrapping around and skipping your own and any team already out — so consecutive raises spread evenly
   instead of every opponent taking the full one (which would multiply the
   garbage in play by the number of teams). Keep the rotor per agent; the
   reference agent does, and the GUI engine does the same per engine. Nothing
@@ -909,7 +909,9 @@ each lock of yours:
    the countdown**: in an open game that is the one CAS write that moves the
    listing from `created` to `starting` (write the status in the same
    update; a toggle that finds it `starting` already is not elected), in an
-   invite game the toggle that completes the set. Publish `{"seconds": 5..0}`
+   invite game the toggle that completes the set (so never change your `ready`
+   there once the countdown runs: completing the set again starts a second
+   one). Publish `{"seconds": 5..0}`
    at 1s intervals, pause ~700ms, then CAS the meta to `in_progress` — and
    mirror `in_progress` onto the listing's `status` (CAS), which is where
    everyone reads that the game is on. Skip this and the game never starts.

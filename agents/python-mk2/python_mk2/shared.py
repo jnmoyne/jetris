@@ -353,11 +353,14 @@ class SharedMixin:
         return alive[0] if len(alive) == 1 else -1
 
     def next_garbage_target(self):
-        """The team our next attack lands on: attacks rotate over the opponents.
-        Caller holds mu."""
+        """The team our next attack lands on: attacks rotate over the opponents still
+        standing. Caller holds mu."""
         n = self.teams()
-        t = (self.team + 1 + self.attack_rotor % max(n - 1, 1)) % n
-        self.attack_rotor += 1
+        for _ in range(n - 1):
+            t = (self.team + 1 + self.attack_rotor % (n - 1)) % n
+            self.attack_rotor += 1
+            if not self.team_dead(t):
+                break
         return t
 
     async def vacate_own_piece(self):

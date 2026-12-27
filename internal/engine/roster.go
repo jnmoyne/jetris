@@ -172,29 +172,8 @@ func (e *Engine) alivePlayfieldsLocked() (alive, last int) {
 		}
 		return 0, -1
 	case config.ModeTeams:
-		n := e.TeamCount()
-		members, dead := make([]int, n), make([]int, n)
-		if e.roster == nil {
-			for t := range members {
-				members[t] = e.teamSize
-			}
-			for pid := range e.eliminatedPlayers {
-				if t := e.eliminatedTeam[pid]; t >= 0 && t < n {
-					dead[t]++
-				}
-			}
-		} else {
-			for _, s := range e.roster {
-				if s.Team >= 0 && s.Team < n {
-					members[s.Team]++
-					if e.eliminatedPlayers[s.PlayerID] {
-						dead[s.Team]++
-					}
-				}
-			}
-		}
-		for t := range n {
-			if members[t] > dead[t] {
+		for t, players := range e.playersLeftLocked() {
+			if players > 0 {
 				alive, last = alive+1, t
 			}
 		}
@@ -214,6 +193,28 @@ func (e *Engine) alivePlayfieldsLocked() (alive, last int) {
 		}
 		return alive, last
 	}
+}
+
+// playersLeftLocked counts each team's players still in the game. Teams only; e.mu held.
+func (e *Engine) playersLeftLocked() []int {
+	left := make([]int, e.TeamCount())
+	if e.roster == nil {
+		for t := range left {
+			left[t] = e.teamSize
+		}
+		for pid := range e.eliminatedPlayers {
+			if t := e.eliminatedTeam[pid]; t >= 0 && t < len(left) {
+				left[t]--
+			}
+		}
+		return left
+	}
+	for _, s := range e.roster {
+		if s.Team >= 0 && s.Team < len(left) && !e.eliminatedPlayers[s.PlayerID] {
+			left[s.Team]++
+		}
+	}
+	return left
 }
 
 // evaluateRosterOutcome decides a competitive or teams game once at most one board has

@@ -914,3 +914,16 @@ func TestArchiveRecordOwnScores(t *testing.T) {
 		}
 	}
 }
+
+func TestValidatePlayerName(t *testing.T) {
+	for _, name := range []string{"alice", "Zed_9", "a-b/c=d", strings.Repeat("x", 32)} {
+		if err := ValidatePlayerName(name); err != nil {
+			t.Errorf("%q refused: %v", name, err)
+		}
+	}
+	for _, name := range []string{"", "Zoë", "Bob#1", "a b", "a.b", "a*", "a>", "a\x00", "\xff", strings.Repeat("x", 33)} {
+		if ValidatePlayerName(name) == nil {
+			t.Errorf("%q accepted", name)
+		}
+	}
+}

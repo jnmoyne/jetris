@@ -838,17 +838,15 @@ func (g *Game) landable(dest [4]cell) bool {
 // competitive board it is NoCAS: nobody else writes there. On a shared one it
 // is a CAS batch with a bounded merge-retry, so that a stale view never buries
 // a crewmate's piece. False: the lock was DROPPED, and the caller re-plans.
-// Caller holds mu.
-func (g *Game) lockPiece(ctx context.Context, dest active) bool {
+// drop is the points of the moves that share the batch. Caller holds mu.
+func (g *Game) lockPiece(ctx context.Context, dest active, drop int) bool {
 	if g.gated() && g.transformInPart() {
 		// Not a board to settle a piece on, and the txn register the lock would
 		// assert is already the transform's.
 		return false
 	}
-	fell := 0 // rows hard-dropped, the soft-dropped ones left out
 	var before active
 	if g.piece != nil {
-		fell = max(dest.row-g.piece.row-g.softDropped, 0)
 		before = *g.piece
 	}
 	txn := g.txnSeq // the transforms the landing was decided after
@@ -924,9 +922,9 @@ func (g *Game) lockPiece(ctx context.Context, dest active) bool {
 		g.endDepWait(time.Now())
 	}
 	if done := g.completedRows(); len(done) > 0 {
-		g.clearRows(ctx, done, fell)
+		g.clearRows(ctx, done, drop)
 	} else {
-		g.scoreLock(ctx, 0, fell, nil) // the drop's points, and the combo ends
+		g.scoreLock(ctx, 0, drop, nil) // the drop's points, and the combo ends
 	}
 	g.pieceIdx++
 	if g.mode == modeCompetitive {
@@ -940,12 +938,12 @@ func (g *Game) completedRows() []int { return g.toGrid().completedRows() }
 
 // clearRows clears completed rows, scores the clear and routes its attack.
 // Caller holds mu.
-func (g *Game) clearRows(ctx context.Context, rows []int, fell int) {
+func (g *Game) clearRows(ctx context.Context, rows []int, drop int) {
 	cleared := g.collapse(ctx, rows)
 	if cleared == 0 {
 		return
 	}
-	attack := g.scoreLock(ctx, cleared, fell, rows).attackRows(g.guideline)
+	attack := g.scoreLock(ctx, cleared, drop, rows).attackRows(g.guideline)
 	if attack == 0 {
 		return
 	}
@@ -1007,7 +1005,7 @@ func (g *Game) collapse(ctx context.Context, rows []int) int {
 // scoreLock scores the lock that just settled (gameplays § Scoring). On a
 // shared board every lock that scored is announced, clear or not, so that the
 // scores converge; in competitive only a clear is. Caller holds mu.
-func (g *Game) scoreLock(ctx context.Context, lines, fell int, clearedRows []int) clearInfo {
+func (g *Game) scoreLock(ctx context.Context, lines, drop int, clearedRows []int) clearInfo {
 	level := g.level()
 	var c clearInfo
 	if lines > 0 {
@@ -1018,7 +1016,7 @@ func (g *Game) scoreLock(ctx context.Context, lines, fell int, clearedRows []int
 	} else {
 		g.comboRun = 0
 	}
-	pts := c.points(level) + dropPoints(g.softDropped, fell)
+	pts := c.points(level) + dropPoints(g.softDropped, 0) + drop
 	g.softDropped = 0
 	switch g.mode {
 	case modeCooperative:
@@ -1895,7 +1893,7 @@ func (g *Game) execute(ctx context.Context, plan placement, spawnT time.Time) {
 						return true
 					case atTarget && g.spoils(p):
 						return replan(replanHoles)
-					case !g.lockPiece(ctx, p):
+					case !g.lockPiece(ctx, p, 0):
 						return replan(replanLockDropped)
 					case !atTarget:
 						g.st.standLocks++
@@ -1971,8 +1969,7 @@ func (g *Game) execute(ctx context.Context, plan placement, spawnT time.Time) {
 			if g.spoils(dest) {
 				return replan(replanHoles)
 			}
-			g.softDropped += res.downs
-			if !g.lockPiece(ctx, dest) {
+			if !g.lockPiece(ctx, dest, dropPoints(res.downs, dr-res.end.row)) {
 				return replan(replanLockDropped)
 			}
 			return true
@@ -2016,7 +2013,7 @@ func (g *Game) execute(ctx context.Context, plan placement, spawnT time.Time) {
 			return false
 		case g.spoils(p.at(dr)):
 			return replan(replanHoles)
-		case !g.lockPiece(ctx, p.at(dr)):
+		case !g.lockPiece(ctx, p.at(dr), dropPoints(0, dr-p.row)):
 			return replan(replanLockDropped)
 		}
 		return true

@@ -45,8 +45,8 @@ const (
 	EmbeddedStoreDir        = "jetstream-data"
 )
 
-// ValidatePlayerName checks that a name can be a NATS subject token: it is
-// also the player's ID.
+// ValidatePlayerName checks that a name, which is also the player's ID, can be a
+// NATS subject token and part of a KV key.
 func ValidatePlayerName(name string) error {
 	if len(name) == 0 {
 		return fmt.Errorf("player name cannot be empty")
@@ -54,11 +54,16 @@ func ValidatePlayerName(name string) error {
 	if len(name) > 32 {
 		return fmt.Errorf("player name cannot be longer than 32 characters")
 	}
-	if i := strings.IndexAny(name, ". *>\t\n\r\x00"); i >= 0 {
-		return fmt.Errorf("player name cannot contain %q", name[i])
+	for _, r := range name {
+		if !strings.ContainsRune(playerNameChars, r) {
+			return fmt.Errorf("player name cannot contain %q: use only a-z, A-Z, 0-9, - and _", r)
+		}
 	}
 	return nil
 }
+
+// playerNameChars is what a KV key takes, less the dot that separates tokens.
+const playerNameChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_/="
 
 type GameMode int
 

@@ -1,5 +1,7 @@
 """Open rosters: who may join when, which seat they get, and the start rule."""
 
+from helpers import make_game
+
 from python_mk2.agent import free_seat, game_name, joinable, ready_to_start
 from python_mk2.consts import MODE_COMPETITIVE, MODE_COOPERATIVE, MODE_TEAMS
 from python_mk2.wire import player_summary
@@ -62,6 +64,13 @@ def test_ready_to_start():
     assert ready_to_start(teams), "a ready player per team: not ready"
     teams["players"] = [ready("a", 2, 1), ready("b", 0, 0), seat("c", 1, team=0, slot=1)]
     assert ready_to_start(teams), "a ready player per team and a teammate not ready: not ready"
+
+
+def test_garbage_skips_teams_out():
+    """Our attacks take turns over the opposing teams still standing."""
+    g = make_game(mode=MODE_TEAMS, team_count=4, eliminated={"c": True},
+                  roster=[seat("me"), seat("b", team=1), seat("c", team=2), seat("d", team=3)])
+    assert [g.next_garbage_target() for _ in range(4)] == [1, 3, 1, 3]
 
 
 def test_game_name():

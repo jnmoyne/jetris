@@ -57,6 +57,7 @@ const flashDur = 600 * time.Millisecond
 
 const (
 	countdownAnimDur = 450 * time.Millisecond // each countdown number's pop-in
+	countdownStalled = 3 * time.Second        // without a new number, nobody runs it any more
 	countdownBaseSp  = 96.0                   // its settled size, in the pixel face
 )
 

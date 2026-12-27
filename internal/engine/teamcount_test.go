@@ -21,10 +21,33 @@ func TestNextGarbageTargetRotates(t *testing.T) {
 		{4, 1, []int{2, 3, 0, 2, 3, 0}},
 	} {
 		e := New(nil, "g", "me", "", config.ModeTeams, ModePlayer, 0, tc.me, 0)
-		e.teamCount = tc.teams
+		e.teamCount, e.teamSize = tc.teams, 1
 		for i, want := range tc.want {
 			if got := e.nextGarbageTarget(); got != want {
 				t.Fatalf("%d teams, seat on team %d: attack %d hit team %d, want %d", tc.teams, tc.me, i, got, want)
+			}
+		}
+	}
+}
+
+// A team with nobody left in the game loses its turn, in an open game too.
+func TestNextGarbageTargetSkipsTeamsOut(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		roster []Seat
+		out    map[string]int // by player: their team
+	}{
+		{"invite game", nil, map[string]int{"b1": 1, "d1": 3, "d2": 3}},
+		{"open game, team D left", []Seat{{PlayerID: "me"}, {PlayerID: "b1", Team: 1}, {PlayerID: "b2", Team: 1}, {PlayerID: "c1", Team: 2}}, map[string]int{"b1": 1}},
+	} {
+		e := New(nil, "g", "me", "", config.ModeTeams, ModePlayer, 0, 0, 0)
+		e.teamCount, e.teamSize, e.roster = 4, 2, tc.roster
+		for id, team := range tc.out {
+			e.eliminatedPlayers[id], e.eliminatedTeam[id] = true, team
+		}
+		for i, want := range []int{1, 2, 1, 2} {
+			if got := e.nextGarbageTarget(); got != want {
+				t.Fatalf("%s: attack %d hit team %d, want %d", tc.name, i, got, want)
 			}
 		}
 	}

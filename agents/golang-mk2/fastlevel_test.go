@@ -256,3 +256,40 @@ func TestLockDelayFollowsGravity(t *testing.T) {
 		t.Errorf("lock delay %v at level 13, %v at level %d: want them falling from %v, never under four move steps", d13, d15, maxLevel, lockDelay)
 	}
 }
+
+// A piece that soft-drops part of the way earns a point a row there and two a row
+// for the rest, whether or not it still has to walk to its column.
+func TestSoftThenHardDropPoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, walk := range []int{0, 2} {
+		g := sharedTestGame(t, ctx, modeCooperative)
+		g.mu.Lock()
+		spawnT, placed, topped := g.spawn(ctx)
+		if !placed || topped {
+			g.mu.Unlock()
+			t.Fatalf("spawn: placed %v topped %v", placed, topped)
+		}
+		const soft = 3
+		for range soft {
+			if !g.publishPieceMove(ctx, g.piece.at(g.piece.row+1)) {
+				g.mu.Unlock()
+				t.Fatal("the piece did not move down")
+			}
+			g.softDropped++
+		}
+		p := *g.piece
+		to := active{p.pt, p.orient, p.row, p.col + walk}
+		to.row = g.dropRowShared(to)
+		g.nextGravity = time.Now().Add(time.Hour)
+		g.mu.Unlock()
+
+		g.execute(ctx, placement{orient: to.orient, col: to.col, dropRow: to.row, dest: to.cells()}, spawnT)
+
+		g.mu.Lock()
+		if want := soft + 2*(to.row-p.row); g.piece != nil || g.score != want {
+			t.Errorf("%d column(s) away: piece %+v, %d points, want it locked for %d", walk, g.piece, g.score, want)
+		}
+		g.mu.Unlock()
+	}
+}

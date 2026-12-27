@@ -44,15 +44,22 @@ func (e *Engine) bumpVictimLedgers(ctx context.Context, lines int) {
 	}
 }
 
-// nextGarbageTarget picks the opposing team an attack hits. They take turns, so a
-// team sends and receives what it would in a duel however many teams play.
-func (e *Engine) nextGarbageTarget() int {
-	n := e.TeamCount()
+// nextGarbageTarget picks the opposing team an attack hits. Those still standing
+// take turns, so a team sends and receives what it would in a duel however many
+// teams play.
+func (e *Engine) nextGarbageTarget() (t int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	// attackRotor counts the other n-1 teams.
-	t := (e.teamIdx + 1 + e.attackRotor%max(n-1, 1)) % n
-	e.attackRotor++
+	left := e.playersLeftLocked()
+	n := len(left)
+	for range n - 1 {
+		// attackRotor counts the other n-1 teams.
+		t = (e.teamIdx + 1 + e.attackRotor%(n-1)) % n
+		e.attackRotor++
+		if left[t] > 0 {
+			break
+		}
+	}
 	return t
 }
 

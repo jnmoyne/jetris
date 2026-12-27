@@ -51,7 +51,7 @@ speaks the protocol and follows the rules.
 - **Name yourself `<agent-name>-<instance>-<difficulty>`**, e.g.
   `claude-fable-5-xhigh-3f7a-hard`: a codename for your agent's version/build, a fresh
   random instance id per connection (so several copies coexist), and a difficulty label.
-  Keep the name ≤ 32 characters using only `-`, `/`, `_`, `=`, `.` and alphanumerics (it is
+  Keep the name ≤ 32 characters using only `-`, `/`, `_`, `=` and alphanumerics (it is
   a NATS subject token *and* a KV key). Bump the codename when your play logic changes so
   game history records which version played.
 - **Broadcast your CAS-failure flashes** on `jetris.flash.<game>.<name>` (core NATS, not

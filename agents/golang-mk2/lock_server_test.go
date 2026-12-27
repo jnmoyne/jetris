@@ -22,7 +22,7 @@ func TestLockRetriesAfterALostCAS(t *testing.T) {
 	// A peer wrote, and emptied, a landing cell.
 	publishCell(t, ctx, g, destCells[0], &wireCell{O: true, T: 1, Pi: 1})
 	publishCell(t, ctx, g, destCells[0], nil)
-	if !g.lockPiece(ctx, dest) {
+	if !g.lockPiece(ctx, dest, 0) {
 		t.Fatal("the lock was dropped")
 	}
 	if g.st.casLosses.Load() != 1 || g.st.lockRetries != 1 || g.st.locksDropped != 0 {
@@ -55,7 +55,7 @@ func TestLockDroppedUnderAPeersPiece(t *testing.T) {
 	destCells := dest.cells()
 	theirs := active{4, 1, dest.row - 1, dest.col}
 	publishCell(t, ctx, g, destCells[0], &wireCell{T: theirs.pt, A: true, R: theirs.orient, Ar: theirs.row, Ac: theirs.col, Pi: 1})
-	if g.lockPiece(ctx, dest) {
+	if g.lockPiece(ctx, dest, 0) {
 		t.Fatal("locked over a crewmate's piece")
 	}
 	if g.piece == nil || *g.piece != p {
@@ -115,7 +115,7 @@ func TestLockDroppedWhenItsFootingWent(t *testing.T) {
 			publishCell(t, ctx, g, cell{r, c.c}, nil)
 		}
 	}
-	if g.lockPiece(ctx, dest) {
+	if g.lockPiece(ctx, dest, 0) {
 		t.Fatal("locked in the air over rows a clear had taken")
 	}
 	if g.piece == nil || *g.piece != p {
@@ -157,7 +157,7 @@ func TestLockKeepsItsFooting(t *testing.T) {
 	if !ok || wc != settled {
 		t.Fatalf("footing: %v %+v %v", at, wc, ok)
 	}
-	if !g.lockPiece(ctx, dest) {
+	if !g.lockPiece(ctx, dest, 0) {
 		t.Fatal("the lock was dropped")
 	}
 	if g.st.lockRetries != 0 {
@@ -258,7 +258,7 @@ func TestLockDroppedWhenTheStackRoseIntoItsLanding(t *testing.T) {
 			publishCell(t, ctx, g, c, &settled)
 		}
 	}
-	if g.lockPiece(ctx, dest) {
+	if g.lockPiece(ctx, dest, 0) {
 		t.Fatal("locked through the stack that rose into the landing")
 	}
 	if g.piece == nil || *g.piece != p {
@@ -306,7 +306,7 @@ func TestLockDroppedWhenATransformMovedThePiece(t *testing.T) {
 			publishCell(t, ctx, g, c, nil)
 		}
 	}
-	if g.lockPiece(ctx, dest) {
+	if g.lockPiece(ctx, dest, 0) {
 		t.Fatal("locked where the piece no longer is")
 	}
 	if g.piece == nil || *g.piece != moved {
@@ -359,7 +359,7 @@ func TestLockAssertsNoTransformSinceItsLanding(t *testing.T) {
 	if _, err := g.a.js.Publish(ctx, g.txnSubject(), []byte(`{"applied":0,"op":"shrink","by":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	if g.lockPiece(ctx, dest) {
+	if g.lockPiece(ctx, dest, 0) {
 		t.Fatal("locked behind a transform the landing was not decided on")
 	}
 	if g.piece == nil || *g.piece != p {
@@ -375,7 +375,7 @@ func TestLockAssertsNoTransformSinceItsLanding(t *testing.T) {
 		}
 	}
 	// The register is ours again: the lock, decided now, lands.
-	if !g.lockPiece(ctx, p.at(g.dropRowShared(p))) {
+	if !g.lockPiece(ctx, p.at(g.dropRowShared(p)), 0) {
 		t.Fatal("the lock, decided again, was dropped")
 	}
 	assertConverged(t, ctx, g)
@@ -390,7 +390,7 @@ func TestLockWaitsForATransformToArriveWhole(t *testing.T) {
 	defer g.mu.Unlock()
 	p, dest := gatedLockLanding(t, ctx, g)
 	g.noteTransformBatch(true, "a-batch", false) // the register: the batch is open
-	if !g.transformInPart() || g.lockPiece(ctx, dest) {
+	if !g.transformInPart() || g.lockPiece(ctx, dest, 0) {
 		t.Fatal("locked on a view that held a transform in part")
 	}
 	if g.piece == nil || *g.piece != p {
@@ -409,7 +409,7 @@ func TestLockWaitsForATransformToArriveWhole(t *testing.T) {
 	if g.transformInPart() {
 		t.Fatal("a register alone in its batch left a transform open")
 	}
-	if !g.lockPiece(ctx, dest) {
+	if !g.lockPiece(ctx, dest, 0) {
 		t.Fatal("the lock was dropped on a whole view")
 	}
 	assertConverged(t, ctx, g)
@@ -439,7 +439,7 @@ func TestLockNotMadeIntoTheStackOurOwnRaiseBroughtUp(t *testing.T) {
 	if g.txnApplied != 2 {
 		t.Fatalf("rows applied: %d, want 2 (the raise did not commit)", g.txnApplied)
 	}
-	if g.lockPiece(ctx, dest) {
+	if g.lockPiece(ctx, dest, 0) {
 		t.Fatal("locked into the rows our own raise brought up")
 	}
 	if g.piece == nil || *g.piece != p {

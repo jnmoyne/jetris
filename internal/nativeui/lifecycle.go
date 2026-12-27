@@ -688,6 +688,14 @@ func (a *App) toggleReady() {
 	if lb == nil || eng == nil {
 		return
 	}
+	// In an invite game a second completed table would run a second countdown. One
+	// whose client quit stops ticking, and may be run again.
+	a.mu.Lock()
+	counting := a.countdown >= 0 && time.Since(a.countdownAt) < countdownStalled
+	a.mu.Unlock()
+	if g := lb.Games()[eng.GameID()]; counting && !g.Dynamic() {
+		return
+	}
 	res, err := lb.ToggleReady(context.Background(), eng.GameID())
 	if err != nil {
 		log.Printf("toggle ready: %v", err)

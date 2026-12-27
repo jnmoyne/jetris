@@ -2013,7 +2013,7 @@ func (a *App) modalScrim(gtx C) D {
 	event.Op(gtx.Ops, &a.scrimTag)
 	for range drain[event.Event](gtx, pointer.Filter{Target: &a.scrimTag, Kinds: pointer.Press | pointer.Release}) {
 	}
-	fillRect(gtx.Ops, image.Rectangle{Max: size}, withAlpha(colBg, 0xc0))
+	fillRect(gtx.Ops, image.Rectangle{Max: size}, withAlpha(colBg, 0.75))
 	return D{Size: size}
 }
 

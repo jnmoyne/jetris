@@ -2,6 +2,7 @@
 
 import time
 
+import pytest
 from conftest import needs_server
 from server_helpers import ServerEnv, assert_converged, publish_cell
 
@@ -49,3 +50,28 @@ async def test_the_walk_follows_gravity_in_the_same_turn():
                 assert c in g.locked and g.locked[c].o, f"planned cell {c} not settled"
             assert g.st.stand_locks == 0
             await assert_converged(g)
+
+
+@pytest.mark.parametrize("walk", [0, 2])
+async def test_soft_then_hard_drop_points(walk):
+    """A piece that soft-drops part of the way earns a point a row there and two a row
+    for the rest, whether or not it still has to walk to its column."""
+    async with ServerEnv() as env:
+        g = await env.shared_test_game(MODE_COOPERATIVE, 0, 2)
+        async with g.mu:
+            spawn_t, placed, topped = await g.spawn()
+            assert placed and not topped
+            soft = 3
+            for _ in range(soft):
+                assert await g.publish_piece_move(g.piece._replace(row=g.piece.row + 1))
+                g.soft_dropped += 1
+            p = g.piece
+            to = p._replace(col=p.col + walk)
+            to = to._replace(row=g.drop_row_shared(to))
+            g.next_gravity = time.monotonic() + 3600
+
+        await g.execute(Placement(orient=to.orient, col=to.col, drop_row=to.row, dest=to.cells()), spawn_t)
+
+        async with g.mu:
+            assert g.piece is None, "not locked"
+            assert g.score == soft + 2 * (to.row - p.row)

@@ -353,17 +353,17 @@ The player name entered in the UI is used as both the player ID and display name
 Add the following validation function to `internal/config/config.go`:
 
 ```go
-// ValidatePlayerName checks that a player name is valid for use as a
-// NATS subject token (and thus as a player ID).
+// ValidatePlayerName checks that a player name, which is also the player's ID,
+// can be a NATS subject token and part of a KV key.
 func ValidatePlayerName(name string) error
 ```
 
 Rules:
 - Must be 1–32 characters
-- Cannot contain `.`, ` ` (space), `*`, `>`, tab, newline, carriage return, or null
+- Only `a-z`, `A-Z`, `0-9`, `-`, `_`, `/` and `=`: what a KV key takes, less the dot
 
-**Tests:** valid names pass, names with dots/spaces/wildcards are rejected, empty and
-overly long names are rejected.
+**Tests:** valid names pass; names with accents, dots, spaces, wildcards or other
+symbols are rejected, as are empty and overly long ones.
 
 #### Lobby name-collision check (in `internal/lobby/presence.go`)
 
@@ -3643,7 +3643,7 @@ it for third-party agents), the instance id is 4 random hex chars minted per
 connection (several copies of one version can play at once, each connection
 distinguishable), and the difficulty labels strength. Every component must be
 valid in BOTH a NATS subject token and the presence KV key `players.<name>`
-(charset `[-/_=.a-zA-Z0-9]`), and the whole is validated against the
+(charset `[-/_=a-zA-Z0-9]`), and the whole is validated against the
 32-character cap. SIGINT/SIGTERM →
 `signal.NotifyContext` → graceful teardown. Prints `game <id> (<mode>): WON/LOST/OVER
 — score S, level L, N pieces`.

@@ -82,7 +82,7 @@ func TestSecondPlannerPlansAroundTheFirstsClaim(t *testing.T) {
 	}
 	h.mu.Unlock()
 	g.mu.Lock()
-	if !g.lockPiece(ctx, active{gp.pt, first.orient, first.dropRow, first.col}) {
+	if !g.lockPiece(ctx, active{gp.pt, first.orient, first.dropRow, first.col}, 0) {
 		t.Fatal("the first's lock was dropped")
 	}
 	g.mu.Unlock()
